@@ -826,9 +826,12 @@ class InboxAgent:
         try:
             msg = parse(mail.raw)
         except Exception:  # noqa: BLE001 - an unreadable mail is unknown, never acted on
-            key = hashlib.sha256(mail.raw).hexdigest()[:16]
+            digest = hashlib.sha256(mail.raw).hexdigest()[:16]
             return InboxResult(
-                household_id=household_id, broker_id=None, message_key=key, kind=ReplyKind.UNKNOWN
+                household_id=household_id,
+                broker_id=None,
+                message_key=digest,
+                kind=ReplyKind.UNKNOWN,
             )
         base: dict[str, Any] = {
             "household_id": household_id,
