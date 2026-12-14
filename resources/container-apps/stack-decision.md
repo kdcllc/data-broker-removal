@@ -30,7 +30,6 @@ upstream_domains:
 ---
 # Stack decision record: container-apps
 
-One environment (`prod`) because the agent serves one household first. A `dev`
-environment is one more `envs/dev.tfvars` file and a GitHub environment.
+One environment, `prod`. There is no dev environment.
 
 Consumption environment with one manual job. The job mounts the `dbr-data` share at `/data`, pulls `dbr` from the registry with its own identity, and runs `dbr check` until the browser worker lands. `DBR_SENDING_ENABLED` is fixed to `false` here.

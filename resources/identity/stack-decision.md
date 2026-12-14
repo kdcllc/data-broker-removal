@@ -23,7 +23,6 @@ upstream_domains: []
 ---
 # Stack decision record: identity
 
-One environment (`prod`) because the agent serves one household first. A `dev`
-environment is one more `envs/dev.tfvars` file and a GitHub environment.
+One environment, `prod`. There is no dev environment.
 
 The job's user-assigned identity. Its roles are granted by the stacks that own each target (registry pull, Key Vault secrets), so this stack needs no upstream reads.

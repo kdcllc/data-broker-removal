@@ -25,7 +25,6 @@ upstream_domains:
 ---
 # Stack decision record: container-registry
 
-One environment (`prod`) because the agent serves one household first. A `dev`
-environment is one more `envs/dev.tfvars` file and a GitHub environment.
+One environment, `prod`. There is no dev environment.
 
 Basic registry with the admin user off. The job identity gets AcrPull; the principal running Terraform gets AcrPush so the image workflow can push.

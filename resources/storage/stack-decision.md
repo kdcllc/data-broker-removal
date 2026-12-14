@@ -24,7 +24,6 @@ upstream_domains: []
 ---
 # Stack decision record: storage
 
-One environment (`prod`) because the agent serves one household first. A `dev`
-environment is one more `envs/dev.tfvars` file and a GitHub environment.
+One environment, `prod`. There is no dev environment.
 
 The `dbr-data` Azure Files share is the job's `/data` directory. The owner uploads `household.yaml` to it by hand; it never goes through git or the pipeline.

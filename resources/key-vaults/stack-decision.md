@@ -25,7 +25,6 @@ upstream_domains:
 ---
 # Stack decision record: key-vaults
 
-One environment (`prod`) because the agent serves one household first. A `dev`
-environment is one more `envs/dev.tfvars` file and a GitHub environment.
+One environment, `prod`. There is no dev environment.
 
 RBAC-only vault with purge protection. Holds future secrets such as the removal mailbox credentials; the household file stays on the file share, not here. Whoever adds secrets needs the Key Vault Secrets Officer role on this vault, granted by hand.

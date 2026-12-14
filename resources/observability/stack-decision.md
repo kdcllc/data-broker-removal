@@ -23,7 +23,6 @@ upstream_domains: []
 ---
 # Stack decision record: observability
 
-One environment (`prod`) because the agent serves one household first. A `dev`
-environment is one more `envs/dev.tfvars` file and a GitHub environment.
+One environment, `prod`. There is no dev environment.
 
 Logs for the Container Apps environment. A daily cap keeps the bill small. The agent logs ids and counts only, never names.

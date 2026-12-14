@@ -9,7 +9,7 @@ variable "resource" {
 }
 
 variable "environment" {
-  description = "The environment for which the resource is being created (e.g., dev, test, prod)"
+  description = "The environment for which the resource is being created (prod)"
   type        = string
 }
 

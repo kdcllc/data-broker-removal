@@ -9,7 +9,7 @@ variable "resource" {
 }
 
 variable "environment" {
-  description = "The environment for which the stack is deployed (e.g., dev, test, prod)"
+  description = "The environment for which the stack is deployed (prod)"
   type        = string
 }
 
