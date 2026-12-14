@@ -1,3 +1,5 @@
+import pytest
+
 from dbr.cli import main
 
 from .conftest import EXAMPLE, FIXTURES, NAMES
@@ -146,3 +148,234 @@ def test_cli_browser_that_cannot_start_chromium_explains(tmp_path, capsys, monke
     code = main(args)
     err = capsys.readouterr().err
     assert code == 2 and "playwright install chromium" in err
+
+
+MAIL_ENV_NAMES = [
+    "DBR_SMTP_HOST",
+    "DBR_SMTP_PORT",
+    "DBR_SMTP_USERNAME",
+    "DBR_SMTP_PASSWORD",
+    "DBR_IMAP_HOST",
+    "DBR_IMAP_PORT",
+    "DBR_IMAP_USERNAME",
+    "DBR_IMAP_PASSWORD",
+    "DBR_IMAP_AUTHSERV_ID",
+    "DBR_SENDING_ENABLED",
+    "AZURE_OPENAI_ENDPOINT",
+]
+
+
+def _no_mail_env(monkeypatch):
+    for name in MAIL_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _sent_request(tmp_path):
+    """The outbox line for the request that fixture 01 answers ([ref 3f2a9c1b7d])."""
+    from dbr.evidence import EvidenceLog
+
+    EvidenceLog(tmp_path, "example-family").write(
+        "outbox", broker_id="peoplefinder-example", listing_key="3f2a9c1b7d000000", status="sent"
+    )
+
+
+def _inbox_args(tmp_path):
+    return [
+        "inbox",
+        "--household",
+        str(EXAMPLE),
+        "--catalog",
+        str(FIXTURES / "search_catalog.yaml"),
+        "--data-dir",
+        str(tmp_path),
+    ]
+
+
+def test_cli_inbox_reads_a_mailbox_dir_and_prints_counts_only(tmp_path, capsys, monkeypatch):
+    import sys
+
+    _no_mail_env(monkeypatch)
+    monkeypatch.setenv("DBR_IMAP_AUTHSERV_ID", "mail.example.test")
+    monkeypatch.setitem(sys.modules, "playwright", None)  # the inbox never needs a browser
+    _sent_request(tmp_path)
+    code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "inbox 9 read (0 rechecked)" in out
+    assert (
+        "replies confirmed 1 · needs_confirmation 1 · needs_info 1 · rejected 1 · "
+        "auto_reply 1 · unknown 1 · unrelated 2 · suspicious 1"
+    ) in out
+    assert "unverified (not counted as confirmed): confirmed 0" in out
+    assert "links held 1 · opened 0 · failed 0 · no_link 0 · skipped 0 · expired 0" in out
+    assert "sender checks: on" in out
+    assert "sending: off" in out
+    assert "@" not in out and "http" not in out and "example.test" not in out
+    assert not any(n in out for n in NAMES)
+    assert (tmp_path / "inbox" / "example-family.json").is_file()
+
+    # a second run reads no new mail, only the held link and the unknown mail again
+    assert main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")]) == 0
+    assert "inbox 2 read (2 rechecked)" in capsys.readouterr().out
+
+
+def test_cli_inbox_without_authserv_id_counts_unverified_separately(tmp_path, capsys, monkeypatch):
+    _no_mail_env(monkeypatch)
+    code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "replies confirmed 0 · " in out
+    assert "unverified (not counted as confirmed): confirmed 1" in out
+    # both confirmation requests (the real one and the spoofed one): sender not proven
+    assert "held 0 · opened 0 · failed 0 · no_link 0 · skipped 2" in out
+    assert "sender checks: off (set DBR_IMAP_AUTHSERV_ID)" in out
+
+
+def test_cli_inbox_without_imap_config_explains(tmp_path, capsys, monkeypatch):
+    _no_mail_env(monkeypatch)
+    code = main(_inbox_args(tmp_path))
+    err = capsys.readouterr().err
+    assert code == 2 and "IMAP is not configured" in err
+    assert len(err.strip().splitlines()) == 1
+
+
+def test_cli_inbox_with_a_missing_mailbox_dir_is_one_line(tmp_path, capsys, monkeypatch):
+    _no_mail_env(monkeypatch)
+    code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(tmp_path / "nope")])
+    err = capsys.readouterr().err
+    assert code == 2 and "--mailbox-dir" in err
+    assert len(err.strip().splitlines()) == 1
+
+
+def test_cli_inbox_with_sending_on_opens_the_link_without_a_browser(tmp_path, capsys, monkeypatch):
+    import io
+    import sys
+    import urllib.request
+
+    _no_mail_env(monkeypatch)
+    monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
+    monkeypatch.setenv("DBR_IMAP_AUTHSERV_ID", "mail.example.test")
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+    requested = []
+
+    class Resp(io.BytesIO):
+        def getcode(self):
+            return 200
+
+    def fake_open(self, req, data=None, timeout=None):
+        requested.append((req.get_method(), req.full_url))
+        return Resp(b"ok")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    _sent_request(tmp_path)
+    code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "links held 0 · opened 1 · failed 0" in out and "sending: ON" in out
+    assert requested == [
+        ("GET", "https://peoplefinder.example.test/optout/confirm?token=fict-0001")
+    ]
+    assert "http" not in out
+
+
+def test_cli_inbox_reports_where_a_failed_fetch_stopped(tmp_path, capsys, monkeypatch):
+    import imaplib
+
+    _no_mail_env(monkeypatch)
+    monkeypatch.setenv("DBR_IMAP_HOST", "mail.example.test")
+    monkeypatch.setenv("DBR_IMAP_USERNAME", "removals@example.test")
+    monkeypatch.setenv("DBR_IMAP_PASSWORD", "cli-secret-test")
+
+    class Box:
+        def __init__(self, *a, **kw):
+            pass
+
+        def login(self, *a):
+            return "OK", []
+
+        def select(self, *a, **kw):
+            return "OK", [b"2"]
+
+        def response(self, code):
+            return code, [b"5"]
+
+        def uid(self, command, *args):
+            if command == "SEARCH":
+                return "OK", [b"1 2"]
+            if args[0] == "1":
+                raw = (FIXTURES / "mail" / "04-rejected.eml").read_bytes()
+                return "OK", [(b"1 (BODY[] {1}", raw), b")"]
+            return "NO", [b"try later"]
+
+        def logout(self):
+            return "BYE", []
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", Box)
+    code = main(_inbox_args(tmp_path))
+    out = capsys.readouterr().out
+    assert code == 0 and "inbox 1 read" in out
+    assert "stopped at a mail the server did not return; it is read again next run" in out
+
+
+@pytest.mark.parametrize("command", ["check", "run", "inbox"])
+@pytest.mark.parametrize("variable", ["DBR_SMTP_PORT", "DBR_IMAP_PORT", "DBR_IMAP_AUTHSERV_ID"])
+def test_cli_bad_settings_are_one_line_naming_the_variable(
+    tmp_path, capsys, monkeypatch, command, variable
+):
+    _no_mail_env(monkeypatch)
+    monkeypatch.setenv(variable, "not valid; 99999")
+    code = main([command, "--household", str(EXAMPLE), "--data-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 2 and variable in err
+    assert "99999" not in err and len(err.strip().splitlines()) == 1
+
+
+def test_cli_inbox_mail_errors_are_one_line(tmp_path, capsys, monkeypatch):
+    import imaplib
+
+    _no_mail_env(monkeypatch)
+    monkeypatch.setenv("DBR_IMAP_HOST", "mail.example.test")
+    monkeypatch.setenv("DBR_IMAP_USERNAME", "removals@example.test")
+    monkeypatch.setenv("DBR_IMAP_PASSWORD", "cli-secret-test")
+
+    def refuse(*a, **kw):
+        raise ConnectionRefusedError("refused cli-secret-test")
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", refuse)
+    code = main(_inbox_args(tmp_path))
+    err = capsys.readouterr().err
+    assert code == 1 and "ConnectionRefusedError" in err and "cli-secret-test" not in err
+
+
+def test_cli_run_gives_the_outbox_smtp_but_sends_nothing_with_sending_off(
+    tmp_path, capsys, monkeypatch
+):
+    import smtplib
+
+    _no_mail_env(monkeypatch)
+    monkeypatch.setenv("DBR_SMTP_HOST", "mail.example.test")
+    monkeypatch.setenv("DBR_SMTP_USERNAME", "removals@example.test")
+    monkeypatch.setenv("DBR_SMTP_PASSWORD", "cli-secret-test")
+    built = []
+
+    import dbr.cli as cli
+
+    real = cli.smtp_from_settings
+
+    def spy(settings, household):
+        t = real(settings, household)
+        built.append(t)
+        return t
+
+    def no_connection(*a, **kw):
+        raise AssertionError("sending is off: no SMTP connection")
+
+    monkeypatch.setattr(cli, "smtp_from_settings", spy)
+    monkeypatch.setattr(smtplib, "SMTP", no_connection)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", no_connection)
+    args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    assert main(args) == 0
+    assert built and built[0] is not None
+    assert "sending off" in capsys.readouterr().out

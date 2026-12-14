@@ -97,6 +97,33 @@ az storage file upload --auth-mode login --enable-file-backup-request-intent \
   --source ./household.yaml --path household.yaml
 ```
 
+## Mail settings
+
+The alias mailbox's settings (`DBR_SMTP_*` and `DBR_IMAP_*`, listed in `.env.example`)
+become Container Apps secrets that reference Key Vault secrets, read by the job's
+managed identity, so no mail password is in Terraform state, a workflow or the image.
+They are added later, together with the job's schedule; until then the job neither
+sends nor reads mail.
+
+`DBR_IMAP_AUTHSERV_ID` goes in with them. It is not a secret (a plain environment
+variable is fine): it is the authserv-id the mailbox provider's receiving server puts
+first in its `Authentication-Results` header (look at the raw source of any received
+mail). The inbox trusts SPF, DKIM and DMARC verdicts only from that server, and only
+from the topmost `Authentication-Results` header of a mail. **Without `DBR_IMAP_AUTHSERV_ID` no mail is authenticated:** every broker reply
+is recorded as unverified, a "removed" reply never counts as confirmed and no
+confirmation link is opened.
+
+Before setting it, check that the provider meets RFC 8601 section 5: it must add its
+own `Authentication-Results` header to every incoming mail, at the top, and must remove
+any incoming `Authentication-Results` header that already carries its authserv-id. A
+provider that does not strip them lets a sender forge a pass. Send a
+test mail with a hand-written `Authentication-Results: <your authserv-id>; dmarc=pass`
+header from an outside account and look at the raw source: that header must be gone.
+
+With `AZURE_OPENAI_ENDPOINT` set, broker replies the rules cannot place (subject and up
+to 4,000 characters of text) are sent to the owner's Azure OpenAI deployment for
+classification.
+
 ## Run the check
 
 ```bash

@@ -4,6 +4,8 @@
     dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
     dbr run --household ... --searcher saved --pages DIR    # saved results pages
     dbr run --household ... --searcher browser              # headless Chromium
+    dbr inbox --household ...                               # read broker replies (IMAP)
+    dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
 
 Output shows ids and counts, never names or contact details.
 """
@@ -25,7 +27,9 @@ from dbr.agents.scout import FixtureSearcher, ScoutAgent, SiteSearcher
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
-from dbr.models import Broker, CycleRequest, Household
+from dbr.mail import MailError
+from dbr.mail.smtp import from_settings as smtp_from_settings
+from dbr.models import Broker, CycleRequest, Household, ReplyKind, inbox_counts
 from dbr.outbox import Outbox
 from dbr.profiles import ProfileError, load_household
 from dbr.workflow import build_workflow, clear_checkpoints, run_cycle
@@ -57,6 +61,19 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--flows", type=Path, help="search flows YAML (default: bundled)")
     run.add_argument(
         "--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)"
+    )
+    inbox = sub.add_parser("inbox", help="read broker replies in the alias mailbox")
+    inbox.add_argument(
+        "--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)"
+    )
+    inbox.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
+    inbox.add_argument(
+        "--data-dir", type=Path, help="evidence and inbox state (default $DBR_DATA_DIR)"
+    )
+    inbox.add_argument(
+        "--mailbox-dir",
+        type=Path,
+        help="read saved *.eml files from this directory instead of IMAP",
     )
     return p
 
@@ -190,6 +207,8 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             outbox=Outbox(
                 sending_enabled=settings.sending_enabled,
                 evidence=evidence,
+                # Given to the Outbox when configured; the send gate still decides.
+                email=smtp_from_settings(settings, household),
                 reply_to=household.contact_email,
             ),
             evidence=evidence,
@@ -201,11 +220,107 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _inbox_model(settings: Settings) -> Any | None:
+    if not settings.azure_openai_endpoint:
+        return None
+    try:
+        from dbr.llm import build_inbox_agent
+
+        return build_inbox_agent(settings)
+    except ImportError as exc:
+        print(
+            f"dbr: model unavailable ({exc.name or 'missing package'}); "
+            "using rules only. Install with: uv sync --extra azure",
+            file=sys.stderr,
+        )
+        return None
+
+
+async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
+    """Read broker replies. Prints counts by kind and link status only."""
+    from dbr.agents.inbox import InboxAgent, InboxState, InboxStateError, LinkOpener, run_inbox
+    from dbr.mail.imap import DirectoryMailbox, ImapReader, MailboxReader
+
+    household = _load(args, settings)
+    if household is None:
+        return 2
+    try:
+        brokers = load_catalog(args.catalog)
+    except (OSError, ValueError) as exc:
+        print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    reader: MailboxReader | None
+    if args.mailbox_dir is not None:
+        if not args.mailbox_dir.is_dir():
+            print("dbr: --mailbox-dir is not a directory", file=sys.stderr)
+            return 2
+        reader = DirectoryMailbox(args.mailbox_dir)
+    else:
+        reader = ImapReader.from_settings(settings)
+    if reader is None:
+        print(
+            "dbr: IMAP is not configured: set DBR_IMAP_HOST and the mailbox login, "
+            "or give --mailbox-dir",
+            file=sys.stderr,
+        )
+        return 2
+    data_dir = args.data_dir or settings.data_dir
+    # Confirmation links are opened with a plain GET (dbr.mail.links), never a browser,
+    # and only with sending on.
+    opener = LinkOpener(sending_enabled=settings.sending_enabled)
+    inbox_agent = InboxAgent(
+        brokers, opener, _inbox_model(settings), authserv_id=settings.imap_authserv_id
+    )
+    try:
+        run = await run_inbox(
+            household.id,
+            reader,
+            inbox_agent,
+            EvidenceLog(data_dir, household.id),
+            InboxState(data_dir, household.id),
+        )
+    except MailError as exc:
+        print(f"dbr: mailbox: {exc}", file=sys.stderr)
+        return 1
+    except InboxStateError as exc:
+        print(f"dbr: inbox: {exc}", file=sys.stderr)
+        return 2
+    results = run.results
+    kinds, links = inbox_counts(results)
+    unverified = kinds.pop(str(ReplyKind.UNVERIFIED_CONFIRMED))
+    rechecked = sum(r.rechecked for r in results)
+    print(f"household {household.id} · inbox {len(results)} read ({rechecked} rechecked)")
+    print("replies " + " · ".join(f"{k} {v}" for k, v in kinds.items()))
+    print(f"unverified (not counted as confirmed): confirmed {unverified}")
+    print("links " + " · ".join(f"{k} {v}" for k, v in links.items()))
+    if run.reset:
+        print("mailbox renumbered (UIDVALIDITY changed): read again from the start")
+    if run.dropped:
+        print(f"rechecks dropped: {run.dropped} (pending limit or failed fetches)")
+    if run.skipped:
+        print(f"skipped {len(run.skipped)} mail(s) the server failed to return three times")
+    if run.stopped_at is not None:
+        print("stopped at a mail the server did not return; it is read again next run")
+    if settings.imap_authserv_id:
+        print("sender checks: on")
+    else:
+        print("sender checks: off (set DBR_IMAP_AUTHSERV_ID); broker mail is unverified")
+    print(f"sending: {'ON' if settings.sending_enabled else 'off'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ValueError as exc:
+        # The message names the variable, never its value.
+        print(f"dbr: settings: {str(exc).splitlines()[0]}", file=sys.stderr)
+        return 2
     if args.command == "check":
         return _check(args, settings)
+    if args.command == "inbox":
+        return asyncio.run(_inbox(args, settings))
     return asyncio.run(_run(args, settings))
 
 

@@ -1,0 +1,13 @@
+Authentication-Results: mail.example.test; spf=pass smtp.mailfrom=peoplefinder.example.test; dkim=pass header.d=peoplefinder.example.test; dmarc=pass header.from=peoplefinder.example.test
+From: PeopleFinder Example Privacy <privacy@peoplefinder.example.test>
+To: removals@example.test
+Subject: Automatic reply: Personal information deletion request (PeopleFinder Example) [ref 3f2a9c1b7d]
+Date: Mon, 14 Dec 2026 14:00:00 +0000
+Message-ID: <auto-0005@peoplefinder.example.test>
+Auto-Submitted: auto-replied
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Thank you for contacting us. This is an automatic reply: our privacy team is out
+of the office and will answer within 45 days. For more information see
+https://peoplefinder.example.test/privacy

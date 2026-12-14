@@ -268,3 +268,54 @@ class CycleReport(_Record):
         if self.skipped_people:
             lines.append("no consent recorded, skipped: " + ", ".join(self.skipped_people))
         return lines
+
+
+class ReplyKind(StrEnum):
+    """What a mail in the household's alias mailbox says. See ``dbr.agents.inbox``."""
+
+    CONFIRMED = "confirmed"  # an authenticated broker mail says the removal is done
+    NEEDS_CONFIRMATION = "needs_confirmation"  # asks for a click on a confirmation link
+    NEEDS_INFO = "needs_info"  # asks for more: an ID copy, a phone check, other details
+    REJECTED = "rejected"  # won't remove, or found nothing to remove
+    AUTO_REPLY = "auto_reply"  # an acknowledgement or out-of-office reply
+    UNKNOWN = "unknown"  # the rules (and model, if any) could not tell: rechecked later
+    UNRELATED = "unrelated"  # not from a catalog broker's domain: nothing is done
+    SUSPICIOUS = "suspicious"  # failed SPF or DMARC, or a forged From: not believed
+    # A broker mail whose sender was not proven (no trusted Authentication-Results pass)
+    # says the removal is done. Not believed as "confirmed": the follow-up goes on.
+    UNVERIFIED_CONFIRMED = "unverified_confirmed"
+
+
+class LinkStatus(StrEnum):
+    HELD = "held"  # a confirmation link is waiting for the send gate
+    OPENED = "opened"  # loaded once on the broker's domain, 2xx
+    FAILED = "failed"  # the load failed or left the broker's domain
+    NO_LINK = "no_link"  # asked for a confirmation, but no https link on its domain
+    SKIPPED = "skipped"  # model-only confirmation, or an unauthenticated sender
+    EXPIRED = "expired"  # held or unknown past the recheck limit: not read again
+
+
+class InboxResult(_Record):
+    """One mail read from the alias mailbox. Ids and statuses only: no address, name,
+    body or URL."""
+
+    household_id: Slug
+    broker_id: Slug | None
+    message_key: str  # sha256 of the Message-ID (or the raw mail), 16 hex characters
+    ref: str | None = None  # the "[ref ...]" token from the subject: a listing key prefix
+    kind: ReplyKind
+    decided_by: str = "rules"  # "rules" or "model"
+    link_status: LinkStatus | None = None
+    link_reason: str = ""  # a fixed reason from our code, never text from the mail
+    rechecked: bool = False  # looked at again (unknown, or a link held for the gate)
+
+
+def inbox_counts(results: list[InboxResult]) -> tuple[dict[str, int], dict[str, int]]:
+    """Mails per kind and links per status, every value present (zero when none)."""
+    kinds = {str(k): 0 for k in ReplyKind}
+    links = {str(s): 0 for s in LinkStatus}
+    for r in results:
+        kinds[str(r.kind)] += 1
+        if r.link_status is not None:
+            links[str(r.link_status)] += 1
+    return kinds, links

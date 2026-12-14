@@ -1,0 +1,15 @@
+Authentication-Results: mail.example.test; spf=pass smtp.mailfrom=records.example.test; dkim=pass header.d=records.example.test; dmarc=pass header.from=records.example.test
+From: Records Example Privacy <privacy@records.example.test>
+To: removals@example.test
+Subject: Re: Personal information deletion request (Records Example)
+Date: Mon, 14 Dec 2026 13:00:00 +0000
+Message-ID: <reject-0004@records.example.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Hello,
+
+We were unable to locate any record matching your request, so there is nothing
+for us to remove.
+
+Records Example Privacy Team

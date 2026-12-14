@@ -31,8 +31,8 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 | Scout | Find each person's listings on each broker | Built: fixture, saved-page and browser searchers; real broker flows not yet captured |
 | Match | Decide if a listing is that person: rules, then an MAF agent on Azure OpenAI for the grey zone | Built |
 | Request | Write the request from templates, with the right legal basis | Built |
-| Outbox | Send only through the gate and a configured transport | Built (gate off) |
-| Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Planned |
+| Outbox | Send only through the gate and a configured transport | Built (gate off); SMTP transport for the alias mailbox |
+| Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Built: IMAP read-only; sender authenticated only from the topmost, raw, plain Authentication-Results of our own server (`DBR_IMAP_AUTHSERV_ID`, provider must strip incoming ones), unproven senders recorded unverified; rules plus optional model; a link opened only when the mail answers one of our requests, holds exactly one link on the broker's site, asks to confirm, and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone), plain GET (no browser, 30 s in all), redirects followed by hand on the broker's domain only, behind the send gate; a mail that never fetches is skipped after three runs |
 | Repair | When a site flow breaks, propose and test a fixed flow against saved pages | Planned |
 
 ## Hurdles, with no manual steps
@@ -40,7 +40,7 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 | Hurdle | Approach |
 |--------|----------|
 | CAPTCHA or bot checks on forms | Use email or the broker's privacy portal instead; form-only sites are skipped. No CAPTCHA solvers |
-| Email confirmation links | Inbox agent opens links only on the broker's own domain |
+| Email confirmation links | Inbox agent opens a link only for an authenticated broker mail that answers one of our requests, holds exactly one link on the broker's site, asks to confirm and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone); only on the broker's own domain, without following redirects elsewhere or to such pages, once, behind the send gate |
 | Phone checks, ID uploads | Not attempted; skipped |
 | Wrong-person matches | Match agent files only high-confidence hits; the rest are rechecked |
 | Listings coming back | Re-scan every 30 to 45 days |

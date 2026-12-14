@@ -34,3 +34,17 @@ def test_extract_agent_builds_without_calling_azure():
     )
     agent = build_extract_agent(s)
     assert agent is not None and agent.name == "extract"
+
+
+def test_inbox_agent_builds_without_calling_azure():
+    from dbr.llm import build_inbox_agent
+
+    assert build_inbox_agent(Settings.from_env({})) is None
+    s = Settings.from_env(
+        {
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.example.test",
+            "AZURE_OPENAI_DEPLOYMENT": "match-model",
+        }
+    )
+    agent = build_inbox_agent(s)
+    assert agent is not None and agent.name == "inbox"

@@ -16,7 +16,7 @@ from dbr.models import ActionStatus, Channel, RemovalAction
 
 class EmailTransport(Protocol):
     async def send(self, *, to: str, subject: str, body: str, reply_to: str | None) -> str:
-        """Send one message and return the provider's message id."""
+        """Send one message; return an opaque id for it (never an address or domain)."""
         ...
 
 

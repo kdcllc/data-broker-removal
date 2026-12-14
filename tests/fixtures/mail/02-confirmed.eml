@@ -1,0 +1,16 @@
+Authentication-Results: mail.example.test; spf=pass smtp.mailfrom=mail.records.example.test; dkim=pass header.d=mail.records.example.test; dmarc=pass header.from=mail.records.example.test
+From: Records Example <no-reply@mail.records.example.test>
+To: removals@example.test
+Subject: Your removal is complete [ref 0a1b2c3d4e]
+Date: Mon, 14 Dec 2026 11:00:00 +0000
+Message-ID: <done-0002@mail.records.example.test>
+Auto-Submitted: auto-generated
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Dear Avery Example,
+
+Your record has been removed from our site. It can take up to 48 hours for
+search engines to update. Visit https://records.example.test/help for help.
+
+Records Example
