@@ -1,0 +1,6 @@
+# Fictional brokers for the browser-searcher tests. Reserved .test domains only.
+brokers:
+  - {id: peoplefinder-example, name: PeopleFinder Example, domain: peoplefinder.example.test, kind: people_search}
+  - {id: lookup-example, name: Lookup Example, domain: lookup.example.test, kind: people_search, hurdles: [captcha]}
+  - {id: records-example, name: Records Example, domain: records.example.test, kind: people_search}
+  - {id: noflow-example, name: NoFlow Example, domain: noflow.example.test, kind: people_search}

@@ -37,6 +37,7 @@ from dbr.models import (
     Decision,
     MatchBatch,
     ScoutResult,
+    search_counts,
 )
 from dbr.outbox import Outbox
 
@@ -59,6 +60,16 @@ class ScoutExecutor(Executor):
     @handler
     async def run(self, request: CycleRequest, ctx: WorkflowContext[ScoutResult]) -> None:
         result = await self.scout.scan(request)
+        for outcome in result.search_outcomes:
+            # Ids, a status and a count: never listing text, names, URLs or page content.
+            self.evidence.write(
+                "search",
+                cycle_id=request.cycle_id,
+                person_id=outcome.person_id,
+                broker_id=outcome.broker_id,
+                status=str(outcome.status),
+                count=outcome.count,
+            )
         for listing in result.listings:
             self.evidence.write(
                 "scout",
@@ -102,7 +113,10 @@ class MatchExecutor(Executor):
             results.append(m)
         await ctx.send_message(
             MatchBatch(
-                request=scouted.request, results=results, skipped_people=scouted.skipped_people
+                request=scouted.request,
+                results=results,
+                skipped_people=scouted.skipped_people,
+                search_outcomes=scouted.search_outcomes,
             )
         )
 
@@ -126,6 +140,7 @@ class RequestExecutor(Executor):
                 matches=batch.results,
                 actions=actions,
                 skipped_people=batch.skipped_people,
+                search_outcomes=batch.search_outcomes,
             )
         )
 
@@ -150,6 +165,7 @@ class OutboxExecutor(Executor):
                 actions=done,
                 skipped_people=batch.skipped_people,
                 sending_enabled=self.outbox.sending_enabled,
+                searches=search_counts(batch.search_outcomes),
             )
         )
 

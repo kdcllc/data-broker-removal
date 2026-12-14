@@ -5,6 +5,13 @@ their removal. Python 3.12 on Microsoft Agent Framework, hosted on Azure Contain
 Used first for the owner and their family; built to grow into a multi-household platform.
 Plan and scope: `docs/PLAN.md`.
 
+## Tooling
+
+Python and dependencies are managed with uv: `uv sync` installs from `uv.lock`, and
+commands run as `uv run pytest`, `uv run ruff check .`, `uv run dbr ...`. Change
+dependencies with `uv add` / `uv remove` and commit the updated `uv.lock`; CI runs
+`uv sync --locked` and fails on a stale lock.
+
 ## Infrastructure
 
 Terraform lives in `modules/` (library modules) and `resources/<domain>/` (one stack
@@ -31,6 +38,9 @@ blocks only, never apply or destroy from an agent session. The job's
 - **No live network calls in tests.** Use the fixture searcher, recording transport and a
   canned MAF chat client.
 - **No manual steps in the workflow.** Unsure matches are rechecked next cycle, not asked.
+- **No unverified broker flows.** No real broker flow is added without being captured and
+  verified against that broker's live site; no CAPTCHA solving, one page per person per
+  broker per cycle.
 
 ## Orchestration
 Feature work runs through the orchestrator/worker/evaluator system — see

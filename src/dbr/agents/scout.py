@@ -1,8 +1,10 @@
 """Scout agent: finds each family member's listings on each broker.
 
-Searching goes through a ``SiteSearcher``. This goal ships the fixture searcher used by
-tests and dry runs; the Playwright browser worker (a Container Apps job) is the next
-goal and plugs in behind the same protocol.
+Searching goes through a ``SiteSearcher``. Three ship: the fixture searcher for tests
+and dry runs, and ``dbr.search.BrowserSearcher``, which loads one broker results page
+per person per broker, from saved pages (``SavedPageFetcher``) or a headless browser
+(``PlaywrightFetcher``). Every search answers with a ``SearchReport``: the listings and
+an outcome (found, none, blocked, no_flow, error) that holds ids and a count only.
 """
 
 from __future__ import annotations
@@ -11,17 +13,50 @@ import json
 from pathlib import Path
 from typing import Protocol
 
-from dbr.models import Broker, CycleRequest, Listing, PersonProfile, ScoutResult
+from dbr.models import (
+    Broker,
+    CycleRequest,
+    Listing,
+    PersonProfile,
+    ScoutResult,
+    SearchOutcome,
+    SearchReport,
+    SearchStatus,
+)
 
 
 class SiteSearcher(Protocol):
     async def search(
         self, household_id: str, broker: Broker, person: PersonProfile
-    ) -> list[Listing]: ...
+    ) -> SearchReport: ...
 
 
-def _names(person: PersonProfile) -> set[str]:
-    return {" ".join(n.lower().split()) for n in [person.full_name, *person.other_names]}
+def normalize_name(name: str) -> str:
+    return " ".join(str(name).lower().split())
+
+
+def person_names(person: PersonProfile) -> set[str]:
+    return {normalize_name(n) for n in [person.full_name, *person.other_names]}
+
+
+def make_report(
+    household_id: str,
+    broker: Broker,
+    person: PersonProfile,
+    listings: list[Listing],
+    status: SearchStatus | None = None,
+) -> SearchReport:
+    """A report whose status is ``found``/``none`` from the listings unless given."""
+    if status is None:
+        status = SearchStatus.FOUND if listings else SearchStatus.NONE
+    outcome = SearchOutcome(
+        household_id=household_id,
+        person_id=person.id,
+        broker_id=broker.id,
+        status=status,
+        count=len(listings),
+    )
+    return SearchReport(listings=listings, outcome=outcome)
 
 
 class FixtureSearcher:
@@ -32,20 +67,20 @@ class FixtureSearcher:
 
     async def search(
         self, household_id: str, broker: Broker, person: PersonProfile
-    ) -> list[Listing]:
+    ) -> SearchReport:
         path = self.directory / f"{broker.id}.json"
         if not path.exists():
-            return []
+            return make_report(household_id, broker, person, [])
         rows = json.loads(path.read_text(encoding="utf-8")).get("listings", [])
-        wanted = _names(person)
+        wanted = person_names(person)
         out: list[Listing] = []
         for row in rows:
-            if " ".join(str(row.get("name", "")).lower().split()) not in wanted:
+            if normalize_name(row.get("name", "")) not in wanted:
                 continue
             out.append(
                 Listing(household_id=household_id, person_id=person.id, broker_id=broker.id, **row)
             )
-        return out
+        return make_report(household_id, broker, person, out)
 
 
 class ScoutAgent:
@@ -55,10 +90,15 @@ class ScoutAgent:
     async def scan(self, request: CycleRequest) -> ScoutResult:
         household = request.household
         listings: list[Listing] = []
+        outcomes: list[SearchOutcome] = []
         skipped = [m.id for m in household.members if not m.may_act]
         for person in household.members:
             if not person.may_act:
                 continue
             for broker in request.brokers:
-                listings.extend(await self.searcher.search(household.id, broker, person))
-        return ScoutResult(request=request, listings=listings, skipped_people=skipped)
+                report = await self.searcher.search(household.id, broker, person)
+                listings.extend(report.listings)
+                outcomes.append(report.outcome)
+        return ScoutResult(
+            request=request, listings=listings, skipped_people=skipped, search_outcomes=outcomes
+        )

@@ -2,6 +2,8 @@
 
     dbr check --household ~/.local/share/dbr/household.yaml
     dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
+    dbr run --household ... --searcher saved --pages DIR    # saved results pages
+    dbr run --household ... --searcher browser              # headless Chromium
 
 Output shows ids and counts, never names or contact details.
 """
@@ -11,17 +13,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
 from dbr.agents.match import MatchAgent
 from dbr.agents.request import RequestAgent
-from dbr.agents.scout import FixtureSearcher, ScoutAgent
+from dbr.agents.scout import FixtureSearcher, ScoutAgent, SiteSearcher
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
-from dbr.models import CycleRequest, Household
+from dbr.models import Broker, CycleRequest, Household
 from dbr.outbox import Outbox
 from dbr.profiles import ProfileError, load_household
 from dbr.workflow import build_workflow, clear_checkpoints, run_cycle
@@ -42,11 +46,15 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)")
     run.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
     run.add_argument(
-        "--fixtures",
-        type=Path,
-        required=True,
-        help="saved search results; the live browser worker is not built yet",
+        "--searcher",
+        choices=["fixtures", "saved", "browser"],
+        default="fixtures",
+        help="fixtures: saved JSON results; saved: saved results pages; "
+        "browser: headless Chromium (default fixtures)",
     )
+    run.add_argument("--fixtures", type=Path, help="saved JSON search results (fixtures)")
+    run.add_argument("--pages", type=Path, help="saved results pages, <host>.html (saved)")
+    run.add_argument("--flows", type=Path, help="search flows YAML (default: bundled)")
     run.add_argument(
         "--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)"
     )
@@ -97,42 +105,97 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _agents(settings: Settings) -> tuple[Any | None, Any | None]:
+    """The match and extract agents, or None each when no model is configured."""
+    if not settings.azure_openai_endpoint:
+        return None, None
+    try:
+        from dbr.llm import build_extract_agent, build_match_agent
+
+        return build_match_agent(settings), build_extract_agent(settings)
+    except ImportError as exc:
+        print(
+            f"dbr: model unavailable ({exc.name or 'missing package'}); "
+            "using rules only. Install with: uv sync --extra azure",
+            file=sys.stderr,
+        )
+        return None, None
+
+
+async def _searcher(
+    args: argparse.Namespace,
+    brokers: list[Broker],
+    extract_agent: Any | None,
+    stack: AsyncExitStack,
+) -> SiteSearcher | None:
+    if args.searcher == "fixtures":
+        if args.fixtures is None:
+            print("dbr: --searcher fixtures needs --fixtures DIR", file=sys.stderr)
+            return None
+        return FixtureSearcher(args.fixtures)
+
+    from dbr.search import BrowserSearcher, PlaywrightFetcher, SavedPageFetcher, load_flows
+    from dbr.search.fetch import PLAYWRIGHT_HINT, import_playwright
+
+    try:
+        flows = load_flows(args.flows, brokers)
+    except (OSError, ValueError) as exc:
+        # Flows are configuration, not personal data: the reason is safe to print.
+        print(f"dbr: search flows: {exc}".splitlines()[0], file=sys.stderr)
+        return None
+    if args.searcher == "saved":
+        if args.pages is None:
+            print("dbr: --searcher saved needs --pages DIR", file=sys.stderr)
+            return None
+        return BrowserSearcher(SavedPageFetcher(args.pages), flows, extract_agent)
+    try:
+        import_playwright()
+    except ImportError:
+        print(f"dbr: {PLAYWRIGHT_HINT}", file=sys.stderr)
+        return None
+    try:
+        fetcher = await stack.enter_async_context(PlaywrightFetcher())
+    except Exception as exc:  # noqa: BLE001 - e.g. Chromium not installed
+        print(
+            f"dbr: could not start Chromium ({type(exc).__name__}); "
+            "run: uv run playwright install chromium",
+            file=sys.stderr,
+        )
+        return None
+    return BrowserSearcher(fetcher, flows, extract_agent)
+
+
 async def _run(args: argparse.Namespace, settings: Settings) -> int:
     household = _load(args, settings)
     if household is None:
         return 2
+    try:
+        brokers = load_catalog(args.catalog)
+    except (OSError, ValueError) as exc:
+        print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
+        return 2
     data_dir = args.data_dir or settings.data_dir
     evidence = EvidenceLog(data_dir, household.id)
+    match_agent, extract_agent = _agents(settings)
 
-    agent = None
-    if settings.azure_openai_endpoint:
-        try:
-            from dbr.llm import build_match_agent
-
-            agent = build_match_agent(settings)
-        except ImportError as exc:
-            print(
-                f"dbr: model unavailable ({exc.name or 'missing package'}); "
-                "using rules only. Install with: pip install -e '.[azure]'",
-                file=sys.stderr,
-            )
-
-    workflow = build_workflow(
-        scout=ScoutAgent(FixtureSearcher(args.fixtures)),
-        matcher=MatchAgent(agent),
-        requester=RequestAgent(),
-        outbox=Outbox(
-            sending_enabled=settings.sending_enabled,
+    async with AsyncExitStack() as stack:
+        searcher = await _searcher(args, brokers, extract_agent, stack)
+        if searcher is None:
+            return 2
+        checkpoints = data_dir / "checkpoints" / household.id
+        workflow = build_workflow(
+            scout=ScoutAgent(searcher),
+            matcher=MatchAgent(match_agent),
+            requester=RequestAgent(),
+            outbox=Outbox(
+                sending_enabled=settings.sending_enabled,
+                evidence=evidence,
+                reply_to=household.contact_email,
+            ),
             evidence=evidence,
-            reply_to=household.contact_email,
-        ),
-        evidence=evidence,
-        checkpoint_dir=data_dir / "checkpoints" / household.id,
-    )
-    checkpoints = data_dir / "checkpoints" / household.id
-    report = await run_cycle(
-        workflow, CycleRequest(household=household, brokers=load_catalog(args.catalog))
-    )
+            checkpoint_dir=checkpoints,
+        )
+        report = await run_cycle(workflow, CycleRequest(household=household, brokers=brokers))
     clear_checkpoints(checkpoints)
     print("\n".join(report.summary_lines()))
     return 0

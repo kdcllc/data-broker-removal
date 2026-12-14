@@ -28,7 +28,7 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 
 | Agent | Job | State |
 |-------|-----|-------|
-| Scout | Find each person's listings on each broker | Built behind a `SiteSearcher` protocol; fixture searcher now, Playwright worker next |
+| Scout | Find each person's listings on each broker | Built: fixture, saved-page and browser searchers; real broker flows not yet captured |
 | Match | Decide if a listing is that person: rules, then an MAF agent on Azure OpenAI for the grey zone | Built |
 | Request | Write the request from templates, with the right legal basis | Built |
 | Outbox | Send only through the gate and a configured transport | Built (gate off) |

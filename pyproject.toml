@@ -10,6 +10,7 @@ dependencies = [
   "agent-framework-core==1.27.0",
   "pydantic>=2.7,<3",
   "pyyaml>=6,<7",
+  "beautifulsoup4==4.15.0",  # reads broker results pages (html.parser, no lxml)
 ]
 
 [project.optional-dependencies]
@@ -19,6 +20,14 @@ azure = [
   "azure-identity>=1.17,<2",
   "aiohttp>=3.9,<4",  # needed by azure-identity's async credential
 ]
+browser = [
+  # Headless Chromium for the Scout's live searcher. Browsers come separately:
+  # playwright install chromium
+  "playwright==1.66.0",
+]
+
+[dependency-groups]
+# Installed by `uv sync` by default; left out of the image with `--no-dev`.
 dev = [
   "pytest>=8,<9",
   "pytest-asyncio>=0.23,<2",
@@ -31,6 +40,9 @@ dbr = "dbr.cli:main"
 [build-system]
 requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
+
+[tool.uv]
+required-version = ">=0.11"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dbr"]

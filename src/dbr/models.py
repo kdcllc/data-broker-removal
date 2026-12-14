@@ -172,6 +172,39 @@ class RemovalAction(_Record):
     status_reason: str = ""
 
 
+class SearchStatus(StrEnum):
+    FOUND = "found"  # the page loaded and showed this person's listings
+    NONE = "none"  # the page loaded and showed no listing for this person
+    BLOCKED = "blocked"  # a bot check or block page: not solved, not retried
+    NO_FLOW = "no_flow"  # no verified search flow for this broker yet
+    ERROR = "error"  # anything else went wrong; details stay out of records
+
+
+class SearchOutcome(_Record):
+    """What one search of one broker for one person came to. Ids and a count only."""
+
+    household_id: Slug
+    person_id: Slug
+    broker_id: Slug
+    status: SearchStatus
+    count: int = Field(default=0, ge=0)
+
+
+class SearchReport(_Record):
+    """A ``SiteSearcher``'s answer: the listings it found and how the search went."""
+
+    listings: list[Listing] = Field(default_factory=list)
+    outcome: SearchOutcome
+
+
+def search_counts(outcomes: list[SearchOutcome]) -> dict[str, int]:
+    """Searches per status, every status present (zero when none)."""
+    counts = {str(s): 0 for s in SearchStatus}
+    for o in outcomes:
+        counts[str(o.status)] += 1
+    return counts
+
+
 class CycleRequest(_Record):
     """Input to one workflow run: one household, one list of brokers."""
 
@@ -184,12 +217,14 @@ class ScoutResult(_Record):
     request: CycleRequest
     listings: list[Listing]
     skipped_people: list[str] = Field(default_factory=list)  # person ids with no consent
+    search_outcomes: list[SearchOutcome] = Field(default_factory=list)
 
 
 class MatchBatch(_Record):
     request: CycleRequest
     results: list[MatchResult]
     skipped_people: list[str] = Field(default_factory=list)
+    search_outcomes: list[SearchOutcome] = Field(default_factory=list)
 
 
 class ActionBatch(_Record):
@@ -197,6 +232,7 @@ class ActionBatch(_Record):
     matches: list[MatchResult]
     actions: list[RemovalAction]
     skipped_people: list[str] = Field(default_factory=list)
+    search_outcomes: list[SearchOutcome] = Field(default_factory=list)
 
 
 class CycleReport(_Record):
@@ -209,6 +245,7 @@ class CycleReport(_Record):
     actions: list[RemovalAction]
     skipped_people: list[str]
     sending_enabled: bool
+    searches: dict[str, int] = Field(default_factory=dict)  # search status -> count
 
     def summary_lines(self) -> list[str]:
         """Ids and counts only: safe to print and to log."""
@@ -221,6 +258,8 @@ class CycleReport(_Record):
             f"requests held {held} · sent {sent} · sending "
             + ("on" if self.sending_enabled else "off"),
         ]
+        if self.searches:
+            lines.append("searches " + " · ".join(f"{k} {v}" for k, v in self.searches.items()))
         for a in self.actions:
             lines.append(
                 f"  {a.person_id} @ {a.broker_id}: {a.channel} {a.legal_basis} -> {a.status}"

@@ -17,8 +17,10 @@ graph workflow, checkpointed after every step:
 scout ──▶ match ──▶ request ──▶ outbox
 ```
 
-- **Scout** searches each broker for each family member. Today it reads saved search
-  results; the Playwright browser worker is the next piece.
+- **Scout** searches each broker for each family member: one results page per person per
+  broker per cycle, from saved results, saved pages or a headless browser. A bot check
+  is recorded as blocked and left alone. Real broker search flows are not captured yet,
+  so on live brokers it records "no flow" for now.
 - **Match** decides whether a listing is really that person. Clear cases are settled by
   rules; the grey zone goes to an MAF agent on a small Azure OpenAI model. With no model,
   unsure listings are checked again next cycle, never filed on a guess.
@@ -41,16 +43,37 @@ Each family member is a separate profile with a recorded consent value (`self`, 
 ## Run it
 
 ```bash
-pip install -e ".[dev]"
-dbr check --household ~/.local/share/dbr/household.yaml
-dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
-pytest
+uv sync          # Python 3.12, the locked dependencies and the dev tools
+uv run dbr check --household ~/.local/share/dbr/household.yaml
+uv run dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
+uv run pytest
 ```
+
+The Scout has three searchers. `fixtures` (the default) reads saved JSON results.
+`saved` loads saved results pages (`<host>.html`) through the search flows, with no
+network. `browser` loads each results page in headless Chromium:
+
+```bash
+# saved pages (the fictional test brokers)
+uv run dbr run --household examples/household.example.yaml \
+  --catalog tests/fixtures/search_catalog.yaml --flows tests/fixtures/search_flows.yaml \
+  --searcher saved --pages tests/fixtures/pages
+
+# headless Chromium
+uv sync --extra browser
+uv run playwright install chromium
+uv run dbr run --household ~/.local/share/dbr/household.yaml --searcher browser
+```
+
+The bundled `src/dbr/catalog/search_flows.yaml` is empty on purpose: each broker's flow
+is added only after it is captured and verified against that broker's live site. Until
+then the browser searcher records `no_flow` for that broker. The run summary prints how
+many searches were found, none, blocked, no_flow and error, never names.
 
 Optional Azure OpenAI for the match agent (signs in with your Azure identity, no key):
 
 ```bash
-pip install -e ".[azure]"
+uv sync --extra azure
 export AZURE_OPENAI_ENDPOINT=https://<your-resource>.openai.azure.com
 export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 ```
@@ -61,7 +84,7 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 |-------|-------|
 | Agent core: models, scout, match, request, outbox, workflow, CLI | Built |
 | Broker catalog | Seed list; contact channels imported next |
-| Browser worker (Playwright on Container Apps) | Next |
+| Browser searcher (saved pages and headless Chromium) | Built; real broker flows not yet captured |
 | Inbox and repair agents | Planned |
 | Azure Container Apps infrastructure (Terraform, image, pipelines) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
 | Sending requests | Off until the owner says yes |
@@ -74,7 +97,7 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 - Checkpoints hold the household's details while a cycle runs, so they stay in the data
   directory (an encrypted volume on Azure) and are deleted when the cycle finishes.
 - A child's request is written by their parent or guardian and cites no law.
-- No CAPTCHA solvers.
+- No CAPTCHA solvers, and one results page per person per broker per cycle.
 
 ## License
 
