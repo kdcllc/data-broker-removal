@@ -1,0 +1,6 @@
+{"listings": [
+  {"url": "https://spokeo.example.test/Avery-Example/NC/Springfield/p1", "name": "Avery Example", "age": 46,
+   "locations": ["Springfield, NC", "Riverton, VA"], "phones": ["(555) 0100"], "relatives": ["Jordan Example"]},
+  {"url": "https://spokeo.example.test/Avery-Example/CA/Fresno/p2", "name": "Avery Example", "age": 71,
+   "locations": ["Fresno, CA"], "relatives": ["Pat Other"]}
+]}

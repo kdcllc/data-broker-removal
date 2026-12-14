@@ -1,0 +1,24 @@
+"""Builds the Azure OpenAI match agent offline; no network call is made."""
+
+import pytest
+
+from dbr.config import Settings
+from dbr.llm import build_match_agent
+
+pytest.importorskip("agent_framework_openai")
+pytest.importorskip("azure.identity.aio")
+
+
+def test_no_endpoint_means_rules_only():
+    assert build_match_agent(Settings.from_env({})) is None
+
+
+def test_agent_builds_without_calling_azure():
+    s = Settings.from_env(
+        {
+            "AZURE_OPENAI_ENDPOINT": "https://example-resource.openai.example.test",
+            "AZURE_OPENAI_DEPLOYMENT": "match-model",
+        }
+    )
+    agent = build_match_agent(s)
+    assert agent is not None and agent.name == "match"

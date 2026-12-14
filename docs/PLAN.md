@@ -1,0 +1,73 @@
+# Plan
+
+Ground truth for scope and decisions. The longer research (16 open source projects,
+paid services, legal routes, costs) lives in the owner's plan document, "Removing your
+data from brokers: open source tools and an Azure agent plan" (2026-12-14).
+
+## Who it is for, and in what order
+
+**First: the owner and their family.** The system runs for one household, one profile
+per family member, before it serves anyone else. Customers, sign-up, billing and
+multi-tenant features wait until the personal use works and a lawyer has reviewed the
+customer terms.
+
+The design is ready for that later step: every record carries `household_id` (the tenant
+key), each person carries a consent value, and nothing is hard-wired to one family.
+
+## Decisions (owner, 2026-12-14)
+
+| Decision | Choice |
+|----------|--------|
+| Manual steps | None. The workflow is fully agentic; unsure matches are rechecked next cycle instead of asking anyone |
+| Agent framework | Microsoft Agent Framework, Python (`agent-framework-core`, pinned). Not Semantic Kernel |
+| Hosting | Azure Container Apps for every part (jobs for the workers, a scale-to-zero app if a page is ever needed). Not Functions |
+| Repository | Public. No personal data, secrets or Azure IDs, ever |
+| Sending | Off until the owner says yes |
+
+## Agents
+
+| Agent | Job | State |
+|-------|-----|-------|
+| Scout | Find each person's listings on each broker | Built behind a `SiteSearcher` protocol; fixture searcher now, Playwright worker next |
+| Match | Decide if a listing is that person: rules, then an MAF agent on Azure OpenAI for the grey zone | Built |
+| Request | Write the request from templates, with the right legal basis | Built |
+| Outbox | Send only through the gate and a configured transport | Built (gate off) |
+| Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Planned |
+| Repair | When a site flow breaks, propose and test a fixed flow against saved pages | Planned |
+
+## Hurdles, with no manual steps
+
+| Hurdle | Approach |
+|--------|----------|
+| CAPTCHA or bot checks on forms | Use email or the broker's privacy portal instead; form-only sites are skipped. No CAPTCHA solvers |
+| Email confirmation links | Inbox agent opens links only on the broker's own domain |
+| Phone checks, ID uploads | Not attempted; skipped |
+| Wrong-person matches | Match agent files only high-confidence hits; the rest are rechecked |
+| Listings coming back | Re-scan every 30 to 45 days |
+
+States without a deletion law (North Carolina among them) get a voluntary request that
+cites no law. Expect roughly 50 to 65% of people-search listings removed over a few months,
+never zero.
+
+## Phases
+
+Each phase goes through the agent-kit `/feature` workflow.
+
+1. **Agent core (this PR).** Models with `household_id`, per-member profiles with consent,
+   scout/match/request/outbox agents, MAF workflow with checkpoints, evidence log, CLI,
+   tests and CI with secret scanning.
+2. **Workers on Azure.** Broker catalog import (contact channels from each broker's own
+   privacy page or an open dataset), Playwright browser worker, email transport from a
+   dedicated alias mailbox, Container Apps jobs and Key Vault (Terraform), monthly
+   schedule. Sending stays off.
+3. **Inbox and repair agents**, re-scans, and the evidence pack for complaints.
+4. **Turn sending on**, once the owner says yes, starting with a small first batch.
+
+Later, only after the above works for the family and a lawyer reviews the terms: the
+platform phases from the plan document (customer sign-up and authority, agents at scale,
+operations).
+
+## Running cost (personal use)
+
+About $5 to $20 a month: Container Apps jobs inside the free grant, a small Azure OpenAI
+model, Key Vault, storage and a registry.
