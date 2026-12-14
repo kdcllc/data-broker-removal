@@ -48,3 +48,19 @@ def test_cli_validation_errors_never_echo_values(tmp_path, capsys, monkeypatch):
     code = main(["run", "--household", str(bad), "--fixtures", str(tmp_path)])
     err = capsys.readouterr().err
     assert code == 2 and "consent" in err and "Secret Person" not in err and "maybe" not in err
+
+
+def test_check_reports_counts_only(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("DBR_SENDING_ENABLED", raising=False)
+    code = main(["check", "--household", str(EXAMPLE), "--data-dir", str(tmp_path / "d")])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "3 members, 2 may act" in out and "data directory: writable" in out
+    assert "sending: off" in out
+    assert not any(n in out for n in NAMES)
+    assert not list((tmp_path / "d").iterdir())  # leaves nothing behind
+
+
+def test_check_fails_on_a_missing_household(tmp_path, capsys):
+    code = main(["check", "--household", str(tmp_path / "nope.yaml")])
+    assert code == 2 and "dbr:" in capsys.readouterr().err

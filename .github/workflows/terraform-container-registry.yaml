@@ -1,0 +1,57 @@
+# Domain stack workflow for resources/container-registry, calling the shared tf-deploy-base.yaml.
+# Pull requests only plan, and only once Azure is connected (repository variable
+# AZURE_DEPLOY_ENABLED = true) and the branch is in this repository. Apply and
+# destroy run only by hand from the Actions tab; destroy also needs the
+# confirm_destroy box.
+name: Terraform Container Registry
+
+on:
+  pull_request:
+    paths:
+      - 'resources/container-registry/**'
+      - 'modules/**'
+      - '.github/workflows/tf-deploy-base.yaml'
+      - '.github/workflows/terraform-container-registry.yaml'
+  workflow_dispatch:
+    inputs:
+      terraform_action:
+        description: 'Terraform action'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: plan
+      confirm_destroy:
+        description: '⚠️ DESTROY: tick to confirm teardown of this stack (required when action = destroy)'
+        required: false
+        type: boolean
+        default: false
+      environment:
+        description: 'Environment'
+        required: true
+        type: choice
+        options:
+          - prod
+        default: prod
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.AZURE_DEPLOY_ENABLED == 'true' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/tf-deploy-base.yaml
+    with:
+      working_directory: resources/container-registry
+      tfvars_file: envs/${{ inputs.environment || 'prod' }}.tfvars
+      terraform_action: ${{ inputs.terraform_action || 'plan' }}
+      environment: ${{ inputs.environment || 'prod' }}
+      backend_state_key: tfstate.dbr.container-registry.${{ inputs.environment || 'prod' }}
+      confirm_destroy: ${{ inputs.confirm_destroy || false }}
+    secrets: inherit

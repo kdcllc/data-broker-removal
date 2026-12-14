@@ -5,6 +5,14 @@ their removal. Python 3.12 on Microsoft Agent Framework, hosted on Azure Contain
 Used first for the owner and their family; built to grow into a multi-household platform.
 Plan and scope: `docs/PLAN.md`.
 
+## Infrastructure
+
+Terraform lives in `modules/` (library modules) and `resources/<domain>/` (one stack
+per domain, `envs/prod.tfvars`, `stack-decision.md`). Follow the kdcllc-azure
+`terraform-azure` conventions: `providers.tf` only, cross-stack reads through `data`
+blocks only, never apply or destroy from an agent session. The job's
+`DBR_SENDING_ENABLED` stays `"false"`. See `docs/DEPLOY.md`.
+
 ## Non-negotiables
 
 - **This repo is public.** Never commit real personal data (names, addresses, phones,
