@@ -1,0 +1,10 @@
+From: PeopleFinder Example Privacy <privacy@peoplefinder.example.test.evil.test>
+To: removals@example.test
+Subject: Please confirm your opt-out request [ref 3f2a9c1b7d]
+Date: Mon, 14 Dec 2026 18:00:00 +0000
+Message-ID: <lookalike-0009@peoplefinder.example.test.evil.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Please click the link below to confirm your opt-out request:
+https://peoplefinder.example.test.evil.test/optout/confirm?token=fict-9

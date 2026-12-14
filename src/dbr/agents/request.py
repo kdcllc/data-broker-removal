@@ -2,7 +2,8 @@
 
 Letters come from fixed templates, not from a model, so they can never promise, claim
 or cite something untrue. The contact address always comes from the broker catalog,
-never from the listing's own text.
+never from the listing's own text. The subject ends with ``[ref <first ten hex characters
+of the listing key>]``, which the Inbox agent reads back from a broker's reply.
 """
 
 from __future__ import annotations
@@ -104,7 +105,11 @@ class RequestAgent:
             "channel": channel,
             "legal_basis": basis,
             "to": to,
-            "subject": f"Personal information deletion request ({broker.name})",
+            # The ref token ties a broker's reply to this request without any name.
+            "subject": (
+                f"Personal information deletion request ({broker.name}) "
+                f"[ref {match.listing.key[:10]}]"
+            ),
         }
         if channel is Channel.NONE:
             return RemovalAction(

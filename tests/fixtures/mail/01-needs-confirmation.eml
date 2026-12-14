@@ -1,0 +1,35 @@
+Return-Path: <privacy@peoplefinder.example.test>
+Authentication-Results: mail.example.test; spf=pass smtp.mailfrom=peoplefinder.example.test; dkim=pass header.d=peoplefinder.example.test; dmarc=pass header.from=peoplefinder.example.test
+From: PeopleFinder Example Privacy <privacy@peoplefinder.example.test>
+To: removals@example.test
+Subject: Re: Personal information deletion request (PeopleFinder Example) [ref 3f2a9c1b7d]
+Date: Mon, 14 Dec 2026 10:00:00 +0000
+Message-ID: <confirm-0001@peoplefinder.example.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1"
+
+--b1
+Content-Type: text/plain; charset="utf-8"
+
+Hello,
+
+We received your opt-out request. Please click the link below to confirm your
+opt-out request. The link expires in 72 hours.
+
+Confirm: https://peoplefinder.example.test/optout/confirm?token=fict-0001
+
+Help center: https://help.tracker.test/faq
+
+Thank you,
+PeopleFinder Example
+
+--b1
+Content-Type: text/html; charset="utf-8"
+
+<html><body>
+<p>Please click the link below to confirm your opt-out request.</p>
+<p><a href="https://peoplefinder.example.test/optout/confirm?token=fict-0001">Confirm</a></p>
+<p><a href="https://help.tracker.test/faq">Help center</a></p>
+</body></html>
+
+--b1--

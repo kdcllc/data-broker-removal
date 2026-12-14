@@ -1,0 +1,10 @@
+From: Shop Example <orders@shop.example.test>
+To: removals@example.test
+Subject: Please confirm your email address
+Date: Mon, 14 Dec 2026 15:00:00 +0000
+Message-ID: <shop-0006@shop.example.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Click the link to confirm your email address:
+https://shop.example.test/confirm?token=fict-6

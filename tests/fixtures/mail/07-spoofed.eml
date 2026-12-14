@@ -1,0 +1,11 @@
+Authentication-Results: mail.example.test; spf=fail smtp.mailfrom=peoplefinder.example.test; dkim=none; dmarc=fail header.from=peoplefinder.example.test
+From: PeopleFinder Example Privacy <privacy@peoplefinder.example.test>
+To: removals@example.test
+Subject: Action needed: confirm your opt-out [ref 3f2a9c1b7d]
+Date: Mon, 14 Dec 2026 16:00:00 +0000
+Message-ID: <spoof-0007@spoofer.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Please click the link below to confirm your opt-out request:
+https://peoplefinder.example.test/optout/confirm?token=fict-spoof

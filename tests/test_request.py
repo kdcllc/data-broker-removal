@@ -84,3 +84,14 @@ def test_minor_gets_a_guardian_letter_signed_by_the_parent(household, brokers):
     assert "parent or guardian of Riley Example" in a.body
     assert a.body.rstrip().endswith("Avery Example")  # signed by the guardian
     assert a.legal_basis is LegalBasis.VOLUNTARY
+
+
+def test_subject_carries_a_reference_token_and_no_name(household, brokers):
+    from dbr.agents.inbox import parse_ref
+
+    spokeo = next(b for b in brokers if b.id == "spokeo")
+    m = match_for(household, "parent-1", "spokeo")
+    a = RequestAgent().compose(household, spokeo, m)
+    assert a.subject == f"Personal information deletion request (Spokeo) [ref {m.listing.key[:10]}]"
+    assert parse_ref(a.subject) == m.listing.key[:10]
+    assert "Avery" not in a.subject

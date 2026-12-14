@@ -29,6 +29,9 @@ scout ──▶ match ──▶ request ──▶ outbox
   everywhere else, including North Carolina, it is a polite voluntary request.
 - **Outbox** is the only way anything leaves. Its send gate is **off by default**: every
   request is held until you turn sending on.
+- **Inbox** (`dbr inbox`, run separately) reads broker replies in the household's alias
+  mailbox and, for an authenticated broker mail, opens its confirmation link on the
+  broker's own domain (plain GET, no browser), behind the same gate.
 
 Every step writes an append-only evidence log with ids, never names or contact details.
 
@@ -78,6 +81,76 @@ export AZURE_OPENAI_ENDPOINT=https://<your-resource>.openai.azure.com
 export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 ```
 
+## Email
+
+Each household has a dedicated alias mailbox (`contact_email` in the household file):
+requests ask brokers to reply there, and nothing else is read.
+
+- **Out.** With `DBR_SMTP_HOST`, `DBR_SMTP_USERNAME` and `DBR_SMTP_PASSWORD` set,
+  `dbr run` gives the Outbox an SMTP transport that sends as the alias, over STARTTLS
+  (or implicit TLS on port 465) with certificate checks, never in plaintext. The send
+  gate still decides: with sending off nothing is sent. Each subject ends with a
+  `[ref ...]` token so replies tie back to their request without a name.
+- **In.** `dbr inbox` reads new mail over IMAP (`DBR_IMAP_HOST`; the login defaults to
+  the SMTP one), read-only: nothing is marked, moved or deleted. Mail from a catalog
+  broker's domain is sorted into confirmed, needs confirmation, needs info, rejected,
+  auto reply or unknown, by rules and, when configured, the Azure OpenAI model (the
+  subject and up to 4,000 characters of the mail text then go to the owner's Azure
+  OpenAI deployment).
+- **Who sent it.** Only the `Authentication-Results` header written by your own
+  receiving server counts: set `DBR_IMAP_AUTHSERV_ID` to its authserv-id. **Without
+  `DBR_IMAP_AUTHSERV_ID` no mail is ever authenticated.** A pass is read only from the
+  topmost `Authentication-Results` header of the whole mail, only when it carries that
+  authserv-id; it is `dmarc=pass` for the
+  From domain, or `dkim=pass` with `header.d` equal to the From domain or to the
+  catalog broker's domain (no other parent). Headers are read raw, never decoded: a
+  header holding an encoded word (`=?`), a quote, a backslash, unbalanced parentheses,
+  a stray token, non-ASCII or control characters, or two DMARC results proves nothing,
+  and a result naming one property twice is ignored; so does a mail whose header block
+  mixes line endings or holds a bare CR, and a From address holding an encoded word. A plain SPF or DMARC fail from
+  that server, two From headers or a malformed From make a mail suspicious. Anything
+  else is unverified: it is still classified, but a "removed" reply is counted as
+  `unverified_confirmed`, never `confirmed`, and no link in it is opened. **Your mail
+  provider must add its own `Authentication-Results` header and strip incoming ones
+  that carry its authserv-id (RFC 8601 section 5)**; check that before setting the id.
+- **Confirmation links.** A link is opened only when the mail answers one of our
+  requests (its `[ref ...]` matches a request this household sent to that broker),
+  holds exactly one link on the broker's site (https, port 443), asks to confirm (the
+  link, its anchor text or its line says confirm, verify, validate or activate), and
+  says nothing about undoing, restoring, keeping or accounts (nor cancel, stop, revert,
+  "opt back in", "not you", sign in and the like, nor that the removal is already
+  done), anywhere in the mail. The whole mail is read the way a person would see it:
+  plain and HTML parts together, hidden HTML, comments and scripts removed, words
+  checked even when split by tags, dashes, zero-width characters or soft hyphens.
+  Anything unusual (letters outside ASCII, a hidden link, a `<base>` tag, a second
+  link on the broker's site) and the link is left alone (`no_link`, with a short
+  reason). The sender must be authenticated and the rules, never the model, must have
+  seen the confirmation request. It is opened only once and only when sending is on,
+  as a plain GET with no browser, no JavaScript and no form, within 30 seconds in all;
+  up to three redirects are followed by hand, each checked against the broker's domain
+  (https, port 443) and for the same bad words before it is requested. ID uploads and
+  phone checks are never attempted. Missing a confirmation is cheap: the request is
+  sent again later.
+- **Rechecks.** An unknown mail or a link held because sending is off is read again on
+  each run, at most 10 times; after that it is recorded `expired` and the mail is not
+  read again, so a link held that long is never opened. At most 1,000 mails wait for a
+  recheck; past that the oldest is dropped with an `inbox_dropped` evidence line. A mail
+  the server fails to return stops the run's reading at that mail, which is read again
+  next run; after three such runs it is skipped (`inbox_skipped`), reading moves on
+  past it, and it waits as a recheck. A recheck the server fails to return counts
+  toward the 10 tries. If the mailbox's UIDVALIDITY changes, the saved position is reset
+  (`inbox_reset` in the evidence log) and links already attempted are not opened again.
+
+```bash
+uv run dbr inbox --household ~/.local/share/dbr/household.yaml
+# saved mail, no server (the fictional fixtures)
+uv run dbr inbox --household examples/household.example.yaml \
+  --catalog tests/fixtures/search_catalog.yaml --mailbox-dir tests/fixtures/mail
+```
+
+It prints counts by kind and link status, unverified "removed" replies on their own
+line, whether sender checks are on, and `sending: off|ON`, never addresses or names. In Azure the mail settings are Container Apps secrets backed by Key Vault.
+
 ## Status
 
 | Piece | State |
@@ -85,7 +158,8 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 | Agent core: models, scout, match, request, outbox, workflow, CLI | Built |
 | Broker catalog | Seed list; contact channels imported next |
 | Browser searcher (saved pages and headless Chromium) | Built; real broker flows not yet captured |
-| Inbox and repair agents | Planned |
+| Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
+| Repair agent | Planned |
 | Azure Container Apps infrastructure (Terraform, image, pipelines) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
 | Sending requests | Off until the owner says yes |
 

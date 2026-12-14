@@ -1,0 +1,19 @@
+Authentication-Results: mail.example.test; spf=pass smtp.mailfrom=lookup.example.test; dkim=pass header.d=lookup.example.test; dmarc=pass header.from=lookup.example.test
+From: Lookup Example Support <support@lookup.example.test>
+To: removals@example.test
+Subject: Re: Personal information deletion request (Lookup Example) [ref 9e8d7c6b5a]
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Message-ID: <info-0003@lookup.example.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+
+Hello,
+
+Before we can process your request, please send a copy of your government-issued
+photo ID. You can upload it here: https://lookup.example.test/verify-id?case=fict-3
+and click the link to confirm your upload.
+
+Lookup Example Support
+
+On Mon, 14 Dec 2026, removals@example.test wrote:
+> Please confirm by reply once it is done.
