@@ -20,7 +20,10 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     PATH=/app/.venv/bin:$PATH
 RUN useradd --create-home --uid 10001 dbr
 COPY --from=build /app/.venv /app/.venv
-RUN python -m playwright install --with-deps chromium \
+# Playwright's bundled Node driver needs libatomic1 before it can install anything.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && python -m playwright install --with-deps chromium \
     && chmod -R a+rX /opt/ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 USER dbr
