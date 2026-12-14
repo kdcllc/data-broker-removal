@@ -56,7 +56,9 @@ Each phase goes through the agent-kit `/feature` workflow.
 1. **Agent core (this PR).** Models with `household_id`, per-member profiles with consent,
    scout/match/request/outbox agents, MAF workflow with checkpoints, evidence log, CLI,
    tests and CI with secret scanning.
-2. **Workers on Azure.** Broker catalog import (contact channels from each broker's own
+2. **Workers on Azure.** Container Apps infrastructure first: six Terraform domain
+   stacks, the `dbr` image and per-stack plan/apply workflows (see `DEPLOY.md`); the
+   job runs `dbr check` until the browser worker lands. Then broker catalog import (contact channels from each broker's own
    privacy page or an open dataset), Playwright browser worker, email transport from a
    dedicated alias mailbox, Container Apps jobs and Key Vault (Terraform), monthly
    schedule. Sending stays off.

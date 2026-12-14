@@ -34,3 +34,42 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  terraform:
+    # Tier 1, no Azure credentials: fmt, then init without a backend and validate
+    # every module and stack.
+    runs-on: ubuntu-latest
+    env:
+      TF_PLUGIN_CACHE_DIR: ${{ github.workspace }}/.terraform-plugin-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.15.8"
+          terraform_wrapper: false
+      - name: Format
+        run: terraform fmt -check -recursive -diff
+      - name: Validate
+        run: |
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          for dir in modules/* resources/*; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+  image:
+    # Builds the image without pushing it, and runs `dbr check` on the example.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t dbr:ci .
+      - name: Check
+        run: |
+          docker run --rm \
+            -v "$PWD/examples:/data:ro" \
+            -e DBR_HOUSEHOLD_FILE=/data/household.example.yaml \
+            -e DBR_DATA_DIR=/tmp/dbr \
+            dbr:ci check

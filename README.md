@@ -42,6 +42,7 @@ Each family member is a separate profile with a recorded consent value (`self`, 
 
 ```bash
 pip install -e ".[dev]"
+dbr check --household ~/.local/share/dbr/household.yaml
 dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
 pytest
 ```
@@ -62,7 +63,7 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 | Broker catalog | Seed list; contact channels imported next |
 | Browser worker (Playwright on Container Apps) | Next |
 | Inbox and repair agents | Planned |
-| Azure Container Apps infrastructure | Planned |
+| Azure Container Apps infrastructure (Terraform, image, pipelines) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
 | Sending requests | Off until the owner says yes |
 
 ## Safety

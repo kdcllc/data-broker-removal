@@ -1,0 +1,51 @@
+# Builds the dbr image and pushes it to the registry from the container-registry
+# stack. Runs on pushes to main that touch the app, or by hand. It needs Azure
+# connected (repository variable AZURE_DEPLOY_ENABLED = true) and the registry
+# name in the ACR_NAME variable of the prod environment.
+name: Image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'pyproject.toml'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/image.yaml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  push:
+    if: github.event_name == 'workflow_dispatch' || vars.AZURE_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Azure Login
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and push
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+        run: |
+          if [ -z "${ACR_NAME}" ]; then
+            echo "::error::Set the ACR_NAME variable on the prod environment."
+            exit 1
+          fi
+          az acr login --name "${ACR_NAME}"
+          SERVER="${ACR_NAME}.azurecr.io"
+          docker build -t "${SERVER}/dbr:${GITHUB_SHA}" -t "${SERVER}/dbr:latest" .
+          docker push "${SERVER}/dbr:${GITHUB_SHA}"
+          docker push "${SERVER}/dbr:latest"

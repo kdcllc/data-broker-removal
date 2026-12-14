@@ -38,3 +38,11 @@ _memory/work/
 _memory/loop/breaker-state.json
 _memory/loop/ledger.jsonl
 _memory/loop/attempts/
+
+# Terraform plans and local overrides
+tfplan
+tfplan.txt
+*.tfplan
+override.tf
+*_override.tf
+.terraform-plugin-cache/
