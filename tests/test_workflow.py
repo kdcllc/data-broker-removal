@@ -62,3 +62,52 @@ async def test_report_summary_has_ids_not_names(tmp_path, household, brokers):
     report = await run_cycle(wf, CycleRequest(household=household, brokers=brokers))
     out = "\n".join(report.summary_lines())
     assert "parent-1" in out and not any(n in out for n in NAMES)
+
+
+async def test_search_outcomes_survive_a_checkpointed_run(tmp_path, household):
+    from agent_framework import FileCheckpointStorage
+
+    from dbr.catalog import load_catalog
+    from dbr.search import BrowserSearcher, SavedPageFetcher, load_flows
+    from dbr.workflow import CHECKPOINT_TYPES
+
+    brokers = load_catalog(FIXTURES / "search_catalog.yaml")
+    flows = load_flows(FIXTURES / "search_flows.yaml", brokers)
+    evidence = EvidenceLog(tmp_path, household.id)
+    wf = build_workflow(
+        scout=ScoutAgent(BrowserSearcher(SavedPageFetcher(FIXTURES / "pages"), flows)),
+        matcher=MatchAgent(),
+        requester=RequestAgent(),
+        outbox=Outbox(sending_enabled=False, evidence=evidence),
+        evidence=evidence,
+        checkpoint_dir=tmp_path / "checkpoints",
+    )
+    report = await run_cycle(wf, CycleRequest(household=household, brokers=brokers))
+    assert report.searches == {"found": 2, "none": 2, "blocked": 2, "no_flow": 2, "error": 0}
+    assert "searches found 2 · none 2 · blocked 2 · no_flow 2 · error 0" in report.summary_lines()
+
+    # Every checkpoint loads back through the allow-list, outcomes included.
+    assert "dbr.models:SearchOutcome" in CHECKPOINT_TYPES
+    storage = FileCheckpointStorage(
+        tmp_path / "checkpoints", allowed_checkpoint_types=CHECKPOINT_TYPES
+    )
+    restored = await storage.list_checkpoints(workflow_name="removal-cycle")
+    files = list((tmp_path / "checkpoints").glob("*.json"))
+    assert len(files) >= 4 and len(restored) == len(files)  # a blocked type would be skipped
+    assert any("SearchOutcome" in str(c) for c in restored)
+
+    # The evidence log holds ids, statuses and counts for searches: no text, no URLs.
+    searches = [x for x in evidence.read() if x["step"] == "search"]
+    assert len(searches) == 8
+    assert set(searches[0]) == {
+        "at",
+        "household_id",
+        "step",
+        "cycle_id",
+        "person_id",
+        "broker_id",
+        "status",
+        "count",
+    }
+    text = evidence.path.read_text()
+    assert "http" not in text and not any(n in text for n in NAMES)

@@ -62,7 +62,7 @@ def test_image_holds_no_personal_data():
     ignore = (ROOT / ".dockerignore").read_text().splitlines()
     assert ignore[1] == "*"  # deny everything, then allow code only
     allowed = {line[1:] for line in ignore if line.startswith("!")}
-    assert allowed == {"pyproject.toml", "README.md", "LICENSE", "src/"}
+    assert allowed == {"pyproject.toml", "uv.lock", "README.md", "LICENSE", "src/"}
 
 
 def test_pull_requests_never_apply():

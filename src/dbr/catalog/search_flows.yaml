@@ -1,0 +1,12 @@
+# Search flows: how the Scout's browser searcher loads and reads each broker's
+# search-results page. See dbr/search/flows.py for the fields.
+#
+# Deliberately empty. Each real broker's flow (URL template and CSS selectors) must be
+# captured and verified against that broker's live site before it is added here. Never
+# guess a URL or selectors. Until a broker has a flow, the searcher records "no_flow"
+# for it and moves on.
+#
+# Rules for every flow: https only, on the broker's catalog domain or a subdomain of it;
+# one page load per person per broker per cycle; no CAPTCHA solving, no clicking through
+# bot checks, no following links.
+flows: []

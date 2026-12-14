@@ -1,8 +1,8 @@
-"""Build the Microsoft Agent Framework match agent on Azure OpenAI.
+"""Build the Microsoft Agent Framework agents on Azure OpenAI.
 
 Needs the ``azure`` extra. Signs in with a managed identity (DefaultAzureCredential), so
-no key is stored anywhere. Returns None when no endpoint is configured: the workflow
-then runs on rules alone.
+no key is stored anywhere. Each builder returns None when no endpoint is configured:
+matching then runs on rules alone, and the browser searcher uses selector flows only.
 """
 
 from __future__ import annotations
@@ -11,9 +11,10 @@ from typing import Any
 
 from dbr.agents.match import MATCH_INSTRUCTIONS
 from dbr.config import Settings
+from dbr.search.extract import EXTRACT_INSTRUCTIONS
 
 
-def build_match_agent(settings: Settings) -> Any | None:
+def _build_agent(settings: Settings, instructions: str, name: str) -> Any | None:
     if not (settings.azure_openai_endpoint and settings.azure_openai_deployment):
         return None
     from agent_framework import Agent
@@ -25,4 +26,13 @@ def build_match_agent(settings: Settings) -> Any | None:
         azure_endpoint=settings.azure_openai_endpoint,
         credential=DefaultAzureCredential(),
     )
-    return Agent(client=client, instructions=MATCH_INSTRUCTIONS, name="match")
+    return Agent(client=client, instructions=instructions, name=name)
+
+
+def build_match_agent(settings: Settings) -> Any | None:
+    return _build_agent(settings, MATCH_INSTRUCTIONS, "match")
+
+
+def build_extract_agent(settings: Settings) -> Any | None:
+    """Reads listings off a results page when a flow has no selectors."""
+    return _build_agent(settings, EXTRACT_INSTRUCTIONS, "extract")

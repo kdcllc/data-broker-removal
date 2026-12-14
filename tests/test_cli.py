@@ -64,3 +64,85 @@ def test_check_reports_counts_only(tmp_path, capsys, monkeypatch):
 def test_check_fails_on_a_missing_household(tmp_path, capsys):
     code = main(["check", "--household", str(tmp_path / "nope.yaml")])
     assert code == 2 and "dbr:" in capsys.readouterr().err
+
+
+def _saved_args(tmp_path):
+    return [
+        "run",
+        "--household",
+        str(EXAMPLE),
+        "--catalog",
+        str(FIXTURES / "search_catalog.yaml"),
+        "--searcher",
+        "saved",
+        "--pages",
+        str(FIXTURES / "pages"),
+        "--flows",
+        str(FIXTURES / "search_flows.yaml"),
+        "--data-dir",
+        str(tmp_path),
+    ]
+
+
+def test_cli_saved_searcher_prints_outcome_counts_and_no_names(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("DBR_SENDING_ENABLED", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    code = main(_saved_args(tmp_path))
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "searches found 2 · none 2 · blocked 2 · no_flow 2 · error 0" in out
+    assert not any(n in out for n in NAMES)
+    assert "http" not in out and "example.test" not in out
+    assert not list((tmp_path / "checkpoints").rglob("*.json"))
+
+
+def test_cli_saved_searcher_needs_pages(tmp_path, capsys):
+    args = _saved_args(tmp_path)
+    i = args.index("--pages")
+    del args[i : i + 2]
+    assert main(args) == 2 and "--pages" in capsys.readouterr().err
+
+
+def test_cli_rejects_a_flow_off_the_broker_domain(tmp_path, capsys):
+    flows = tmp_path / "flows.yaml"
+    flows.write_text(
+        "flows:\n  - broker_id: peoplefinder-example\n"
+        '    url_template: "https://elsewhere.example.test/s?q={full}"\n'
+    )
+    args = _saved_args(tmp_path)
+    args[args.index("--flows") + 1] = str(flows)
+    assert main(args) == 2 and "search flows" in capsys.readouterr().err
+
+
+def test_cli_fixtures_searcher_needs_fixtures(tmp_path, capsys):
+    code = main(["run", "--household", str(EXAMPLE), "--data-dir", str(tmp_path)])
+    assert code == 2 and "--fixtures" in capsys.readouterr().err
+
+
+def test_cli_browser_without_playwright_explains(tmp_path, capsys, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "playwright", None)
+    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
+    args = _saved_args(tmp_path)
+    args[args.index("saved")] = "browser"
+    code = main(args)
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "uv sync --extra browser" in err and "playwright install chromium" in err
+    assert len(err.strip().splitlines()) == 1
+
+
+def test_cli_browser_that_cannot_start_chromium_explains(tmp_path, capsys, monkeypatch):
+    import dbr.search.fetch as fetch
+
+    class NoChromium:
+        async def start(self):
+            raise RuntimeError("Executable doesn't exist")
+
+    monkeypatch.setattr(fetch, "import_playwright", lambda: NoChromium)
+    args = _saved_args(tmp_path)
+    args[args.index("saved")] = "browser"
+    code = main(args)
+    err = capsys.readouterr().err
+    assert code == 2 and "playwright install chromium" in err
