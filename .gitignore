@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+
+# Personal data and secrets: NEVER commit. Keep these outside the repo
+# (default data dir is ~/.local/share/dbr) or in Azure Key Vault.
+.env
+.env.*
+!.env.example
+*.local.yaml
+*.local.yml
+household*.yaml
+household*.yml
+!examples/household.example.yaml
+profiles/
+data/
+evidence/
+checkpoints/
+*.jsonl
+*.pem
+*.key
+*.pfx
+terraform.tfvars
+*.auto.tfvars
+.terraform/
+*.tfstate*
+_kit/
+_memory/.index/
+_memory/raw/
+_memory/work/
+_memory/loop/breaker-state.json
+_memory/loop/ledger.jsonl
+_memory/loop/attempts/
