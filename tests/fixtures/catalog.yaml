@@ -1,0 +1,4 @@
+brokers:
+  - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search, privacy_email: privacy@spokeo.example.test}
+  - {id: whitepages, name: Whitepages, domain: whitepages.com, kind: people_search, opt_out_url: "https://whitepages.example.test/suppression"}
+  - {id: radaris, name: Radaris, domain: radaris.com, kind: people_search}

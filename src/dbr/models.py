@@ -1,0 +1,231 @@
+"""Records passed between the agents.
+
+Every record carries ``household_id``. A household is the tenant: today it is the
+owner's own family; later, on the platform, each customer gets one. Keeping the key on
+every record now means the platform needs no data migration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+StateCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class Consent(StrEnum):
+    """Why we may act for this person. Each family member's data belongs to them."""
+
+    SELF = "self"  # the household owner, acting for themself
+    AGREED = "agreed"  # an adult family member who agreed to this
+    GUARDIAN = "guardian"  # a minor, acted for by their parent or guardian
+    NONE = "none"  # not recorded: the agents skip this person
+
+
+class _Record(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Address(_Record):
+    city: str
+    state: StateCode
+    street: str | None = None
+    postal_code: str | None = None
+
+
+class PersonProfile(_Record):
+    """One family member. Real values live outside the repo (local file or Key Vault)."""
+
+    id: Slug
+    full_name: str
+    other_names: list[str] = Field(default_factory=list)
+    birth_year: int | None = Field(default=None, ge=1900, le=2100)
+    addresses: list[Address] = Field(default_factory=list)
+    phones: list[str] = Field(default_factory=list)
+    emails: list[str] = Field(default_factory=list)
+    relatives: list[str] = Field(default_factory=list)
+    consent: Consent = Consent.NONE
+
+    @property
+    def may_act(self) -> bool:
+        return self.consent is not Consent.NONE
+
+    @property
+    def states(self) -> set[str]:
+        return {a.state for a in self.addresses}
+
+
+class Household(_Record):
+    """The tenant. Owner and family today; a customer account on the platform later."""
+
+    id: Slug
+    residence_state: StateCode
+    contact_email: str | None = None  # the alias mailbox requests ask brokers to reply to
+    members: list[PersonProfile]
+
+    def member(self, person_id: str) -> PersonProfile:
+        for m in self.members:
+            if m.id == person_id:
+                return m
+        raise KeyError(person_id)
+
+
+class BrokerKind(StrEnum):
+    PEOPLE_SEARCH = "people_search"
+    REGISTERED_BROKER = "registered_broker"
+
+
+class Hurdle(StrEnum):
+    CAPTCHA = "captcha"
+    PHONE = "phone"
+    ID_UPLOAD = "id_upload"
+    EMAIL_LINK = "email_link"
+    ACCOUNT = "account"
+
+
+class Broker(_Record):
+    id: Slug
+    name: str
+    domain: str
+    kind: BrokerKind
+    privacy_email: str | None = None
+    opt_out_url: str | None = None
+    hurdles: list[Hurdle] = Field(default_factory=list)
+
+
+class Listing(_Record):
+    """A record a broker shows. Its text came from the broker's site: untrusted data."""
+
+    household_id: Slug
+    person_id: Slug
+    broker_id: Slug
+    url: str
+    name: str
+    age: int | None = None
+    locations: list[str] = Field(default_factory=list)  # "City, ST"
+    phones: list[str] = Field(default_factory=list)
+    emails: list[str] = Field(default_factory=list)
+    relatives: list[str] = Field(default_factory=list)
+    found_at: datetime = Field(default_factory=utcnow)
+
+    @property
+    def key(self) -> str:
+        """Stable id for the evidence log, so the log never needs the listing's text."""
+        return hashlib.sha256(f"{self.broker_id}|{self.url}".encode()).hexdigest()[:16]
+
+
+class Decision(StrEnum):
+    FILE = "file"  # confident it is this person: request removal
+    SKIP = "skip"  # confident it is someone else
+    RECHECK = "recheck"  # not sure: leave it, look again next cycle
+
+
+class MatchResult(_Record):
+    household_id: Slug
+    person_id: Slug
+    listing: Listing
+    score: float = Field(ge=0.0, le=1.0)
+    decision: Decision
+    decided_by: str  # "rules" or "model"
+    reasons: list[str] = Field(default_factory=list)
+
+
+class LegalBasis(StrEnum):
+    CCPA = "ccpa"
+    STATE_PRIVACY_LAW = "state_privacy_law"
+    VOLUNTARY = "voluntary"
+
+
+class Channel(StrEnum):
+    EMAIL = "email"
+    WEB_FORM = "web_form"
+    NONE = "none"
+
+
+class ActionStatus(StrEnum):
+    HELD = "held"  # ready, waiting for the send gate
+    SENT = "sent"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+class RemovalAction(_Record):
+    household_id: Slug
+    person_id: Slug
+    broker_id: Slug
+    listing_key: str
+    channel: Channel
+    legal_basis: LegalBasis
+    to: str | None = None  # email address or form URL
+    subject: str
+    body: str
+    status: ActionStatus = ActionStatus.HELD
+    status_reason: str = ""
+
+
+class CycleRequest(_Record):
+    """Input to one workflow run: one household, one list of brokers."""
+
+    household: Household
+    brokers: list[Broker]
+    cycle_id: str = Field(default_factory=lambda: utcnow().strftime("%Y%m%dT%H%M%SZ"))
+
+
+class ScoutResult(_Record):
+    request: CycleRequest
+    listings: list[Listing]
+    skipped_people: list[str] = Field(default_factory=list)  # person ids with no consent
+
+
+class MatchBatch(_Record):
+    request: CycleRequest
+    results: list[MatchResult]
+    skipped_people: list[str] = Field(default_factory=list)
+
+
+class ActionBatch(_Record):
+    request: CycleRequest
+    matches: list[MatchResult]
+    actions: list[RemovalAction]
+    skipped_people: list[str] = Field(default_factory=list)
+
+
+class CycleReport(_Record):
+    household_id: Slug
+    cycle_id: str
+    listings_found: int
+    filed: int
+    skipped: int
+    rechecks: int
+    actions: list[RemovalAction]
+    skipped_people: list[str]
+    sending_enabled: bool
+
+    def summary_lines(self) -> list[str]:
+        """Ids and counts only: safe to print and to log."""
+        held = sum(a.status is ActionStatus.HELD for a in self.actions)
+        sent = sum(a.status is ActionStatus.SENT for a in self.actions)
+        lines = [
+            f"household {self.household_id} · cycle {self.cycle_id}",
+            f"listings found {self.listings_found} · to remove {self.filed} · "
+            f"not them {self.skipped} · recheck {self.rechecks}",
+            f"requests held {held} · sent {sent} · sending "
+            + ("on" if self.sending_enabled else "off"),
+        ]
+        for a in self.actions:
+            lines.append(
+                f"  {a.person_id} @ {a.broker_id}: {a.channel} {a.legal_basis} -> {a.status}"
+                + (f" ({a.status_reason})" if a.status_reason else "")
+            )
+        if self.skipped_people:
+            lines.append("no consent recorded, skipped: " + ", ".join(self.skipped_people))
+        return lines

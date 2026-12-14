@@ -1,0 +1,36 @@
+# FICTIONAL example household. Copy it OUTSIDE the repo (for example to
+# ~/.local/share/dbr/household.yaml), fill in real details there, and point
+# DBR_HOUSEHOLD_FILE at it. In Azure the same YAML is a Key Vault secret.
+# One entry per family member. Each person's data is theirs: record consent as
+#   self      - you, the household owner
+#   agreed    - an adult family member who agreed
+#   guardian  - a minor you act for as parent or guardian
+#   none      - not yet asked: the agents skip this person
+id: example-family
+residence_state: NC
+contact_email: removals@example.test
+members:
+  - id: parent-1
+    full_name: Avery Example
+    other_names: [Avery Q Example]
+    birth_year: 1980
+    addresses:
+      - {city: Springfield, state: NC}
+      - {city: Riverton, state: VA}
+    phones: ["555-0100"]
+    emails: [avery@example.test]
+    relatives: [Jordan Example]
+    consent: self
+  - id: parent-2
+    full_name: Jordan Example
+    birth_year: 1982
+    addresses:
+      - {city: Springfield, state: NC}
+    relatives: [Avery Example]
+    consent: agreed
+  - id: child-1
+    full_name: Riley Example
+    birth_year: 2010
+    addresses:
+      - {city: Springfield, state: NC}
+    consent: none

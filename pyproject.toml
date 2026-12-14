@@ -1,0 +1,53 @@
+[project]
+name = "data-broker-removal"
+version = "0.1.0"
+description = "Agentic removal of your own and your family's data from data brokers, on Microsoft Agent Framework and Azure Container Apps."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+  # Microsoft Agent Framework (Python). Pinned: the Python API had breaking changes in 2026.
+  "agent-framework-core==1.27.0",
+  "pydantic>=2.7,<3",
+  "pyyaml>=6,<7",
+]
+
+[project.optional-dependencies]
+azure = [
+  # Azure OpenAI through MAF's OpenAI connector, signed in with a managed identity.
+  "agent-framework-openai==1.18.2",
+  "azure-identity>=1.17,<2",
+  "aiohttp>=3.9,<4",  # needed by azure-identity's async credential
+]
+dev = [
+  "pytest>=8,<9",
+  "pytest-asyncio>=0.23,<2",
+  "ruff==0.17.7",
+]
+
+[project.scripts]
+dbr = "dbr.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dbr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["_kit", "_loop", "_memory", ".claude"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S"]

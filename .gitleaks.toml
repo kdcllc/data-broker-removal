@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "azure-subscription-or-tenant-id"
+description = "Azure subscription or tenant id next to its key name"
+regex = '''(?i)(subscription|tenant)[_-]?id["'\s:=]+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'''

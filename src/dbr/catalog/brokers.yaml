@@ -1,0 +1,16 @@
+# Seed catalog: the people-search sites that most smaller sites copy from (per the
+# IntelTechniques workbook and the Big-Ass Data Broker Opt-Out List). Public facts only.
+# privacy_email / opt_out_url are filled by the import step from each broker's own
+# privacy page; until then the request agent records "no channel" and moves on.
+brokers:
+  - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search, hurdles: [email_link]}
+  - {id: whitepages, name: Whitepages, domain: whitepages.com, kind: people_search, hurdles: [phone]}
+  - {id: radaris, name: Radaris, domain: radaris.com, kind: people_search, hurdles: [phone, account]}
+  - {id: intelius, name: Intelius, domain: intelius.com, kind: people_search, hurdles: [email_link]}
+  - {id: beenverified, name: BeenVerified, domain: beenverified.com, kind: people_search, hurdles: [email_link]}
+  - {id: truepeoplesearch, name: TruePeopleSearch, domain: truepeoplesearch.com, kind: people_search, hurdles: [captcha]}
+  - {id: fastpeoplesearch, name: FastPeopleSearch, domain: fastpeoplesearch.com, kind: people_search, hurdles: [captcha]}
+  - {id: infotracer, name: InfoTracer, domain: infotracer.com, kind: people_search, hurdles: []}
+  - {id: mylife, name: MyLife, domain: mylife.com, kind: people_search, hurdles: [phone, id_upload]}
+  - {id: acxiom, name: Acxiom, domain: acxiom.com, kind: registered_broker, hurdles: []}
+  - {id: lexisnexis, name: LexisNexis, domain: lexisnexis.com, kind: registered_broker, hurdles: []}
