@@ -36,7 +36,7 @@ from dbr.mail.vault import (
 )
 from dbr.models import Household
 
-from .conftest import EXAMPLE, FIXTURES
+from .conftest import EXAMPLE, FIXTURES, household_switch_on
 
 PASSWORD = "vault-s3cret-test"
 SMTP_DOC = {
@@ -503,6 +503,7 @@ def test_cli_run_with_sending_on_reads_only_the_smtp_side(tmp_path, capsys, monk
         raise MailError("not in tests")
 
     monkeypatch.setattr("dbr.mail.smtp.SmtpTransport.send", no_send)
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
     assert main(_run_args(tmp_path)) == 0
     assert store.reads == [SMTP_SECRET]
 
@@ -536,6 +537,7 @@ def test_cli_run_with_sending_on_and_the_vault_down_fails(tmp_path, capsys, monk
             raise MailVaultError("mail vault read failed (ServiceRequestError)", "X")
 
     monkeypatch.setattr("dbr.cli.store_for", lambda settings, client_id=None: Down())
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
     assert main(_run_args(tmp_path)) == 1
     assert "mail vault read failed (ServiceRequestError)" in capsys.readouterr().err
 

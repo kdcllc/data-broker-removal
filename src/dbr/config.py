@@ -15,6 +15,12 @@ def _flag(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def sending_flag(value: str | None) -> bool:
+    """``DBR_SENDING_ENABLED``'s value read as the Azure switch (off unless set on
+    purpose). ``dbr.gate.LiveGate`` reads it again during a run."""
+    return _flag(value)
+
+
 def _port(value: str | None, default: int, name: str) -> int:
     text = (value or "").strip()
     if not text:
@@ -95,6 +101,10 @@ class Settings:
     # The mail Key Vault the web UI saves the mailbox settings to and the jobs read them
     # from with their managed identity. Not a secret; None outside Azure.
     mail_vault_uri: str | None = None
+    # The broker catalog (DBR_CATALOG_FILE); None means the one bundled with the package.
+    # The jobs and the web UI read the same setting, so the Sending page's previews and
+    # the send gate's letter fingerprint come from the catalog a cycle uses.
+    catalog_file: Path | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -121,4 +131,5 @@ class Settings:
             imap_password=e.get("DBR_IMAP_PASSWORD") or smtp_password,
             imap_authserv_id=_authserv_id(e.get("DBR_IMAP_AUTHSERV_ID")),
             mail_vault_uri=_vault_uri(e.get("DBR_MAIL_VAULT_URI")),
+            catalog_file=Path(catalog) if (catalog := e.get("DBR_CATALOG_FILE")) else None,
         )

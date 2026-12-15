@@ -2,7 +2,7 @@ import pytest
 
 from dbr.cli import main
 
-from .conftest import EXAMPLE, FIXTURES, NAMES
+from .conftest import EXAMPLE, FIXTURES, NAMES, household_switch_on
 
 
 def test_cli_runs_a_cycle_and_prints_no_names(tmp_path, capsys, monkeypatch):
@@ -58,7 +58,7 @@ def test_check_reports_counts_only(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert code == 0
     assert "3 members, 2 may act" in out and "data directory: writable" in out
-    assert "sending: off" in out
+    assert "Sending: off (Azure switch off; your switch off)" in out
     assert not any(n in out for n in NAMES)
     assert not list((tmp_path / "d").iterdir())  # leaves nothing behind
 
@@ -211,7 +211,7 @@ def test_cli_inbox_reads_a_mailbox_dir_and_prints_counts_only(tmp_path, capsys, 
     assert "unverified (not counted as confirmed): confirmed 0" in out
     assert "links held 1 · opened 0 · failed 0 · no_link 0 · skipped 0 · expired 0" in out
     assert "sender checks: on" in out
-    assert "sending: off" in out
+    assert "Sending: off (Azure switch off; your switch off)" in out
     assert "@" not in out and "http" not in out and "example.test" not in out
     assert not any(n in out for n in NAMES)
     assert (tmp_path / "inbox" / "example-family.json").is_file()
@@ -271,10 +271,13 @@ def test_cli_inbox_with_sending_on_opens_the_link_without_a_browser(tmp_path, ca
 
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
     _sent_request(tmp_path)
+    household_switch_on(
+        tmp_path, catalog=FIXTURES / "search_catalog.yaml"
+    )  # both keys: the Azure switch above and the household's
     code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")])
     out = capsys.readouterr().out
     assert code == 0
-    assert "links held 0 · opened 1 · failed 0" in out and "sending: ON" in out
+    assert "links held 0 · opened 1 · failed 0" in out and "Sending: on" in out
     assert requested == [
         ("GET", "https://peoplefinder.example.test/optout/confirm?token=fict-0001")
     ]
@@ -381,3 +384,10 @@ def test_cli_run_gives_the_outbox_smtp_but_sends_nothing_with_sending_off(
     assert main(args) == 0
     assert built and built[0] is not None
     assert "sending off" in capsys.readouterr().out
+
+
+def test_the_catalog_setting_is_the_default_catalog(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("DBR_CATALOG_FILE", str(FIXTURES / "catalog.yaml"))
+    args = ["check", "--household", str(EXAMPLE), "--data-dir", str(tmp_path)]
+    assert main(args) == 0
+    assert "catalog: 3 brokers" in capsys.readouterr().out

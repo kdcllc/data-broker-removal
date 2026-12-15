@@ -59,6 +59,18 @@ class ScoutExecutor(Executor):
 
     @handler
     async def run(self, request: CycleRequest, ctx: WorkflowContext[ScoutResult]) -> None:
+        off = sorted(set(request.disabled_brokers) & {b.id for b in request.brokers})
+        if off:
+            # One line, ids only: these brokers are not searched, matched or written to.
+            self.evidence.write(
+                "brokers",
+                cycle_id=request.cycle_id,
+                status="skipped: turned off for this household",
+                broker_ids=off,
+            )
+            request = request.model_copy(
+                update={"brokers": [b for b in request.brokers if b.id not in off]}
+            )
         result = await self.scout.scan(request)
         for outcome in result.search_outcomes:
             # Ids, a status and a count: never listing text, names, URLs or page content.

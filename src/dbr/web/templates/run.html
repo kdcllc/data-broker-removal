@@ -11,12 +11,13 @@
 <ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
 {% endif %}
 
-{% if sending_enabled %}
+{% if gate.on %}
 <section class="gate on"><h2>Sending is ON</h2>
-<p>A cycle may send removal requests. Only the owner changes this, outside this page.</p></section>
+<p>A cycle may send removal requests. Turn your switch off on the <a href="/sending">Sending</a> page.</p></section>
 {% else %}
 <section class="gate off"><h2>Sending is off</h2>
-<p>A cycle writes requests and holds them; nothing is sent. This page cannot change that.</p></section>
+<p>Sending: {{ gate.label }}. A cycle writes requests and holds them; nothing is sent.
+See the <a href="/sending">Sending</a> page.</p></section>
 {% endif %}
 {% if not ctx.flows %}
 <p class="small">No broker has a search flow yet, so a cycle visits no broker site: every

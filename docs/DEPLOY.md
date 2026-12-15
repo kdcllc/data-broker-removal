@@ -3,7 +3,8 @@
 The agent runs as one Azure Container Apps job, with the owner's web UI as a
 scale-to-zero container app beside it. Terraform builds them from nine domain
 stacks under `resources/`, each with its own state file and workflow. Sending stays
-off: the job's `DBR_SENDING_ENABLED` is fixed to `false`. The job runs `dbr scheduled`
+off: the job's `DBR_SENDING_ENABLED` (the Azure switch of the two-key
+[send gate](#the-send-gate)) is fixed to `false`. The job runs `dbr scheduled`
 every 15 minutes: it honours the requests you make on the web UI's **Run** page and
 follows the schedule you pick there, which is off until you choose weekly or monthly
 (see [Schedule and run now](#schedule-and-run-now)).
@@ -152,6 +153,14 @@ and choose **Re-run all jobs**. A re-run, like a run you start by hand, always m
 the apps, even to an older commit. Approve it in `prod` as usual. Each run's log lists
 a "Moved ..." line for each app or job it moved.
 
+**Before rolling back to an image older than the two-key send gate** (the commit that
+added the household's switch on the Sending page), make sure the Azure switch
+(`DBR_SENDING_ENABLED`) is `"false"`, with the reviewed Terraform apply described in
+[The send gate](#the-send-gate) if you had turned it on. An older image ignores the
+household's switch and its letter check, so with the Azure switch on it would send on
+that switch alone. While the Azure switch stays `"false"`, as it does in this
+repository, a rollback sends nothing.
+
 ## Your household file
 
 Write `household.yaml` from `examples/household.example.yaml` on your own computer,
@@ -219,7 +228,7 @@ Terraform apply and no GitHub variable is needed. The main job (`dbr run`) reads
 mail vault at all, so a vault it cannot read does not stop the run. The inbox job
 (`dbr inbox`) reads only `dbr-mail-imap`, never the SMTP document. Until a mailbox is
 saved, the job sends nothing and the inbox job reads nothing and exits cleanly. Sending
-still needs the send gate, which stays off.
+still needs the send gate (both keys), which stays off.
 
 **What the split does not do.** Both jobs run as one identity, which holds Key Vault
 Secrets User on the whole mail vault, so the inbox job's identity could read
@@ -392,7 +401,8 @@ az containerapp job start --name caj-kdcllc-dbr-prod \
 
 The job's log shows ids, dates and counts only, for example
 `household my-family · schedule weekly`, `inbox: not due (already read today)`,
-`cycle: not due; next on or after 2026-12-22` and `sending: off`. To run only
+`cycle: not due; next on or after 2026-12-22` and, after a cycle or an inbox read,
+`Sending: off (Azure switch off; your switch off)`. To run only
 `dbr check` once, start the job with `--args check` and the image, container name, CPU
 and memory as in [Alerts and budget](#alerts-and-budget).
 
@@ -413,14 +423,67 @@ Run these once, in this order, after this change is merged:
 
 `scripts/setup-azure.sh` does not need to be run again for this change.
 
+## The send gate
+
+Nothing is sent, and no broker confirmation link is opened, until **both** keys are on.
+Either key alone does nothing.
+
+| Key | Where | Who changes it |
+|-----|-------|----------------|
+| Azure switch | `DBR_SENDING_ENABLED` of the main job (`resources/container-apps/main.tf`) and of the web app (`resources/web`, so its pages show the truth) | The owner, with a reviewed Terraform apply. It stays `"false"` in this repo, and tests fail if it changes. |
+| Your switch | `sending_requested` in the household's settings file (`<data dir>/settings/<household id>.yaml`) | The owner, on the web UI's **Sending** page: on only after ticking "I have read the letter previews above" (the page shows every letter the next cycle would send); off at any time. |
+
+Every run combines them in one place (`dbr.gate`): `dbr check`, `dbr run`, `dbr inbox`
+and `dbr scheduled` print `Sending: off (Azure switch off)`, `Sending: off (your switch
+off)` or `Sending: on`. Your switch also reads off while the settings file cannot be
+read or holds a choice that is not valid, and it is turned off again whenever you change
+the brokers or the letter wording, so the letters you approved are the ones that go.
+
+Turning your switch on stores a fingerprint of the letters you read
+(`sending_fingerprint`: a hash of every letter, from the household file, the catalog,
+your broker choices and wording; never the letters themselves). The page checks it again
+under the settings lock, so a save that lands between loading the page and pressing the
+button refuses the turn-on. Every run compares it with the letters it would write now:
+after a family edit, a change of the household's state, or a new catalog, sending is held
+with `Sending: off (letters changed since you turned sending on; read the new previews)`
+until you read the Sending page again and turn your switch on.
+
+A running cycle or inbox read checks the gate again before each request and each
+confirmation link (re-reading the settings file and `DBR_SENDING_ENABLED`, at most a few
+seconds old), so turning your switch off holds the rest of a cycle that is already
+running.
+
+The web app and the jobs read the broker catalog from the same setting,
+`DBR_CATALOG_FILE` (unset: the catalog bundled in the image), so the previews and the
+fingerprint are made from the catalog a cycle uses.
+
+**Turning the Azure switch on later** is the owner's decision, made once the letter
+previews, the catalog's contact channels and the verified search flows are what you
+want. It is a change to this repository's Terraform (`DBR_SENDING_ENABLED = "true"` in
+`resources/container-apps/main.tf` and `resources/web/main.tf`, with the guard tests in
+`tests/test_infra.py` changed in the same reviewed pull request), then **Terraform
+Container Apps** and **Terraform Web** run from GitHub, each waiting for your approval
+in the `prod` environment. No agent session applies it. Until then, turning your switch
+on has no effect, and the Sending page says so. To stop sending at once, turn your
+switch off on the Sending page: a running cycle reads it before its next request, and
+every later run reads it too.
+
+### On an existing deployment: adding the sending switch, brokers and letters
+
+Nothing to apply in Terraform. Run **Image** (if the merge did not already start it) so
+the app and the job run this code. The new settings start safe: your switch off, every
+broker on, no own words. Then read the Sending page, choose brokers and wording under
+Settings, and leave your switch off until you want it on.
+
 ## Web UI
 
 `ca-kdcllc-dbr-web-prod` serves `dbr web` from the same image, next to the job: the
-overview, family, brokers, inbox, history, settings and run pages (see the README). It
-never starts a job, sends, searches, opens links or changes the send gate
-(`DBR_SENDING_ENABLED` is `false` here too, and the page only shows it); its Run page
+overview, family, brokers, inbox, history, settings, run and sending pages (see the
+README). It never starts a job, sends, searches, opens links or changes the Azure switch
+(`DBR_SENDING_ENABLED` is `false` here too, and the pages only show it); its Run page
 only writes requests for the main job's next check (see
-[Schedule and run now](#schedule-and-run-now)). It scales to zero: when nobody has
+[Schedule and run now](#schedule-and-run-now)), and its Sending page only sets the
+household's own key of the [send gate](#the-send-gate). It scales to zero: when nobody has
 looked for a while
 no replica runs and nothing is billed, and the first page after that takes a few
 seconds to start.
@@ -514,8 +577,8 @@ sign-in in front of it.
   `scripts/setup-web-auth.sh --rotate-client-secret`: it adds a new client secret to the
   registration and stores it as a new version of `dbr-web-auth-client-secret`. Then
   restart the revision (or let it scale to zero and back).
-- **Turning sending on** is not done here. It stays the owner's decision and a change
-  of `DBR_SENDING_ENABLED` for the job (and the web app, so the page shows the truth).
+- **Turning sending on** needs both keys of the [send gate](#the-send-gate); the Azure
+  switch is not changed from the web UI.
 
 To try the UI on your own computer instead: `uv sync --extra web`, then
 `uv run dbr web --local` (no sign-in, bound to 127.0.0.1 only, and it answers only

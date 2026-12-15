@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Broker settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% include "_settings_nav.html" %}
+<h2>Brokers</h2>
+{% if saved == "1" %}<p class="ok">Saved. The next cycle skips the brokers that are off.</p>{% endif %}
+{% if saved == "off" %}<p class="ok">Saved. The letters changed, so your sending switch was turned off: read the new previews on the <a href="/sending">Sending</a> page.</p>{% endif %}
+{% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
+{% if errors %}
+<div class="errors" role="alert"><p>Nothing was saved:</p>
+<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if ctx.household and stored %}
+<p class="small">A broker that is off is not searched and gets no letter for anyone in
+this household. A broker added to the catalog later starts on; the Sending page lists it
+before you turn sending on.</p>
+<form method="post" action="/settings/brokers">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <fieldset>
+    <legend>Brokers on for this household</legend>
+    {% for r in rows %}
+    <label class="choice"><input type="checkbox" name="broker_{{ r.broker.id }}" value="on" {% if r.on %}checked{% endif %}>
+      {{ r.broker.name }} <span class="small">(request by: {{ r.channel }}{% if r.broker.hurdles %}; known hurdles: {{ r.broker.hurdles | join(", ") }}{% endif %})</span></label>
+    {% endfor %}
+  </fieldset>
+  <p><button type="submit">Save brokers</button></p>
+</form>
+{% endif %}
+{% endblock %}

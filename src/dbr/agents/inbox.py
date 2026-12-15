@@ -111,7 +111,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from email.errors import InvalidHeaderDefect
 from email.message import EmailMessage
@@ -124,6 +124,7 @@ from bs4 import BeautifulSoup, Comment, Tag
 from pydantic import BaseModel
 
 from dbr.evidence import EvidenceLog
+from dbr.gate import FixedGate, Gate
 from dbr.mail.imap import InboundMail, MailboxReader
 from dbr.mail.links import (
     ConfirmLinkClient,
@@ -767,17 +768,33 @@ class LinkClient(Protocol):
 
 class LinkOpener:
     """Opens one confirmation link, once, only on the broker's domain, only when the send
-    gate is on. With sending off nothing is requested. ``client`` defaults to
-    ``ConfirmLinkClient`` (stdlib, no browser, redirects followed by hand on the
-    broker's domain only), made on the first link."""
+    gate is on. ``gate`` is asked before each link (both keys, read again:
+    ``dbr.gate.LiveGate``); ``sending_enabled`` is a fixed gate, for tests. With the gate
+    off nothing is requested. ``client`` defaults to ``ConfirmLinkClient`` (stdlib, no
+    browser, redirects followed by hand on the broker's domain only), made on the first
+    link."""
 
-    def __init__(self, *, sending_enabled: bool, client: LinkClient | None = None) -> None:
-        self.sending_enabled = sending_enabled
+    def __init__(
+        self,
+        *,
+        gate: Gate | None = None,
+        sending_enabled: bool | None = None,
+        client: LinkClient | None = None,
+    ) -> None:
+        if (gate is None) == (sending_enabled is None):
+            raise ValueError("give the link opener a gate or sending_enabled, not both")
+        self.gate: Gate = gate if gate is not None else FixedGate(bool(sending_enabled))
         self._client = client
 
-    async def open(self, url: str, domain: str) -> tuple[LinkStatus, str]:
-        if not self.sending_enabled:
+    async def open(
+        self, url: str, domain: str, *, before: Callable[[], None] | None = None
+    ) -> tuple[LinkStatus, str]:
+        """``before`` runs once the gate said yes, before anything else (the "link
+        attempted" marker), so the gate is read once per link."""
+        if not self.gate.on():
             return LinkStatus.HELD, "sending is off"
+        if before is not None:
+            before()
         if not link_allowed(url, domain):
             return LinkStatus.FAILED, "link is not on the broker's domain"
         if self._client is None:
@@ -900,9 +917,10 @@ class InboxAgent:
                 link_status=LinkStatus.FAILED,
                 link_reason="already attempted; not opened again",
             )
-        if ledger is not None and self.opener.sending_enabled:
-            ledger.mark_attempted(key)  # saved before any request: a crash never reopens
-        status, reason = await self.opener.open(link, broker.domain)
+        # The marker is saved once the gate says yes, before any request: a crash never
+        # reopens the link, and a link held by the gate is not marked.
+        mark = (lambda: ledger.mark_attempted(key)) if ledger is not None else None
+        status, reason = await self.opener.open(link, broker.domain, before=mark)
         return InboxResult(**base, kind=kind, link_status=status, link_reason=reason)
 
     async def _ask_model(self, subject: str, text: str) -> ReplyKind | None:

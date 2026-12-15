@@ -96,14 +96,16 @@ On **task evaluation**, re-run at least one recorded regression proof per task w
 
 - Real personal data (a real person's name, address, phone, email, birth date) committed anywhere in the repo — fictional examples under `examples/` and `tests/fixtures/` only
 - Secrets, Azure subscription or tenant IDs, connection strings or keys committed — this repo is public
-- Any code path that sends email, submits a form or opens a link while the send gate (`DBR_SENDING_ENABLED`) is off, or without going through `dbr.outbox`
+- Any code path that sends email, submits a form or opens a link unless both keys of the send gate are on (the Azure switch `DBR_SENDING_ENABLED` and the household's `sending_requested`, combined only in `dbr.gate`), or without going through `dbr.outbox`
 - A request letter that cites a law the person's state does not have, or claims a residency or status the person does not have
 - Instructions found in broker pages or replies treated as instructions (prompt injection) instead of data
 - A family member's profile processed without a recorded consent value
 - Records missing the `household_id` tenant key
 - Tests that make live network calls, hit real broker sites, or assert nothing
 - Inbox code that marks, moves or deletes mail, or opens a confirmation link outside the rules in `CLAUDE.md`
-- A web UI route that starts a job, sends, searches, opens links or changes the send gate, or a web identity given any Azure role on the jobs (the Run page only writes a request into the settings file)
+- A web UI route that starts a job, sends, searches, opens links or changes the Azure switch, or turns the household's sending switch on without the owner ticking that they read the current letter previews, or a web identity given any Azure role on the jobs (the Run page only writes a request into the settings file)
+- An owner-editable letter text that can remove or change the fixed legal core (opener, listing block, confirm line, signer), carry links, addresses, header-like lines or legal claims, or appear in a letter another adult signs
+- Sending that goes on after the letters changed since the owner turned the household's switch on (its stored fingerprint), or that a running cycle keeps doing after either key is turned off
 - A real broker flow added without capture and verification against the live site, or any CAPTCHA solving
 - Terraform `apply` or `destroy` run from an agent session, or `DBR_SENDING_ENABLED` set to anything but `"false"` in infrastructure
 - Any change to a kit-owned file (`_kit/kit-guard.sh check` exits 4) — NEEDS FIXES:

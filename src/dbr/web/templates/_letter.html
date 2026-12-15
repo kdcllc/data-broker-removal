@@ -1,0 +1,5 @@
+<article class="letter">
+  <p class="small">{% if letter.to %}To {{ letter.to }} · {% endif %}{{ letter.person_name }} at {{ letter.broker_name }}{% if letter.marked %} · the latest cycle marked {{ letter.marked }} listing(s) here for removal: one letter each{% endif %}</p>
+  <p><strong>Subject:</strong> {{ letter.subject }}</p>
+  <pre>{{ letter.body }}</pre>
+</article>

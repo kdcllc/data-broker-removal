@@ -31,6 +31,7 @@ from dbr.agents.scout import FixtureSearcher, ScoutAgent, SiteSearcher
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
+from dbr.gate import LiveGate, SendGate, fingerprint_for, load_gate
 from dbr.household_settings import (
     REQUEST_TTL,
     HouseholdSettings,
@@ -58,7 +59,9 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument(
         "--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)"
     )
-    check.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
+    check.add_argument(
+        "--catalog", type=Path, help="broker catalog YAML (default $DBR_CATALOG_FILE, else bundled)"
+    )
     check.add_argument(
         "--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)"
     )
@@ -79,7 +82,9 @@ def _parser() -> argparse.ArgumentParser:
     inbox.add_argument(
         "--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)"
     )
-    inbox.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
+    inbox.add_argument(
+        "--catalog", type=Path, help="broker catalog YAML (default $DBR_CATALOG_FILE, else bundled)"
+    )
     inbox.add_argument(
         "--data-dir", type=Path, help="evidence and inbox state (default $DBR_DATA_DIR)"
     )
@@ -108,7 +113,9 @@ def _parser() -> argparse.ArgumentParser:
 def _cycle_arguments(p: argparse.ArgumentParser, *, default_searcher: str) -> None:
     """The options of one cycle, shared by ``run`` and ``scheduled``."""
     p.add_argument("--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)")
-    p.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
+    p.add_argument(
+        "--catalog", type=Path, help="broker catalog YAML (default $DBR_CATALOG_FILE, else bundled)"
+    )
     p.add_argument(
         "--searcher",
         choices=["fixtures", "saved", "browser"],
@@ -139,13 +146,44 @@ def _load(args: argparse.Namespace, settings: Settings) -> Household | None:
     return None
 
 
+def _household_settings(
+    settings: Settings, data_dir: Path, household: Household, brokers: list[Broker]
+) -> tuple[SendGate, HouseholdSettings | None]:
+    """The send gate (both keys, and the letters' fingerprint) and the household's
+    settings; see ``dbr.gate.load_gate``. Without readable settings the cycle uses the
+    defaults (every broker, no own words)."""
+    return load_gate(settings.sending_enabled, data_dir, household, brokers)
+
+
+def _live_gate(
+    settings: Settings,
+    data_dir: Path,
+    household: Household,
+    brokers: list[Broker],
+    stored: HouseholdSettings | None,
+) -> LiveGate:
+    """The gate the outbox and the link opener ask before each action: read again from
+    the settings file and the environment, against the fingerprint of the letters this
+    run composes (from ``stored``, read at its start)."""
+    return LiveGate(
+        azure=settings.sending_enabled,
+        data_dir=data_dir,
+        household_id=household.id,
+        fingerprint=fingerprint_for(household, brokers, stored),
+    )
+
+
+def _sending_line(gate: SendGate) -> str:
+    return f"Sending: {gate.label}"
+
+
 def _check(args: argparse.Namespace, settings: Settings) -> int:
     """Validate the setup without contacting any broker. Prints ids and counts only."""
     household = _load(args, settings)
     if household is None:
         return 2
     try:
-        brokers = load_catalog(args.catalog)
+        brokers = load_catalog(args.catalog or settings.catalog_file)
     except (OSError, ValueError) as exc:
         print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
         return 2
@@ -160,9 +198,12 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
         return 2
     with_consent = sum(1 for m in household.members if m.may_act)
     print(f"household {household.id}: {len(household.members)} members, {with_consent} may act")
-    print(f"catalog: {len(brokers)} brokers")
+    gate, stored = _household_settings(settings, data_dir, household, brokers)
+    off = set(stored.disabled_brokers) if stored else set()
+    turned_off = sum(1 for b in brokers if b.id in off)
+    print(f"catalog: {len(brokers)} brokers, {turned_off} turned off for this household")
     print("data directory: writable")
-    print(f"sending: {'ON' if settings.sending_enabled else 'off'}")
+    print(_sending_line(gate))
     return 0
 
 
@@ -258,11 +299,15 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     if household is None:
         return 2
     try:
-        brokers = load_catalog(args.catalog)
+        brokers = load_catalog(args.catalog or settings.catalog_file)
     except (OSError, ValueError) as exc:
         print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
         return 2
-    if settings.sending_enabled:
+    data_dir = args.data_dir or settings.data_dir
+    gate, stored = _household_settings(settings, data_dir, household, brokers)
+    for note in stored.notes if stored else []:
+        print(f"dbr: settings: {note}", file=sys.stderr)
+    if gate.on:
         # The SMTP settings are needed only to send: read them only with the gate on.
         loaded, _, code = await asyncio.to_thread(_with_mail, settings, "smtp")
         if loaded is None:
@@ -270,7 +315,6 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         settings = loaded
     elif settings.mail_vault_uri and not settings.smtp_host:
         print("dbr: sending is off: mail settings not read, no email transport", file=sys.stderr)
-    data_dir = args.data_dir or settings.data_dir
     evidence = EvidenceLog(data_dir, household.id)
     match_agent, extract_agent = _agents(settings)
 
@@ -282,9 +326,11 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         workflow = build_workflow(
             scout=ScoutAgent(searcher),
             matcher=MatchAgent(match_agent),
-            requester=RequestAgent(),
+            requester=RequestAgent(stored.wording if stored else None),
             outbox=Outbox(
-                sending_enabled=settings.sending_enabled,
+                # Both keys (the Azure switch and the household's own, for these
+                # letters), read again before each send.
+                gate=_live_gate(settings, data_dir, household, brokers, stored),
                 evidence=evidence,
                 # Given to the Outbox when configured; the send gate still decides.
                 email=smtp_from_settings(settings, household),
@@ -293,9 +339,15 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             evidence=evidence,
             checkpoint_dir=checkpoints,
         )
-        report = await run_cycle(workflow, CycleRequest(household=household, brokers=brokers))
+        request = CycleRequest(
+            household=household,
+            brokers=brokers,
+            disabled_brokers=stored.disabled_brokers if stored else [],
+        )
+        report = await run_cycle(workflow, request)
     clear_checkpoints(checkpoints)
     print("\n".join(report.summary_lines()))
+    print(_sending_line(gate))
     return 0
 
 
@@ -324,7 +376,7 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
     if household is None:
         return 2
     try:
-        brokers = load_catalog(args.catalog)
+        brokers = load_catalog(args.catalog or settings.catalog_file)
     except (OSError, ValueError) as exc:
         print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
         return 2
@@ -353,9 +405,10 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
         )
         return 2
     data_dir = args.data_dir or settings.data_dir
+    gate, stored = _household_settings(settings, data_dir, household, brokers)
     # Confirmation links are opened with a plain GET (dbr.mail.links), never a browser,
-    # and only with sending on.
-    opener = LinkOpener(sending_enabled=settings.sending_enabled)
+    # and only with the send gate on: both keys, read again before each link.
+    opener = LinkOpener(gate=_live_gate(settings, data_dir, household, brokers, stored))
     inbox_agent = InboxAgent(
         brokers, opener, _inbox_model(settings), authserv_id=settings.imap_authserv_id
     )
@@ -400,7 +453,7 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
         print("sender checks: on")
     else:
         print("sender checks: off (set DBR_IMAP_AUTHSERV_ID); broker mail is unverified")
-    print(f"sending: {'ON' if settings.sending_enabled else 'off'}")
+    print(_sending_line(gate))
     return 0
 
 
@@ -557,7 +610,8 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _web(args: argparse.Namespace, settings: Settings) -> int:
-    """Serve the web UI. It never sends, searches, opens links or changes the gate."""
+    """Serve the web UI. It never sends, searches or opens links; of the send gate it
+    sets only the household's key (its Sending page), never the Azure switch."""
     from dbr.web.settings import WebSettings, WebSettingsError
 
     host = args.host
@@ -582,8 +636,9 @@ def _web(args: argparse.Namespace, settings: Settings) -> int:
         )
         return 2
     print(
-        f"dbr web: {web.auth} mode on {host}:{args.port}; sending: "
-        + ("ON" if settings.sending_enabled else "off")
+        f"dbr web: {web.auth} mode on {host}:{args.port}; Azure switch: "
+        + ("on" if settings.sending_enabled else "off")
+        + " (each household's own switch is on its Sending page)"
     )
     uvicorn.run(
         create_app(settings, web),
