@@ -14,6 +14,10 @@ location          = "eastus"
 job_args        = ["check"]
 cron_expression = null
 
+# The inbox job is manual unless a cron schedule is set. mail_secrets_ready is not
+# set here: the workflow passes it from the GitHub variable MAIL_SECRETS_READY.
+inbox_cron_expression = null
+
 tags = {
   managed_by = "terraform"
   workload   = "data-broker-removal"

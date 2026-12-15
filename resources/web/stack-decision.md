@@ -61,7 +61,7 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   secret are Container Apps secrets that reference version-less Key Vault secrets
   (`dbr-web-secret`, `dbr-web-allowed-principal-ids`, `dbr-web-auth-client-secret`).
   No value is in Terraform state, tfvars or the repo. **The three secrets must exist,
-  and the key-vaults stack must have granted them (`web_secrets_ready = true`), before
+  and the key-vaults stack must have granted them (GitHub variable `WEB_SECRETS_READY` = true), before
   this stack is applied**; otherwise the app cannot read them and its creation fails.
 - **IDs.** The tenant comes from `data.azurerm_client_config` (the pipeline's own
   sign-in). The app registration's client ID is `var.web_auth_client_id`, with no
@@ -69,5 +69,5 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   web_auth_client_id=WEB_AUTH_CLIENT_ID`) from the `prod` GitHub environment. Owner
   object IDs live only in the Key Vault secret.
 - **Apply order.** identity, observability; key-vaults, container-registry, storage;
-  image; container-apps; the owner's secrets and `web_secrets_ready = true` in
-  key-vaults (applied again); then web.
+  image; openai; container-apps; the owner's secrets and GitHub variable `WEB_SECRETS_READY` = true,
+  then key-vaults (applied again); then web.

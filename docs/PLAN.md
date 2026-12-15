@@ -66,13 +66,19 @@ Each phase goes through the agent-kit `/feature` workflow.
 1. **Agent core (this PR).** Models with `household_id`, per-member profiles with consent,
    scout/match/request/outbox agents, MAF workflow with checkpoints, evidence log, CLI,
    tests and CI with secret scanning.
-2. **Workers on Azure.** Container Apps infrastructure first: Terraform domain
-   stacks (seven with the web UI's), the `dbr` image and per-stack plan/apply workflows (see `DEPLOY.md`); the
-   job runs `dbr check` until the browser worker lands. Then broker catalog import (contact channels from each broker's own
-   privacy page or an open dataset), Playwright browser worker, email transport from a
-   dedicated alias mailbox, Container Apps jobs and Key Vault (Terraform), monthly
-   schedule. Sending stays off.
-3. **Inbox and repair agents**, re-scans, and the evidence pack for complaints.
+2. **Workers on Azure.** Built: nine Terraform domain stacks (identity, observability,
+   key vaults, container registry, storage, OpenAI, container apps, monitoring and the
+   web UI's), the `dbr` image, hand-started per-stack workflows that wait for the
+   owner's approval, and two setup scripts (`scripts/setup-azure.sh`,
+   `scripts/setup-web-auth.sh`; see `DEPLOY.md`). The job runs `dbr check` with no
+   schedule until the browser worker lands. The mail settings and the inbox job are off
+   until the owner adds the mailbox secrets and sets `MAIL_SECRETS_READY`. Still to do:
+   broker catalog import (contact channels from each broker's own privacy page or an
+   open dataset), the Playwright browser worker in the job, and the monthly schedule.
+   Sending stays off.
+3. **Inbox and repair agents**, re-scans, and the evidence pack for complaints. The
+   inbox agent is built (its Azure job is off until mail is set up); the repair agent
+   is not.
 4. **Turn sending on**, once the owner says yes, starting with a small first batch.
 
 Later, only after the above works for the family and a lawyer reviews the terms: the
@@ -82,4 +88,6 @@ operations).
 ## Running cost (personal use)
 
 About $5 to $20 a month: Container Apps jobs inside the free grant, a small Azure OpenAI
-model, Key Vault, storage and a registry.
+model billed per token, Key Vault, storage, a registry and a failed-job alert rule
+(roughly $0.50 to $1.50, an estimate). A monthly budget of $25 mails the owner at 80% and
+100%; it does not stop anything.

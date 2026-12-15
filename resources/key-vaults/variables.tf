@@ -33,7 +33,8 @@ variable "web_secret_names" {
 variable "web_secrets_ready" {
   description = <<-EOT
     Grant the web UI's identity Key Vault Secrets User on each of web_secret_names.
-    Set to true only after the owner has added those secrets: a role assignment at a
+    Passed by the workflow from the GitHub variable WEB_SECRETS_READY, not set in tfvars.
+    Set it to true only after the owner has added those secrets: a role assignment at a
     secret's scope fails while the secret does not exist.
   EOT
   type        = bool

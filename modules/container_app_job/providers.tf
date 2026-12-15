@@ -8,6 +8,4 @@ terraform {
   }
 }
 
-provider "azurerm" {
-  features {}
-}
+# No provider block here: a module with its own provider block cannot be used with count.

@@ -13,6 +13,12 @@ variable "environment" {
   type        = string
 }
 
+variable "name_segment" {
+  description = "Optional segment that tells jobs of one workload apart, e.g. inbox"
+  type        = string
+  default     = null
+}
+
 variable "location" {
   description = "The Azure region where the resource will be created"
   type        = string
@@ -69,6 +75,18 @@ variable "memory" {
 
 variable "env" {
   description = "Plain environment variables. Never put secrets here."
+  type        = map(string)
+  default     = {}
+}
+
+variable "key_vault_secrets" {
+  description = "Job secret name => version-less Key Vault secret ID, read with identity_id"
+  type        = map(string)
+  default     = {}
+}
+
+variable "secret_env" {
+  description = "Environment variable name => job secret name (from key_vault_secrets)"
   type        = map(string)
   default     = {}
 }

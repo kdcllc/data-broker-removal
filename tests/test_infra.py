@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from .conftest import ROOT
 
@@ -12,13 +13,15 @@ MODULES = sorted(p for p in (ROOT / "modules").iterdir() if p.is_dir())
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
-def test_seven_domain_stacks():
+def test_nine_domain_stacks():
     assert [p.name for p in STACKS] == [
         "container-apps",
         "container-registry",
         "identity",
         "key-vaults",
+        "monitoring",
         "observability",
+        "openai",
         "storage",
         "web",
     ]
@@ -68,10 +71,13 @@ def test_image_holds_no_personal_data():
 
 
 def test_pull_requests_never_apply():
-    for wf in (ROOT / ".github" / "workflows").glob("terraform-*.yaml"):
+    workflows = sorted((ROOT / ".github" / "workflows").glob("terraform-*.yaml"))
+    assert len(workflows) == 9
+    for wf in workflows:
         text = wf.read_text()
+        triggers = yaml.safe_load(text)[True]  # YAML reads the key `on` as True
+        assert set(triggers) == {"workflow_dispatch"}, wf.name
         assert "terraform_action: ${{ inputs.terraform_action || 'plan' }}" in text, wf.name
-        assert "AZURE_DEPLOY_ENABLED" in text, wf.name
 
 
 def _block(text: str, header: str) -> str:
@@ -110,7 +116,8 @@ def test_the_job_stack_holds_no_web_resources():
     decision = (stack / "stack-decision.md").read_text()
     assert "container_app_auth" not in decision and "azapi" not in decision.lower()
     flow = (ROOT / ".github" / "workflows" / "terraform-container-apps.yaml").read_text()
-    assert "WEB_AUTH_CLIENT_ID" not in flow and "environment_tf_vars" not in flow
+    assert "WEB_AUTH_CLIENT_ID" not in flow
+    assert "environment_tf_vars: mail_secrets_ready=MAIL_SECRETS_READY" in flow
 
 
 def test_web_stack_runs_the_ui_owner_only_scale_to_zero_and_sends_nothing():
@@ -216,17 +223,6 @@ def test_web_workflow_follows_the_per_domain_pattern():
     assert "working_directory: resources/web" in flow
     assert "backend_state_key: tfstate.dbr.web.${{ inputs.environment || 'prod' }}" in flow
     assert "environment_tf_vars: web_auth_client_id=WEB_AUTH_CLIENT_ID" in flow
-    for path in (
-        "'resources/web/**'",
-        "'modules/container_app/**'",
-        "'modules/container_app_auth/**'",
-        "'modules/resource_group/**'",
-    ):
-        assert path in flow, path
-    used = set(
-        re.findall(r'source\s*=\s*"\.\./\.\./(modules/[a-z_]+)"', (WEB / "main.tf").read_text())
-    )
-    assert used and all(f"'{m}/**'" in flow for m in used), used
     assert "confirm_destroy: ${{ inputs.confirm_destroy || false }}" in flow
 
 
@@ -280,3 +276,166 @@ def test_deploy_doc_applies_identity_first_and_locks_out_with_a_placeholder():
     assert "set it to an empty value" not in doc
     assert "`none`" in doc
     assert re.search(r"existing deployment.{0,200}Terraform Identity", doc, re.S)
+
+
+WORKFLOWS = ROOT / ".github" / "workflows"
+MONITORING = ROOT / "resources" / "monitoring"
+CONTAINER_APPS = ROOT / "resources" / "container-apps"
+
+
+def _code(path: Path) -> str:
+    """File text without comment lines."""
+    return "\n".join(
+        line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def test_no_workflow_uploads_artifacts():
+    flows = [*WORKFLOWS.glob("*.yaml"), *WORKFLOWS.glob("*.yml")]
+    assert len(flows) >= 12
+    for wf in flows:
+        assert "upload-artifact" not in wf.read_text(), wf.name
+
+
+def test_every_stack_has_a_workflow_and_the_reverse():
+    flows = {p.name for p in WORKFLOWS.glob("terraform-*.yaml")}
+    assert flows == {f"terraform-{p.name}.yaml" for p in STACKS}
+    for stack in STACKS:
+        text = (WORKFLOWS / f"terraform-{stack.name}.yaml").read_text()
+        assert f"working_directory: resources/{stack.name}\n" in text, stack.name
+        assert f"backend_state_key: tfstate.dbr.{stack.name}." in text, stack.name
+
+
+def test_alert_email_is_off_by_default_and_only_monitoring_passes_it():
+    base = yaml.safe_load((WORKFLOWS / "tf-deploy-base.yaml").read_text())
+    option = base[True]["workflow_call"]["inputs"]["alert_email"]
+    assert option["default"] is False and option["type"] == "boolean"
+    users = []
+    for wf in sorted(WORKFLOWS.glob("terraform-*.yaml")):
+        job = yaml.safe_load(wf.read_text())["jobs"]["terraform"]
+        if "alert_email" in job["with"]:
+            assert job["with"]["alert_email"] is True, wf.name
+            users.append(wf.name)
+    assert users == ["terraform-monitoring.yaml"]
+
+
+def test_alert_email_variable_is_sensitive_with_no_default():
+    block = _block((MONITORING / "variables.tf").read_text(), 'variable "alert_email"')
+    assert re.search(r"sensitive\s*=\s*true", block)
+    assert not re.search(r"^\s*default\s*=", block, re.M)
+    assert "alert_email" not in _code(MONITORING / "envs" / "prod.tfvars")
+
+
+def test_openai_account_has_no_keys_and_one_role_for_the_job_identity_only():
+    account = (ROOT / "modules" / "cognitive_account" / "main.tf").read_text()
+    assert re.search(r"local_auth_enabled\s*=\s*false\b", account)
+    main = (ROOT / "resources" / "openai" / "main.tf").read_text()
+    assert main.count("modules/role_assignment") == 1
+    role = _block(main, 'module "job_calls_model"')
+    assert '"Cognitive Services OpenAI User"' in role
+    assert re.search(r"scope\s*=\s*module\.cognitive_account\.id\b", role)
+    assert "data.azurerm_user_assigned_identity.this.principal_id" in role
+    data = (ROOT / "resources" / "openai" / "data.tf").read_text()
+    assert (
+        'name                = "id-${var.organization_name}-${var.resource}-${var.environment}"'
+        in data
+    )
+    granting = [
+        f.relative_to(ROOT).as_posix()
+        for f in (ROOT / "resources").rglob("*.tf")
+        if "Cognitive Services OpenAI" in f.read_text()
+    ]
+    assert granting == ["resources/openai/main.tf"]
+
+
+def test_environment_logs_to_log_analytics_and_the_job_module_has_no_provider_block():
+    env = (ROOT / "modules" / "container_app_environment" / "main.tf").read_text()
+    assert re.search(r'logs_destination\s*=\s*"log-analytics"', env)
+    for f in (ROOT / "modules" / "container_app_job").glob("*.tf"):
+        assert not re.search(r'^\s*provider\s+"', _code(f), re.M), f.name  # count needs none
+
+
+def test_budget_is_25_dollars_notifying_at_80_and_100_percent():
+    variables = (MONITORING / "variables.tf").read_text()
+    amount = _block(variables, 'variable "budget_amount"')
+    assert re.search(r"default\s*=\s*25\b", amount)
+    thresholds = _block(
+        (ROOT / "modules" / "consumption_budget" / "variables.tf").read_text(),
+        'variable "thresholds"',
+    )
+    assert re.search(r"default\s*=\s*\[80,\s*100\]", thresholds)
+    budget = _block((MONITORING / "main.tf").read_text(), 'module "budget"')
+    assert "amount               = var.budget_amount" in budget
+    assert "thresholds" not in budget  # the module default is what runs
+    assert "budget_amount" not in _code(MONITORING / "envs" / "prod.tfvars")
+
+
+def test_secret_ready_flags_default_false_and_are_never_in_tfvars():
+    for stack, name in (
+        ("container-apps", "mail_secrets_ready"),
+        ("key-vaults", "web_secrets_ready"),
+    ):
+        block = _block(
+            (ROOT / "resources" / stack / "variables.tf").read_text(), f'variable "{name}"'
+        )
+        assert re.search(r"type\s*=\s*bool", block)
+        assert re.search(r"default\s*=\s*false\b", block), name
+    for tfvars in (ROOT / "resources").rglob("*.tfvars"):
+        text = _code(tfvars)
+        assert "secrets_ready" not in text, tfvars
+
+
+def test_inbox_job_exists_only_with_the_flag_and_gets_only_the_imap_secrets():
+    main = (CONTAINER_APPS / "main.tf").read_text()
+    inbox = _block(main, 'module "inbox_job"')
+    assert re.search(r"count\s*=\s*var\.mail_secrets_ready \? 1 : 0", inbox)
+    assert re.search(r"key_vault_secrets\s*=\s*local\.imap_secrets\b", inbox)
+    assert re.search(r"secret_env\s*=\s*local\.imap_secret_env\b", inbox)
+    assert "smtp" not in inbox.lower()
+    imap = _block(main, "imap_secret_env = {")
+    assert "SMTP" not in imap and '"PASSWORD"' in imap
+    cycle = _block(main, 'module "cycle_job"')
+    assert "imap" not in cycle.lower()  # the cycle job never reads the mailbox secrets
+    assert "local.smtp_secrets" in cycle
+
+
+def _secret_names(main: str, local: str, prefix: str) -> set[str]:
+    """Secret names a for-expression local builds: the settings list, lower-cased."""
+    body = _block(main, f"{local} = {{")
+    settings = re.search(r"for setting in \[([^\]]*)\]", body)
+    assert settings, local
+    assert f'"DBR_{prefix.upper()}_${{setting}}"' in body
+    assert f'"dbr-{prefix}-${{lower(replace(setting, "_", "-"))}}"' in body
+    return {
+        f"dbr-{prefix}-{name.strip().strip(chr(34)).lower().replace('_', '-')}"
+        for name in settings.group(1).split(",")
+    }
+
+
+def test_mail_secret_names_are_the_seven_documented_ones():
+    main = (CONTAINER_APPS / "main.tf").read_text()
+    built = _secret_names(main, "smtp_secret_env", "smtp") | _secret_names(
+        main, "imap_secret_env", "imap"
+    )
+    documented = {
+        "dbr-smtp-host",
+        "dbr-smtp-username",
+        "dbr-smtp-password",
+        "dbr-imap-host",
+        "dbr-imap-username",
+        "dbr-imap-password",
+        "dbr-imap-authserv-id",
+    }
+    assert built == documented
+    deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
+    for name in documented:
+        assert f"`{name}`" in deploy or name in deploy, name
+
+
+def test_workflows_pass_the_ready_flags_from_github_variables():
+    pairs = {
+        "terraform-container-apps.yaml": "mail_secrets_ready=MAIL_SECRETS_READY",
+        "terraform-key-vaults.yaml": "web_secrets_ready=WEB_SECRETS_READY",
+    }
+    for name, pair in pairs.items():
+        assert f"environment_tf_vars: {pair}" in (WORKFLOWS / name).read_text(), name

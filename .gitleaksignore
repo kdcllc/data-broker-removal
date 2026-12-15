@@ -1,2 +1,6 @@
 # False positive: a local variable named key next to message_key (renamed in the next commit).
 dc3d49a9f69c75429777b7a5983fa00d06be2b1b:src/dbr/agents/inbox.py:generic-api-key:831
+
+# False positive: Key Vault secret names (not values) matched as passwords; the next commit builds them from the setting names.
+adbf8b7274edfe43d95f33bdb43da5ea53d036b1:resources/container-apps/main.tf:hashicorp-tf-password:56
+adbf8b7274edfe43d95f33bdb43da5ea53d036b1:resources/container-apps/main.tf:hashicorp-tf-password:61

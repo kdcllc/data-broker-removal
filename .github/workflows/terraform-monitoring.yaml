@@ -1,0 +1,47 @@
+# Domain stack workflow for resources/monitoring, calling the shared tf-deploy-base.yaml.
+# Plans, applies and destroys are started by hand from main and wait for the owner's
+# approval in the prod environment; destroy also needs the confirm_destroy box.
+# Pull requests are validated offline by CI.
+name: Terraform Monitoring
+
+on:
+  workflow_dispatch:
+    inputs:
+      terraform_action:
+        description: 'Terraform action'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: plan
+      confirm_destroy:
+        description: '⚠️ DESTROY: tick to confirm teardown of this stack (required when action = destroy)'
+        required: false
+        type: boolean
+        default: false
+      environment:
+        description: 'Environment'
+        required: true
+        type: choice
+        options:
+          - prod
+        default: prod
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform:
+    uses: ./.github/workflows/tf-deploy-base.yaml
+    with:
+      working_directory: resources/monitoring
+      tfvars_file: envs/${{ inputs.environment || 'prod' }}.tfvars
+      terraform_action: ${{ inputs.terraform_action || 'plan' }}
+      environment: ${{ inputs.environment || 'prod' }}
+      backend_state_key: tfstate.dbr.monitoring.${{ inputs.environment || 'prod' }}
+      confirm_destroy: ${{ inputs.confirm_destroy || false }}
+      alert_email: true
+    secrets: inherit

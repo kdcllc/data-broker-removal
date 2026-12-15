@@ -41,7 +41,7 @@ Each family member is a separate profile with a recorded consent value (`self`, 
 `guardian`, or `none`, which skips them). Real details never go in this repo:
 
 1. Copy `examples/household.example.yaml` (fictional) to `~/.local/share/dbr/household.yaml`.
-2. Fill in real details there. In Azure the same YAML is a Key Vault secret.
+2. Fill in real details there. In Azure the same YAML is a file on the private `dbr-data` file share (see [docs/DEPLOY.md](docs/DEPLOY.md)).
 
 ## Run it
 
@@ -202,7 +202,7 @@ outside Azure Container Apps. Setup: see the "Web UI" section of
 | Browser searcher (saved pages and headless Chromium) | Built; real broker flows not yet captured |
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
-| Azure Container Apps infrastructure (Terraform, image, pipelines) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
+| Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
 | Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate |
 | Sending requests | Off until the owner says yes |
 

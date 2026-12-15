@@ -31,8 +31,9 @@ module "job_reads_secrets" {
 
 # The web UI's identity reads only its own three secrets, each granted at the
 # secret's own scope. A role assignment needs its scope to exist, so this is off
-# until the owner has added the three secrets (docs/DEPLOY.md, Web UI) and set
-# web_secrets_ready = true in envs/prod.tfvars.
+# until the owner has added the three secrets (docs/DEPLOY.md, Web UI) and set the
+# GitHub variable WEB_SECRETS_READY to true; the workflow passes it as
+# web_secrets_ready. No pull request is needed.
 module "web_reads_its_secrets" {
   source = "../../modules/role_assignments"
 

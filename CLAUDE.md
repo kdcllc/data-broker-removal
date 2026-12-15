@@ -17,7 +17,9 @@ dependencies with `uv add` / `uv remove` and commit the updated `uv.lock`; CI ru
 Terraform lives in `modules/` (library modules) and `resources/<domain>/` (one stack
 per domain, `envs/prod.tfvars`, `stack-decision.md`). Follow the kdcllc-azure
 `terraform-azure` conventions: `providers.tf` only, cross-stack reads through `data`
-blocks only, never apply or destroy from an agent session. The job's (and the web
+blocks only, never apply or destroy from an agent session; an agent may start the
+GitHub apply workflows when the owner asks, each waiting for the owner's approval in
+the `prod` environment. The job's (and the web
 app's) `DBR_SENDING_ENABLED` stays `"false"`. The web UI lives in its own stack,
 `resources/web`, and its container app is created internal and made external only after
 built-in sign-in is in place. See `docs/DEPLOY.md`.

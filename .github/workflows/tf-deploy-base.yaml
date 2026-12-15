@@ -48,6 +48,13 @@ on:
         required: false
         type: string
         default: ''
+      alert_email:
+        description: >-
+          true = the stack needs the alert address; it is taken from the ALERT_EMAIL
+          secret and passed to plan as TF_VAR_alert_email. false = not set at all.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   id-token: write
@@ -71,6 +78,10 @@ jobs:
     # The OIDC federated credential is scoped to this GitHub environment, and the
     # environment is where required reviewers for apply and destroy are set.
     environment: ${{ inputs.environment }}
+    # One run per state at a time.
+    concurrency:
+      group: tf-${{ inputs.working_directory }}-${{ inputs.environment }}
+      cancel-in-progress: false
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -211,8 +222,20 @@ jobs:
           # Only the job's GitHub environment variables (never secrets), and only when
           # a caller asked for some.
           GITHUB_VARS_JSON: ${{ inputs.environment_tf_vars != '' && toJSON(vars) || '{}' }}
+          # Empty unless the caller asked for the alert address.
+          ALERT_EMAIL_VALUE: ${{ inputs.alert_email && secrets.ALERT_EMAIL || '' }}
+          ALERT_EMAIL_WANTED: ${{ inputs.alert_email }}
         run: |
           echo "📋 Creating Terraform plan..."
+
+          if [ "${ALERT_EMAIL_WANTED}" = "true" ]; then
+            if [ -z "${ALERT_EMAIL_VALUE}" ]; then
+              echo "::error::Set the ALERT_EMAIL secret (the address that receives alerts)."
+              exit 1
+            fi
+            export TF_VAR_alert_email="${ALERT_EMAIL_VALUE}"
+            echo "Passing ALERT_EMAIL as TF_VAR_alert_email"
+          fi
 
           # Split on spaces only: no glob expansion of the entries.
           set -f
@@ -252,7 +275,7 @@ jobs:
       - name: Terraform Show Plan
         run: |
           echo "📊 Displaying Terraform plan..."
-          terraform show -no-color tfplan | tee tfplan.txt
+          terraform show -no-color tfplan
 
       # Applies the plan file created above — never a fresh plan, so what was shown
       # in the log is what runs. A destroy plan applied is the teardown.
@@ -274,20 +297,7 @@ jobs:
           echo "📤 Displaying Terraform outputs..."
           terraform output
 
-      - name: Upload Plan Artifact
-        if: inputs.terraform_action == 'plan'
-        uses: actions/upload-artifact@v7
-        with:
-          name: terraform-plan-${{ github.run_number }}
-          path: ${{ inputs.working_directory }}/tfplan
-          # Default is 'warn' — a plan that produced no file would upload nothing and
-          # still go green. Fail instead.
-          if-no-files-found: error
-          # A plan file can carry values read out of state. Keep retention short.
-          retention-days: 5
-          # v7 can upload a lone file unzipped via archive:false, but that ignores
-          # `name` and names the artifact after the file — every stack's plan would
-          # land as "tfplan". Keep the archive so the name stays identifying.
+      # Plans are never uploaded: the repository is public and a plan can hold secret values.
 
       - name: Job Summary
         if: always()
