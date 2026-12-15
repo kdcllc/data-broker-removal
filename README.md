@@ -221,8 +221,10 @@ directory and household file as the job:
   `off` included, and drops it if it has waited more than two hours. The page starts
   no job and holds no Azure role on the jobs, and nothing typed on it is stored or
   reaches a job. Locally the buttons work the same, and `uv run dbr scheduled`
-  honours the request. The page shows the last start times, the next scheduled cycle
-  and the send gate (read-only). The settings file is written atomically with a
+  honours the request. The page shows the last runs (started, and finished with an exit
+  code, still running, or did not finish), the next scheduled cycle and the send gate
+  (read-only). With weekly or monthly and no cycle run yet, the first one starts at the
+  next check. The settings file is written atomically with a
   backup and holds no personal data.
 
 While the bundled search flows are empty (`src/dbr/catalog/search_flows.yaml`), a
@@ -248,8 +250,9 @@ uv run dbr web --local          # http://127.0.0.1:8000
 only requests addressed to 127.0.0.1, localhost or [::1] (so a look-alike host name
 cannot reach it from another web page) and refuses form posts from other sites. Removing
 the last family member is refused: a household needs at least one. Previous versions of
-the household file are kept in `<data dir>/backups/` (private to you) for up to 30
-days, at most the newest 20.
+the household file are kept in `<data dir>/backups/` for up to 30 days, at most the
+newest 20. On your own computer the backups directory is owner-only (mode 0700); on the
+Azure Files share file modes protect nothing (see `resources/storage/stack-decision.md`).
 
 On Azure it runs as a scale-to-zero container app behind Entra ID sign-in, for the
 signed-in owner only (`DBR_WEB_ALLOWED_PRINCIPAL_IDS`), from its own Terraform stack

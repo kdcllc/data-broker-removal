@@ -326,7 +326,8 @@ Each check reads the household's settings file on the data share,
 `/data/state/settings/<household id>.yaml`, which the web UI's **Run** page writes, so
 neither the schedule nor a request needs a Terraform change. Each check, in this order:
 
-1. drops a request that has waited more than two hours, with a one-line note;
+1. drops a request that has waited more than two hours, or one dated more than five
+   minutes ahead of the job's clock (not valid), with a one-line note;
 2. reads the inbox, when the Run page asked for it, or when the schedule is weekly or
    monthly and today's (UTC) read has not started yet; skipped, with a note, when no
    mailbox is configured;
@@ -346,11 +347,19 @@ The page's **Start a cycle** and **Read the inbox** only write a request time
 (`run_requested_at`, `inbox_requested_at`) into the settings file, at most once in 10
 minutes each and never over a request that is still waiting. The page says "Starts
 within 15 minutes" and shows a waiting request as "requested at ..., waiting for the
-next check". Before running anything, the check records the start times and clears the
-requests it honours in one write; if that write fails, nothing runs, so it can never
-fall into repeating work every 15 minutes. A run longer than 15 minutes overlaps the
-next check, which finds its request cleared and its start recorded, and does not repeat
-it.
+next check". Before running anything, the check claims its work: it records the start
+times and clears the requests it honours in one write, holding a lock file next to the
+settings file (`<household id>.yaml.lock`, created exclusively, so it works on the SMB
+share where `flock` does not; a lock older than 60 seconds is taken over as left by a
+killed run). Work whose start time or request changed since the check's first read was
+claimed by another check and is dropped, so two overlapping checks never run the same
+cycle. If that write fails, nothing runs, so it can never fall into repeating work
+every 15 minutes. After each step the check records when it ended and its exit code,
+also when the step failed; an inbox step that raises is reported by its error's class
+name and the cycle still runs. The Run page shows "finished at ..., exit code ...", or
+"did not finish" when no end was recorded within the job's one-hour timeout. Only one
+inbox read runs at a time per household (`/data/state/inbox/<household id>.lock`): a
+`dbr inbox` started while another read holds it says so in one line and exits 0.
 
 **The web UI starts no job and holds no Azure role on the jobs.** Azure's job start
 accepts an execution-template override, so any identity allowed to start a job could

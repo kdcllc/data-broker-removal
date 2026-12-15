@@ -26,8 +26,10 @@ broker's own site, and only with your yes.</p>
 
 {% if ctx.household %}
 <dl class="facts">
-  <dt>Last cycle started</dt><dd>{{ last_cycle or "never" }}</dd>
-  <dt>Last inbox read started</dt><dd>{{ last_inbox or "never" }}</dd>
+  {% for r in runs %}
+  <dt>{{ "Last cycle" if r.work == "cycle" else "Last inbox read" }}</dt>
+  <dd>{% if r.state == "never" %}never{% elif r.state == "invalid" %}started at {{ r.started }}: not valid (ahead of this clock), ignored{% else %}started at {{ r.started }}; {% if r.state == "finished" %}finished at {{ r.finished }}, exit code {{ r.exit }}{% elif r.state == "running" %}not finished yet{% else %}did not finish (no end recorded within {{ timeout_minutes }} minutes){% endif %}{% endif %}</dd>
+  {% endfor %}
   <dt>Next scheduled cycle</dt><dd>{% if stored and stored.schedule != "off" %}{% if next_cycle %}at the first check on or after {{ next_cycle.isoformat() }} (UTC){% else %}at the next check{% endif %}{% else %}none (schedule off){% endif %}</dd>
 </dl>
 
@@ -37,6 +39,8 @@ broker's own site, and only with your yes.</p>
 {% for r in requests %}
   {% if r.state == "pending" %}
   <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}, waiting for the next check.</li>
+  {% elif r.state == "invalid" %}
+  <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}: not valid (ahead of this clock); the next check drops it.</li>
   {% else %}
   <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}, more than {{ request_hours }} hours ago; the next check drops it.</li>
   {% endif %}

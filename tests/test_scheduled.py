@@ -3,6 +3,7 @@ stand-ins for the two steps, or the real steps on the fixture searcher and saved
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -83,6 +84,14 @@ def _scheduled(tmp_path, *extra: str) -> int:
 
 
 MAILBOX = ("--mailbox-dir", str(FIXTURES / "mail"))
+FIXTURE_CYCLE = (
+    "--catalog",
+    str(FIXTURES / "search_catalog.yaml"),
+    "--searcher",
+    "fixtures",
+    "--fixtures",
+    str(FIXTURES / "search"),
+)
 
 
 def test_off_by_default_runs_nothing_and_writes_nothing(tmp_path, steps, capsys):
@@ -263,25 +272,161 @@ def test_a_request_just_two_hours_old_is_still_honoured(tmp_path, steps):
     assert steps.names == ["cycle"]
 
 
-def test_a_newer_request_written_meanwhile_is_kept(tmp_path, steps, monkeypatch):
-    """The check clears the request it saw, not one the web UI wrote after it read."""
+def test_a_newer_request_written_meanwhile_is_kept(tmp_path, steps, monkeypatch, capsys):
+    """The check clears the request it saw, not one the web UI wrote after it read; the
+    request changed since the first read, so this check runs nothing and the newer
+    request waits for the next check."""
     first = NOW - timedelta(minutes=12)
     _write(tmp_path, run_requested_at=first)
-    real = cli.update_settings
+    real = cli.claim_work
     newer = NOW - timedelta(seconds=1)
 
-    def racing(data_dir, household_id, change, **kwargs):
+    def racing(data_dir, household_id, *args, **kwargs):
         path = settings_path(data_dir, household_id)
         current = load_settings(data_dir, household_id)
         if current.run_requested_at == first:
             path.write_text(dump_settings(current.model_copy(update={"run_requested_at": newer})))
-        return real(data_dir, household_id, change, **kwargs)
+        return real(data_dir, household_id, *args, **kwargs)
 
-    monkeypatch.setattr(cli, "update_settings", racing)
+    monkeypatch.setattr(cli, "claim_work", racing)
     assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert "cycle: not started (another check started it first)" in capsys.readouterr().out
+    assert steps.calls == []
     stored = load_settings(tmp_path, HID)
     assert stored.run_requested_at == newer  # waits for the next check
-    assert stored.last_cycle_started_at == NOW
+    assert stored.last_cycle_started_at is None
+    # The next check honours it.
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["cycle"]
+
+
+def test_a_second_check_in_between_means_only_one_runs(tmp_path, steps, monkeypatch, capsys):
+    """Two checks read the same file (a long run overlapping the next check); the second
+    claims and runs the cycle while the first waits between its read and its claim. The
+    first then finds the start recorded and runs nothing."""
+    _write(tmp_path, schedule=Schedule.WEEKLY, run_requested_at=NOW - timedelta(minutes=1))
+    real = cli.load_settings
+    first_read = threading.Event()
+    second_done = threading.Event()
+    reads: list[int] = []
+
+    def slow_first(data_dir, household_id):
+        stored = real(data_dir, household_id)
+        reads.append(1)
+        if len(reads) == 1:
+            first_read.set()
+            assert second_done.wait(10)
+        return stored
+
+    monkeypatch.setattr(cli, "load_settings", slow_first)
+    codes: list[int] = []
+    first = threading.Thread(target=lambda: codes.append(_scheduled(tmp_path)))
+    first.start()
+    assert first_read.wait(10)
+    assert _scheduled(tmp_path) == 0  # the second check, in between
+    second_done.set()
+    first.join(10)
+    assert codes == [0]
+    assert steps.names == ["cycle"]  # once, not twice
+    assert "cycle: not started (another check started it first)" in capsys.readouterr().out
+    stored = load_settings(tmp_path, HID)
+    assert stored.run_requested_at is None and stored.last_cycle_exit == 0
+
+
+def test_each_step_records_its_end_and_exit_code(tmp_path, steps, monkeypatch):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    steps.codes["cycle"] = 3
+    end = NOW + timedelta(minutes=7)
+    clock = iter([NOW, end, end])
+    monkeypatch.setattr(cli, "_now", lambda: next(clock))
+    assert _scheduled(tmp_path, *MAILBOX) == 3
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_inbox_started_at == NOW and stored.last_inbox_finished_at == end
+    assert stored.last_inbox_exit == 0
+    assert stored.last_cycle_started_at == NOW and stored.last_cycle_finished_at == end
+    assert stored.last_cycle_exit == 3
+    # Started, not yet finished, while each step ran.
+    assert steps.calls[0][2].last_inbox_finished_at is None
+
+
+def test_an_inbox_step_that_raises_still_runs_the_claimed_cycle(
+    tmp_path, steps, monkeypatch, capsys
+):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+
+    async def broken(args, settings):
+        raise ConnectionResetError("imap.example.test said something private")
+
+    monkeypatch.setattr(cli, "_inbox", broken)
+    assert _scheduled(tmp_path, *MAILBOX) == 1
+    captured = capsys.readouterr()
+    assert "dbr: inbox step failed: ConnectionResetError" in captured.err
+    assert "private" not in captured.err + captured.out
+    assert steps.names == ["cycle"]
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_inbox_exit == 1 and stored.last_inbox_finished_at == NOW
+    assert stored.last_cycle_exit == 0
+
+
+def test_a_cycle_that_raises_still_records_a_failed_end(tmp_path, steps, monkeypatch):
+    _write(tmp_path, run_requested_at=NOW - timedelta(minutes=1))
+
+    async def broken(args, settings):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "_run", broken)
+    with pytest.raises(RuntimeError):
+        _scheduled(tmp_path, *MAILBOX)
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_cycle_started_at == NOW and stored.last_cycle_exit == 1
+    assert stored.last_cycle_finished_at == NOW
+
+
+def test_a_request_far_ahead_of_this_clock_is_dropped_as_not_valid(tmp_path, steps, capsys):
+    _write(tmp_path, run_requested_at=NOW + timedelta(days=2))
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert "cycle: the request of 2026-12-17 13:00 UTC was dropped (not valid" in (
+        capsys.readouterr().out
+    )
+    assert steps.calls == []
+    assert load_settings(tmp_path, HID).run_requested_at is None
+
+
+def test_a_start_time_far_ahead_does_not_hold_the_schedule_back(tmp_path, steps):
+    _write(
+        tmp_path,
+        schedule=Schedule.WEEKLY,
+        last_cycle_started_at=NOW + timedelta(days=300),
+        last_inbox_started_at=NOW + timedelta(days=300),
+    )
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "cycle"]
+
+
+def test_dbr_inbox_steps_aside_while_another_inbox_read_holds_the_lock(tmp_path, capsys):
+    lock = cli.inbox_lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held by the scheduled check")
+    args = ["inbox", "--household", str(EXAMPLE), "--data-dir", str(tmp_path), *MAILBOX]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert "inbox: another inbox read is running for this household; nothing read" in out
+    assert not (tmp_path / "inbox" / f"{HID}.json").exists()  # InboxState untouched
+    assert lock.read_text() == "held by the scheduled check"
+    # Once it is released, the read goes ahead and leaves no lock behind.
+    lock.unlink()
+    assert cli.main(args) == 0
+    assert (tmp_path / "inbox" / f"{HID}.json").exists() and not lock.exists()
+
+
+def test_the_scheduled_inbox_step_takes_the_same_lock(tmp_path, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(1))
+    lock = cli.inbox_lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held by dbr inbox")
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE, *MAILBOX) == 0
+    assert "another inbox read is running" in capsys.readouterr().out
+    assert not (tmp_path / "inbox" / f"{HID}.json").exists()
 
 
 def test_an_inbox_request_without_a_mailbox_is_skipped_and_cleared(tmp_path, steps, capsys):
@@ -314,7 +459,7 @@ def test_a_start_that_cannot_be_recorded_runs_nothing(tmp_path, steps, monkeypat
     def refuse(*args, **kwargs):
         raise PermissionError("/data/state/settings/example-family.yaml")
 
-    monkeypatch.setattr(cli, "update_settings", refuse)
+    monkeypatch.setattr(cli, "claim_work", refuse)
     assert _scheduled(tmp_path, *MAILBOX) == 2
     err = capsys.readouterr().err
     assert "settings file not written (PermissionError); nothing was run" in err
@@ -335,16 +480,6 @@ def test_an_invalid_settings_file_stops_without_echoing_it(tmp_path, steps, caps
 def test_without_a_household_it_explains(tmp_path, steps, capsys):
     assert cli.main(["scheduled", "--data-dir", str(tmp_path)]) == 2
     assert "household" in capsys.readouterr().err and steps.calls == []
-
-
-FIXTURE_CYCLE = (
-    "--catalog",
-    str(FIXTURES / "search_catalog.yaml"),
-    "--searcher",
-    "fixtures",
-    "--fixtures",
-    str(FIXTURES / "search"),
-)
 
 
 def test_end_to_end_on_fixtures_reads_saved_mail_then_runs_a_cycle(tmp_path, capsys):

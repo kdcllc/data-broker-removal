@@ -108,7 +108,9 @@ def write_with_backup(
     path: Path, text: str, backup_dir: Path, prefix: str, now: datetime
 ) -> Path | None:
     """Write ``text`` to ``path`` atomically, first copying the previous file, if any, to
-    ``backup_dir/<prefix><stamp>.yaml`` (mode 0700 directory). Backups with the same
+    ``backup_dir/<prefix><stamp>.yaml``. The directory is made mode 0700 and the files
+    0600, which keeps them owner-only on a local disk; on the Azure Files share (SMB) the
+    mount decides every file's mode and these calls protect nothing. Backups with the same
     prefix older than ``MAX_BACKUP_AGE`` are deleted and at most the newest
     ``MAX_BACKUPS`` are kept. Returns the backup's path."""
     backup: Path | None = None

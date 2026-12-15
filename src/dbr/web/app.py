@@ -45,6 +45,7 @@ from dbr.evidence import EvidenceLog
 from dbr.household_settings import (
     CHECK_INTERVAL,
     INTERVAL_DAYS,
+    JOB_TIMEOUT,
     REQUEST_FIELD,
     REQUEST_TTL,
     START_INTERVAL,
@@ -158,14 +159,16 @@ SCHEDULE_CHOICES = [
         "Weekly",
         f"A cycle runs at the first check at least "
         f"{INTERVAL_DAYS[Schedule.WEEKLY]} days (UTC dates) after the last cycle "
-        "started. The inbox is read once a day.",
+        "started; if no cycle has run yet, the first one starts at the next check. The "
+        "inbox is read once a day.",
     ),
     (
         str(Schedule.MONTHLY),
         "Monthly",
         f"A cycle runs at the first check at least "
         f"{INTERVAL_DAYS[Schedule.MONTHLY]} days (UTC dates) after the last cycle "
-        "started. The inbox is read once a day.",
+        "started; if no cycle has run yet, the first one starts at the next check. The "
+        "inbox is read once a day.",
     ),
 ]
 WORK_LABELS: dict[str, Work] = {"cycle": "cycle", "inbox": "inbox"}
@@ -634,6 +637,26 @@ def create_app(
                 rows.append({"work": work, "at": _when(stored.requested_at(work)), "state": state})
         return rows
 
+    def run_rows(stored: HouseholdSettings | None, at: datetime) -> list[dict[str, Any]]:
+        """Each kind of work's last run as the page shows it: when it started and how it
+        ended (finished with an exit code, still running, did not finish, or a start
+        time that is not valid)."""
+        rows: list[dict[str, Any]] = []
+        for work in WORK_LABELS.values():
+            if stored is None:
+                rows.append({"work": work, "state": "never"})
+                continue
+            rows.append(
+                {
+                    "work": work,
+                    "state": stored.run_state(work, at),
+                    "started": _when(stored.started_at(work)),
+                    "finished": _when(stored.finished_at(work)),
+                    "exit": stored.exit_code(work),
+                }
+            )
+        return rows
+
     def run_page(
         request: Request,
         status: int = 200,
@@ -650,10 +673,10 @@ def create_app(
             "settings_problem": problem,
             "choices": SCHEDULE_CHOICES,
             "version": stored.owner_version() if stored else "none",
-            "last_cycle": _when(stored.last_cycle_started_at) if stored else None,
-            "last_inbox": _when(stored.last_inbox_started_at) if stored else None,
+            "runs": run_rows(stored, at),
+            "timeout_minutes": int(JOB_TIMEOUT.total_seconds() // 60),
             "requests": request_rows(stored, at),
-            "next_cycle": stored.next_cycle_on() if stored else None,
+            "next_cycle": stored.next_cycle_on(at) if stored else None,
             "local": web.auth is AuthMode.LOCAL,
             "check_minutes": int(CHECK_INTERVAL.total_seconds() // 60),
             "interval_minutes": int(START_INTERVAL.total_seconds() // 60),

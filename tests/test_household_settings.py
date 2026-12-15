@@ -2,19 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
 import yaml
 
+from dbr import household_settings
 from dbr.household_settings import (
+    JOB_TIMEOUT,
     REQUEST_TTL,
     HouseholdSettings,
     Schedule,
     SettingsError,
+    claim_work,
     dump_settings,
     load_settings,
+    lock_path,
     recent,
+    record_finish,
     settings_path,
     update_settings,
 )
@@ -30,7 +38,7 @@ def _at(days: float = 0, **kw) -> datetime:
 def test_no_file_means_the_defaults_schedule_off(tmp_path):
     s = load_settings(tmp_path, HID)
     assert s.schedule is Schedule.OFF and s.household_id == HID
-    assert s.cycle_reason(NOW) is None and s.next_cycle_on() is None
+    assert s.cycle_reason(NOW) is None and s.next_cycle_on(NOW) is None
     assert settings_path(tmp_path, HID) == tmp_path / "settings" / f"{HID}.yaml"
 
 
@@ -60,9 +68,9 @@ def test_schedule_due_and_not_due(schedule, last, reason):
 def test_next_cycle_date():
     last = datetime(2026, 12, 1, 22, 0, tzinfo=UTC)
     weekly = HouseholdSettings(household_id=HID, schedule="weekly", last_cycle_started_at=last)
-    assert weekly.next_cycle_on().isoformat() == "2026-12-08"
+    assert weekly.next_cycle_on(NOW).isoformat() == "2026-12-08"
     monthly = weekly.model_copy(update={"schedule": Schedule.MONTHLY})
-    assert monthly.next_cycle_on().isoformat() == "2026-12-31"
+    assert monthly.next_cycle_on(NOW).isoformat() == "2026-12-31"
 
 
 @pytest.mark.parametrize("schedule", list(Schedule))
@@ -93,7 +101,7 @@ def test_a_request_older_than_two_hours_is_stale_and_not_honoured():
     edge = HouseholdSettings(household_id=HID, run_requested_at=NOW - REQUEST_TTL)
     assert edge.request("cycle", NOW) == "pending"
     ahead = HouseholdSettings(household_id=HID, run_requested_at=NOW + timedelta(minutes=1))
-    assert ahead.request("cycle", NOW) == "pending"  # ahead of this clock
+    assert ahead.request("cycle", NOW) == "pending"  # slightly ahead of this clock
     assert HouseholdSettings(household_id=HID).request("cycle", NOW) is None
 
 
@@ -116,7 +124,11 @@ def test_the_daily_inbox_read_is_due_once_per_utc_day(schedule, last_inbox, reas
 def test_rate_limit_window():
     assert recent(_at(minutes=9), NOW)
     assert not recent(_at(minutes=10), NOW)
-    assert recent(NOW + timedelta(minutes=1), NOW)  # ahead of this clock: recent
+    assert recent(NOW + timedelta(minutes=1), NOW)  # slightly ahead: recent
+    assert recent(NOW + timedelta(minutes=5), NOW)
+    # More than five minutes ahead is not valid: not recent, so it blocks nothing.
+    assert not recent(NOW + timedelta(minutes=5, seconds=1), NOW)
+    assert not recent(NOW + timedelta(days=365), NOW)
     assert not recent(None, NOW)
 
 
@@ -145,14 +157,15 @@ def test_update_without_a_file_creates_it_and_takes_no_backup(tmp_path):
     assert not (tmp_path / "backups").exists()
 
 
-def test_a_concurrent_write_is_not_lost(tmp_path):
+def test_a_write_without_the_lock_meanwhile_is_not_lost(tmp_path):
+    """The last guard, for a writer that takes no lock (a hand edit): the file is read
+    again before the write and the change applied again to the newer version."""
     update_settings(tmp_path, HID, lambda s: s.model_copy(update={"schedule": "weekly"}))
     path = settings_path(tmp_path, HID)
     calls = []
 
     def change(s):
         if not calls:
-            # Someone else (the job) writes while this change is being made.
             other = s.model_copy(update={"last_inbox_started_at": NOW})
             path.write_text(dump_settings(other))
         calls.append(1)
@@ -161,6 +174,156 @@ def test_a_concurrent_write_is_not_lost(tmp_path):
     saved = update_settings(tmp_path, HID, change)
     assert len(calls) == 2
     assert saved.schedule is Schedule.MONTHLY and saved.last_inbox_started_at == NOW
+
+
+def test_another_writer_waits_for_the_lock_between_the_read_and_the_write(tmp_path):
+    """The window between the re-read and the write: a second writer is held at the
+    lock until the first has written, then applies its change to the new file."""
+    update_settings(tmp_path, HID, lambda s: s.model_copy(update={"schedule": "weekly"}))
+    lock = lock_path(tmp_path, HID)
+    second_changed = threading.Event()
+    done: list[HouseholdSettings] = []
+
+    def second() -> None:
+        def change(s):
+            second_changed.set()
+            return s.model_copy(update={"last_inbox_started_at": NOW})
+
+        done.append(update_settings(tmp_path, HID, change))
+
+    other = threading.Thread(target=second)
+
+    def first(s):
+        assert lock.exists()  # held from the read to the write
+        other.start()
+        # The other writer is blocked: its change has not run while this one holds the
+        # lock.
+        assert not second_changed.wait(0.4)
+        return s.model_copy(update={"schedule": Schedule.MONTHLY})
+
+    update_settings(tmp_path, HID, first)
+    other.join(5)
+    assert second_changed.is_set() and done
+    stored = load_settings(tmp_path, HID)
+    assert stored.schedule is Schedule.MONTHLY and stored.last_inbox_started_at == NOW
+    assert not lock.exists()  # always removed
+
+
+def test_a_stale_lock_is_taken_over(tmp_path):
+    lock = lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("left by a job killed at its timeout")
+    old = time.time() - 61
+    os.utime(lock, (old, old))
+    update_settings(tmp_path, HID, lambda s: s.model_copy(update={"schedule": "weekly"}))
+    assert load_settings(tmp_path, HID).schedule is Schedule.WEEKLY
+    assert not lock.exists()
+
+
+def test_a_held_lock_times_out_with_a_one_line_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(household_settings, "LOCK_WAIT_SECONDS", 0.3)
+    lock = lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held")
+    began = time.monotonic()
+    with pytest.raises(SettingsError) as err:
+        update_settings(tmp_path, HID, lambda s: s.model_copy(update={"schedule": "weekly"}))
+    assert 0.25 <= time.monotonic() - began < 3
+    message = str(err.value)
+    assert "locked by another writer" in message and "\n" not in message
+    assert str(tmp_path) not in message
+    assert lock.read_text() == "held"  # someone else's lock is left alone
+    assert not settings_path(tmp_path, HID).exists()
+
+
+def test_the_lock_is_removed_when_the_change_fails(tmp_path):
+    def boom(s):
+        raise RuntimeError("change failed")
+
+    with pytest.raises(RuntimeError):
+        update_settings(tmp_path, HID, boom)
+    assert not lock_path(tmp_path, HID).exists()
+
+
+def test_claim_drops_work_another_check_started_since_the_first_read(tmp_path):
+    seen = HouseholdSettings(
+        household_id=HID, schedule="weekly", run_requested_at=NOW - timedelta(minutes=3)
+    )
+    settings_path(tmp_path, HID).parent.mkdir(parents=True)
+    settings_path(tmp_path, HID).write_text(dump_settings(seen))
+    # The first claim wins; a second check that read the same file claims nothing.
+    first = claim_work(tmp_path, HID, seen, ["inbox", "cycle"], ["cycle"], now=NOW)
+    assert first == {"inbox", "cycle"}
+    later = NOW + timedelta(seconds=20)
+    assert claim_work(tmp_path, HID, seen, ["inbox", "cycle"], ["cycle"], now=later) == set()
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_cycle_started_at == NOW and stored.last_inbox_started_at == NOW
+    assert stored.run_requested_at is None
+
+
+def test_claim_drops_work_whose_request_changed(tmp_path):
+    seen = HouseholdSettings(household_id=HID, run_requested_at=NOW - timedelta(minutes=3))
+    newer = seen.model_copy(update={"run_requested_at": NOW - timedelta(seconds=5)})
+    settings_path(tmp_path, HID).parent.mkdir(parents=True)
+    settings_path(tmp_path, HID).write_text(dump_settings(newer))
+    assert claim_work(tmp_path, HID, seen, ["cycle"], ["cycle"], now=NOW) == set()
+    stored = load_settings(tmp_path, HID)
+    assert stored.run_requested_at == newer.run_requested_at  # kept for the next check
+    assert stored.last_cycle_started_at is None
+
+
+def test_a_finish_is_recorded_only_for_its_own_start(tmp_path):
+    update_settings(tmp_path, HID, lambda s: s.model_copy(update={"last_cycle_started_at": NOW}))
+    end = NOW + timedelta(minutes=20)
+    assert record_finish(tmp_path, HID, "cycle", NOW, 0, now=end)
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_cycle_finished_at == end and stored.last_cycle_exit == 0
+    # A newer run started meanwhile: an older run's end is not written over it.
+    newer = NOW + timedelta(minutes=30)
+    update_settings(tmp_path, HID, lambda s: s.model_copy(update={"last_cycle_started_at": newer}))
+    assert not record_finish(tmp_path, HID, "cycle", NOW, 1, now=newer + timedelta(1))
+    assert load_settings(tmp_path, HID).last_cycle_exit == 0
+
+
+def test_run_states():
+    s = HouseholdSettings(household_id=HID)
+    assert s.run_state("cycle", NOW) == "never"
+    started = NOW - timedelta(minutes=10)
+    s = s.model_copy(update={"last_cycle_started_at": started})
+    assert s.run_state("cycle", NOW) == "running"
+    assert s.run_state("cycle", started + JOB_TIMEOUT + timedelta(seconds=1)) == "did_not_finish"
+    # An older finish is the previous run's.
+    s = s.model_copy(update={"last_cycle_finished_at": started - timedelta(1)})
+    assert s.run_state("cycle", NOW + JOB_TIMEOUT) == "did_not_finish"
+    s = s.model_copy(update={"last_cycle_finished_at": NOW, "last_cycle_exit": 1})
+    assert s.run_state("cycle", NOW) == "finished"
+    ahead = HouseholdSettings(household_id=HID, last_inbox_started_at=NOW + timedelta(hours=1))
+    assert ahead.run_state("inbox", NOW) == "invalid"
+
+
+def test_times_far_ahead_of_this_clock_are_not_valid_and_block_nothing():
+    far = NOW + timedelta(minutes=5, seconds=1)
+    s = HouseholdSettings(
+        household_id=HID,
+        schedule="weekly",
+        run_requested_at=far,
+        inbox_requested_at=NOW + timedelta(days=30),
+        last_cycle_started_at=far,
+        last_inbox_started_at=far,
+    )
+    assert s.request("cycle", NOW) == "invalid" and s.request("inbox", NOW) == "invalid"
+    assert s.stale_requests(NOW) == ["cycle", "inbox"]  # dropped by the next check
+    # A start in the future does not hold the schedule back for ever.
+    assert s.next_cycle_on(NOW) is None and s.cycle_reason(NOW) == "due"
+    assert s.inbox_reason(NOW) == "daily"
+    # Within five minutes, clocks that differ a little: still counted.
+    near = s.model_copy(
+        update={
+            "last_cycle_started_at": NOW + timedelta(minutes=5),
+            "last_inbox_started_at": NOW + timedelta(minutes=5),
+        }
+    )
+    assert near.cycle_reason(NOW) is None and near.inbox_reason(NOW) is None
 
 
 @pytest.mark.parametrize(

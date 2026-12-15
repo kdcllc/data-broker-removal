@@ -709,9 +709,32 @@ def test_the_web_identity_has_no_role_on_the_jobs_and_is_given_no_job_ids():
     # The pipeline may not grant a job role either (setup-azure.sh's condition).
     setup = (ROOT / "scripts" / "setup-azure.sh").read_text()
     assert "Container Apps Jobs" not in setup
-    # No web code calls Azure Resource Manager or starts a job.
+    # No code calls Azure Resource Manager, and no web module has any way to start a
+    # job: no job-start call, no management SDK, no subprocess or shell (`az`).
     for f in (ROOT / "src" / "dbr").rglob("*.py"):
-        code = f.read_text()
-        assert "management.azure.com" not in code, f
-        assert "/start" not in code or f.name != "app.py", f
+        assert "management.azure.com" not in f.read_text(), f
+    web_modules = sorted((ROOT / "src" / "dbr" / "web").glob("*.py"))
+    assert {f.name for f in web_modules} >= {"app.py", "mailbox.py", "status.py"}
+    job_start = re.compile(
+        r"/start\b|begin_start|\.start\(|JobStart|jobs/|azure\.mgmt|ContainerAppsAPIClient"
+        r"|containerapp|subprocess|os\.system|os\.exec|os\.spawn|create_subprocess"
+        r"|DBR_\w*JOB_ID|^\s*(?:import|from)\s+(?:httpx|requests|aiohttp|urllib\.request)\b",
+        re.M,
+    )
+    for f in web_modules:
+        found = job_start.findall(f.read_text())
+        assert not found, (f.name, found)
     assert not (ROOT / "src" / "dbr" / "jobs.py").exists()
+
+
+def test_the_run_page_job_timeout_matches_the_jobs():
+    """The Run page shows a start with no recorded end as "did not finish" after
+    JOB_TIMEOUT: the jobs' replica timeout, the module default no stack overrides."""
+    from dbr.household_settings import JOB_TIMEOUT
+
+    variables = (ROOT / "modules" / "container_app_job" / "variables.tf").read_text()
+    block = _block(variables, 'variable "replica_timeout_in_seconds"')
+    default = re.search(r"default\s*=\s*(\d+)", block)
+    assert default and int(default.group(1)) == JOB_TIMEOUT.total_seconds()
+    for f in (ROOT / "resources").rglob("*.tf*"):
+        assert "replica_timeout_in_seconds" not in f.read_text(), f

@@ -11,21 +11,36 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     run_requested_at: ...            # "Start a cycle" pressed, waiting for the check
     inbox_requested_at: ...          # "Read the inbox" pressed, waiting for the check
     last_cycle_started_at: ...       # written by `dbr scheduled` when a cycle starts
-    last_inbox_started_at: ...       # written by `dbr scheduled` when an inbox read starts
+    last_cycle_finished_at: ...      # ... and when it ends, with its exit code
+    last_cycle_exit: 0
+    last_inbox_started_at: ...       # the same for the inbox read
+    last_inbox_finished_at: ...
+    last_inbox_exit: 0
 
 Kept apart from the household file because it holds no personal data and is written by
 the jobs too, many times a day, while the household file is the owner's alone. Every
-write is atomic, with the previous version kept in ``<data dir>/backups/settings-*.yaml``
-(the same rules as the household file's backups). Later settings (the sending switch,
-broker choices, letter wording) are added as fields here: a field this code does not
-know is kept on every write, so an older image rolled back to never drops a newer
-setting.
+write goes through ``update_settings``: it holds the lock file ``<household id>.yaml.lock``
+next to the settings file (``dbr.locks``; an ``O_EXCL`` create, which works on the Azure
+Files share where ``flock`` does not) from the read to the write, so two writers never
+interleave, and writes atomically, with the previous version kept in
+``<data dir>/backups/settings-*.yaml`` (the same rules as the household file's
+backups). Later settings (the sending switch, broker choices, letter wording) are added
+as fields here: a field this code does not know is kept on every write, so an older
+image rolled back to never drops a newer setting.
 
 The web UI starts no job. Its Run page only writes a request (``run_requested_at`` or
 ``inbox_requested_at``); the main job runs ``dbr scheduled`` every 15 minutes, which
 honours a request, clearing it first, whatever the schedule (``off`` included: the
 owner asked for it). A request older than ``REQUEST_TTL`` is dropped instead: a request
-that waited that long is no longer what the owner is waiting for.
+that waited that long is no longer what the owner is waiting for. A check decides from
+its first read, then claims the work under the lock (``claim_work``): work whose start
+time or request changed since that read (another check got there first) is dropped, and
+only the claimed work runs.
+
+A time more than ``FUTURE_SKEW`` ahead of the reader's clock is not valid: it is ignored
+(a request in the future is dropped by the next check, a start time in the future does
+not hold the schedule back) and the Run page shows it as not valid, so a bad clock or a
+hand edit cannot block work for ever.
 
 Schedule: ``weekly`` runs a cycle at the first check on or after the 7th day (UTC
 dates) since the last cycle started, ``monthly`` on or after the 30th day; a fixed day
@@ -39,7 +54,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -48,6 +63,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
 
+from dbr.locks import LockHeld, exclusive
 from dbr.models import Slug
 from dbr.profiles import write_with_backup
 
@@ -66,6 +82,14 @@ CHECK_INTERVAL = timedelta(minutes=15)
 REQUEST_TTL = timedelta(hours=2)
 # Each Run-page button writes a request at most once per this time.
 START_INTERVAL = timedelta(minutes=10)
+# A time further ahead of the reader's clock than this is not valid (see the docstring).
+FUTURE_SKEW = timedelta(minutes=5)
+# The jobs' longest run (`replica_timeout_in_seconds`, the container_app_job module's
+# default): a start with no finish recorded after this did not finish.
+JOB_TIMEOUT = timedelta(hours=1)
+# The lock around a read-change-write of the settings file (see dbr.locks).
+LOCK_WAIT_SECONDS = 10.0
+LOCK_STALE_SECONDS = 60.0
 # The fields the owner sets. The form's stale-write check covers only these, so a job
 # recording a start time does not make the owner's open page stale.
 OWNER_FIELDS = ("schedule",)
@@ -77,6 +101,13 @@ STARTED_FIELD: dict[str, str] = {
     "cycle": "last_cycle_started_at",
     "inbox": "last_inbox_started_at",
 }
+FINISHED_FIELD: dict[str, str] = {
+    "cycle": "last_cycle_finished_at",
+    "inbox": "last_inbox_finished_at",
+}
+EXIT_FIELD: dict[str, str] = {"cycle": "last_cycle_exit", "inbox": "last_inbox_exit"}
+RequestState = Literal["pending", "stale", "invalid"]
+RunState = Literal["never", "running", "finished", "did_not_finish", "invalid"]
 
 
 class SettingsError(ValueError):
@@ -84,12 +115,25 @@ class SettingsError(ValueError):
     and the rule, never a value."""
 
 
-def request_state(at: datetime | None, now: datetime) -> Literal["pending", "stale"] | None:
+def in_future(at: datetime | None, now: datetime) -> bool:
+    """Whether ``at`` is more than ``FUTURE_SKEW`` ahead of ``now`` (not valid)."""
+    return at is not None and at - now > FUTURE_SKEW
+
+
+def valid(at: datetime | None, now: datetime) -> datetime | None:
+    """``at``, or None when it is too far ahead of ``now`` to be valid."""
+    return None if in_future(at, now) else at
+
+
+def request_state(at: datetime | None, now: datetime) -> RequestState | None:
     """A request's state at ``now``: ``pending`` (to honour), ``stale`` (older than
-    ``REQUEST_TTL``, to drop) or None (no request). A time ahead of this clock is
-    pending."""
+    ``REQUEST_TTL``, to drop), ``invalid`` (more than ``FUTURE_SKEW`` ahead of this
+    clock, to drop) or None (no request). A time slightly ahead of this clock (clocks
+    differ a little) is pending."""
     if at is None:
         return None
+    if in_future(at, now):
+        return "invalid"
     return "stale" if now - at > REQUEST_TTL else "pending"
 
 
@@ -102,7 +146,11 @@ class HouseholdSettings(BaseModel):
     run_requested_at: AwareDatetime | None = None
     inbox_requested_at: AwareDatetime | None = None
     last_cycle_started_at: AwareDatetime | None = None
+    last_cycle_finished_at: AwareDatetime | None = None
+    last_cycle_exit: int | None = None
     last_inbox_started_at: AwareDatetime | None = None
+    last_inbox_finished_at: AwareDatetime | None = None
+    last_inbox_exit: int | None = None
 
     def owner_version(self) -> str:
         """A short hash of the owner's fields, for the form's stale-write check."""
@@ -115,13 +163,35 @@ class HouseholdSettings(BaseModel):
     def started_at(self, work: Work) -> datetime | None:
         return getattr(self, STARTED_FIELD[work])
 
-    def request(self, work: Work, now: datetime) -> Literal["pending", "stale"] | None:
+    def finished_at(self, work: Work) -> datetime | None:
+        return getattr(self, FINISHED_FIELD[work])
+
+    def exit_code(self, work: Work) -> int | None:
+        return getattr(self, EXIT_FIELD[work])
+
+    def request(self, work: Work, now: datetime) -> RequestState | None:
         """The state of the Run page's request for ``work`` (see ``request_state``)."""
         return request_state(self.requested_at(work), now)
 
     def stale_requests(self, now: datetime) -> list[Work]:
-        """The kinds of work whose request is too old to honour, to drop."""
-        return [w for w in ("cycle", "inbox") if self.request(w, now) == "stale"]
+        """The kinds of work whose request is not to be honoured (too old, or not valid
+        because it is ahead of this clock), to drop."""
+        return [w for w in ("cycle", "inbox") if self.request(w, now) in ("stale", "invalid")]
+
+    def run_state(self, work: Work, now: datetime) -> RunState:
+        """How the last run of ``work`` went, as the Run page shows it: ``never``,
+        ``running`` (started, no finish yet, within ``JOB_TIMEOUT``), ``finished`` (see
+        ``finished_at`` and ``exit_code``), ``did_not_finish`` (no finish recorded
+        within ``JOB_TIMEOUT``) or ``invalid`` (a start time ahead of this clock)."""
+        started = self.started_at(work)
+        if started is None:
+            return "never"
+        if in_future(started, now):
+            return "invalid"
+        finished = valid(self.finished_at(work), now)
+        if finished is not None and finished >= started:
+            return "finished"
+        return "did_not_finish" if now - started > JOB_TIMEOUT else "running"
 
     def cycle_reason(self, now: datetime) -> str | None:
         """Why a check should run a cycle now (``requested`` or ``due``), or None."""
@@ -129,7 +199,7 @@ class HouseholdSettings(BaseModel):
             return "requested"
         if self.schedule is Schedule.OFF:
             return None
-        next_on = self.next_cycle_on()
+        next_on = self.next_cycle_on(now)
         if next_on is None or now.astimezone(UTC).date() >= next_on:
             return "due"
         return None
@@ -141,18 +211,19 @@ class HouseholdSettings(BaseModel):
             return "requested"
         if self.schedule is Schedule.OFF:
             return None
-        last = self.last_inbox_started_at
+        last = valid(self.last_inbox_started_at, now)
         if last is None or last.astimezone(UTC).date() < now.astimezone(UTC).date():
             return "daily"
         return None
 
-    def next_cycle_on(self) -> date | None:
+    def next_cycle_on(self, now: datetime) -> date | None:
         """The UTC date from which the schedule runs the next cycle; None when it is off
-        or no cycle has run yet (the next check then runs one)."""
-        if self.schedule is Schedule.OFF or self.last_cycle_started_at is None:
+        or no cycle has run yet, or the last start is not valid (the next check then
+        runs one)."""
+        started = valid(self.last_cycle_started_at, now)
+        if self.schedule is Schedule.OFF or started is None:
             return None
-        last = self.last_cycle_started_at.astimezone(UTC).date()
-        return last + timedelta(days=INTERVAL_DAYS[self.schedule])
+        return started.astimezone(UTC).date() + timedelta(days=INTERVAL_DAYS[self.schedule])
 
 
 def settings_path(data_dir: Path, household_id: str) -> Path:
@@ -201,6 +272,12 @@ def dump_settings(settings: HouseholdSettings) -> str:
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False)
 
 
+def lock_path(data_dir: Path, household_id: str) -> Path:
+    """The lock file held around every read-change-write of the settings file."""
+    path = settings_path(data_dir, household_id)
+    return path.with_name(path.name + ".lock")
+
+
 def update_settings(
     data_dir: Path,
     household_id: str,
@@ -208,29 +285,108 @@ def update_settings(
     *,
     now: datetime | None = None,
 ) -> HouseholdSettings:
-    """Read, change and write the settings, atomically, with a backup of the previous
-    file. The web UI and the jobs both write this file: just before the write the file
-    is read again, and if someone else wrote it meanwhile the change is applied again
-    to their version, so neither write is lost. Raises SettingsError or OSError."""
+    """Read, change and write the settings, with a backup of the previous file. The web
+    UI and the jobs both write this file, so the read, ``change`` and the write happen
+    while holding the settings lock (``lock_path``; another writer waits up to
+    ``LOCK_WAIT_SECONDS``, a lock older than ``LOCK_STALE_SECONDS`` is taken over). The
+    write itself is atomic (a temporary file, then a rename). As a last guard against a
+    writer that does not take the lock (a hand edit), the file is read again just
+    before the write and, if it changed, ``change`` is applied again to the new
+    version; ``change`` may therefore run more than once and must decide from what it
+    is given. Raises SettingsError (also when the lock stays held) or OSError."""
     path = settings_path(data_dir, household_id)
-    for _ in range(3):
-        before = path.read_bytes() if path.exists() else None
-        current = (
-            _parse(before.decode("utf-8"), household_id)
-            if before is not None
-            else HouseholdSettings(household_id=household_id)
-        )
-        updated = HouseholdSettings.model_validate(change(current).model_dump(warnings=False))
-        text = dump_settings(updated)
-        after = path.read_bytes() if path.exists() else None
-        if after != before:
-            continue
-        write_with_backup(path, text, data_dir / "backups", BACKUP_PREFIX, now or datetime.now(UTC))
-        return updated
+    try:
+        with exclusive(
+            lock_path(data_dir, household_id), wait=LOCK_WAIT_SECONDS, stale=LOCK_STALE_SECONDS
+        ):
+            for _ in range(3):
+                before = path.read_bytes() if path.exists() else None
+                current = (
+                    _parse(before.decode("utf-8"), household_id)
+                    if before is not None
+                    else HouseholdSettings(household_id=household_id)
+                )
+                updated = HouseholdSettings.model_validate(
+                    change(current).model_dump(warnings=False)
+                )
+                text = dump_settings(updated)
+                after = path.read_bytes() if path.exists() else None
+                if after != before:
+                    continue
+                write_with_backup(
+                    path, text, data_dir / "backups", BACKUP_PREFIX, now or datetime.now(UTC)
+                )
+                return updated
+    except LockHeld:
+        raise SettingsError(
+            "the settings file is locked by another writer; try again in a minute"
+        ) from None
     raise SettingsError("the settings file kept changing while it was being saved; try again")
 
 
+def claim_work(
+    data_dir: Path,
+    household_id: str,
+    seen: HouseholdSettings,
+    start: Collection[Work],
+    clear: Collection[Work],
+    *,
+    now: datetime,
+) -> set[Work]:
+    """Claim, in one locked write, the work a check decided on from its first read
+    (``seen``), and return the work it may run. For each kind in ``start`` the start
+    time is recorded (and its request cleared) only if the file still holds the start
+    time and the request ``seen`` held: if either changed, another check (or the owner)
+    got there first and that work is dropped. The requests in ``clear`` (too old, not
+    valid, or honoured) are cleared only if they still hold the value ``seen`` held, so
+    a newer request is kept for the next check."""
+    claimed: set[Work] = set()
+
+    def change(current: HouseholdSettings) -> HouseholdSettings:
+        claimed.clear()  # this may run again on a newer file
+        update: dict[str, object] = {}
+        for work in clear:
+            if current.requested_at(work) == seen.requested_at(work):
+                update[REQUEST_FIELD[work]] = None
+        for work in start:
+            if current.started_at(work) != seen.started_at(work):
+                continue
+            if current.requested_at(work) != seen.requested_at(work):
+                continue
+            update[STARTED_FIELD[work]] = now
+            claimed.add(work)
+        return current.model_copy(update=update)
+
+    update_settings(data_dir, household_id, change, now=now)
+    return set(claimed)
+
+
+def record_finish(
+    data_dir: Path,
+    household_id: str,
+    work: Work,
+    started: datetime,
+    code: int,
+    *,
+    now: datetime,
+) -> bool:
+    """Record that the run of ``work`` begun at ``started`` ended with ``code``. Not
+    written (returns False) when a newer run has started since: its finish is its own."""
+    written = False
+
+    def change(current: HouseholdSettings) -> HouseholdSettings:
+        nonlocal written
+        written = current.started_at(work) == started
+        if not written:
+            return current
+        return current.model_copy(update={FINISHED_FIELD[work]: now, EXIT_FIELD[work]: code})
+
+    update_settings(data_dir, household_id, change, now=now)
+    return written
+
+
 def recent(at: datetime | None, now: datetime) -> bool:
-    """Whether a request or start at ``at`` was less than ``START_INTERVAL`` ago (or is
-    ahead of this clock, which counts as recent)."""
-    return at is not None and now - at < START_INTERVAL
+    """Whether a request or start at ``at`` was less than ``START_INTERVAL`` ago. A time
+    slightly ahead of this clock counts as recent; one more than ``FUTURE_SKEW`` ahead
+    is not valid and does not count."""
+    return at is not None and not in_future(at, now) and now - at < START_INTERVAL

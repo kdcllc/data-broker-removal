@@ -347,3 +347,61 @@ def test_the_web_ui_has_no_way_to_start_a_job(data_dir):
         assert name not in inspect.signature(create_app).parameters
     with pytest.raises(ModuleNotFoundError):
         __import__("dbr.jobs")
+
+
+def test_the_page_shows_how_each_last_run_ended(data_dir):
+    started = NOW - timedelta(hours=3)
+    _write(
+        data_dir,
+        last_cycle_started_at=started,
+        last_cycle_finished_at=started + timedelta(minutes=12),
+        last_cycle_exit=0,
+        last_inbox_started_at=NOW - timedelta(minutes=4),
+    )
+    page = _client(data_dir).get("/run").text
+    assert (
+        "started at 2026-12-15 15:30 UTC; finished at 2026-12-15 15:42 UTC, exit code 0"
+    ) in page
+    assert "started at 2026-12-15 18:26 UTC; not finished yet" in page
+
+
+def test_a_run_with_no_end_after_the_job_timeout_did_not_finish(data_dir):
+    _write(
+        data_dir,
+        last_cycle_started_at=NOW - timedelta(hours=1, minutes=1),
+        last_inbox_started_at=NOW - timedelta(days=1),
+        last_inbox_finished_at=NOW - timedelta(days=1, minutes=1),  # the previous run's
+        last_inbox_exit=0,
+    )
+    page = _client(data_dir).get("/run").text
+    assert (
+        "started at 2026-12-15 17:29 UTC; did not finish (no end recorded within 60 minutes)"
+        in page
+    )
+    assert "started at 2026-12-14 18:30 UTC; did not finish" in page
+    assert "exit code" not in page
+
+
+def test_times_far_ahead_of_the_clock_are_shown_as_not_valid_and_block_nothing(data_dir):
+    _write(
+        data_dir,
+        schedule=Schedule.WEEKLY,
+        run_requested_at=NOW + timedelta(days=1),
+        last_cycle_started_at=NOW + timedelta(days=2),
+        last_inbox_started_at=NOW + timedelta(minutes=6),
+    )
+    c = _client(data_dir)
+    page = c.get("/run").text
+    assert "Cycle: requested at 2026-12-16 18:30 UTC: not valid (ahead of this clock)" in page
+    assert "started at 2026-12-17 18:30 UTC: not valid (ahead of this clock), ignored" in page
+    assert "started at 2026-12-15 18:36 UTC: not valid" in page
+    assert "Next scheduled cycle</dt><dd>at the next check" in page
+    # A request or start in the future does not stop the buttons for ever.
+    assert c.post("/run/inbox", data={"csrf_token": _token(c)}, follow_redirects=False).is_redirect
+    assert c.post("/run/cycle", data={"csrf_token": _token(c)}, follow_redirects=False).is_redirect
+    assert _stored(data_dir).run_requested_at == NOW
+
+
+def test_weekly_and_monthly_say_the_first_cycle_starts_at_the_next_check(data_dir):
+    page = _client(data_dir).get("/run").text
+    assert page.count("if no cycle has run yet, the first one starts at the next check") == 2
