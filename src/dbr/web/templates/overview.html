@@ -2,7 +2,7 @@
 {% block title %}Overview{% endblock %}
 {% block content %}
 <h1>Overview</h1>
-{% if sending_enabled %}
+{% if gate.on %}
 <section class="gate on">
   <h2>Sending is on</h2>
   <p>Requests go out through the outbox for family members with recorded consent.</p>
@@ -10,13 +10,14 @@
 {% else %}
 <section class="gate off">
   <h2>Sending is off: nothing is sent</h2>
-  <p>Every removal request is written and held. No mail is sent, no form is submitted
-  and no confirmation link is opened.</p>
+  <p>Sending: {{ gate.label }}. Every removal request is written and held. No mail is
+  sent, no form is submitted and no confirmation link is opened.</p>
 </section>
 {% endif %}
-<p class="small">This page shows the send gate and cannot change it. It changes only
-after the owner says yes, and then in the deployment setting
-<code>DBR_SENDING_ENABLED</code> of the job (and of this app, kept the same).</p>
+<p class="small">This page shows the send gate and cannot change it. Requests go out
+only while both keys are on: the Azure switch (<code>DBR_SENDING_ENABLED</code>, set in
+Terraform, changed only with the owner's yes) and your own switch, on the
+<a href="/sending">Sending</a> page after you read the letter previews.</p>
 
 <dl class="facts">
   <dt>Last cycle (UTC)</dt><dd>{{ status.last_cycle_at if status and status.last_cycle_at else "none yet" }}</dd>

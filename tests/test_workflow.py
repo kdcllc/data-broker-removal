@@ -111,3 +111,20 @@ async def test_search_outcomes_survive_a_checkpointed_run(tmp_path, household):
     }
     text = evidence.path.read_text()
     assert "http" not in text and not any(n in text for n in NAMES)
+
+
+async def test_brokers_turned_off_are_skipped_with_one_ids_only_line(tmp_path, household, brokers):
+    wf, evidence = build(tmp_path, household)
+    request = CycleRequest(
+        household=household, brokers=brokers, disabled_brokers=["spokeo", "not-in-catalog"]
+    )
+    report = await run_cycle(wf, request)
+    assert all(a.broker_id != "spokeo" for a in report.actions)
+    lines = evidence.read()
+    skipped = [x for x in lines if x["step"] == "brokers"]
+    assert len(skipped) == 1
+    assert skipped[0]["broker_ids"] == ["spokeo"]  # only catalog ids, sorted
+    assert skipped[0]["status"] == "skipped: turned off for this household"
+    assert not any(x.get("broker_id") == "spokeo" for x in lines)
+    text = (tmp_path / "evidence" / f"{household.id}.jsonl").read_text()
+    assert not any(n in text for n in NAMES)

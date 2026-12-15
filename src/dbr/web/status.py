@@ -50,6 +50,7 @@ HISTORY_FIELDS = (
     "uid",
     "pending",
     "failures",
+    "broker_ids",
 )
 PAGE_SIZE = 50
 

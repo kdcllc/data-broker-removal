@@ -17,10 +17,11 @@
     <a href="/inbox" {% if nav == "/inbox" %}aria-current="page"{% endif %}>Inbox</a>
     <a href="/history" {% if nav == "/history" %}aria-current="page"{% endif %}>History</a>
     <a href="/run" {% if nav.startswith("/run") %}aria-current="page"{% endif %}>Run</a>
+    <a href="/sending" {% if nav.startswith("/sending") %}aria-current="page"{% endif %}>Sending</a>
     <a href="/settings/household" {% if nav.startswith("/settings") %}aria-current="page"{% endif %}>Settings</a>
   </nav>
   <span class="who">
-    {% if sending_enabled %}<span class="badge on">sending ON</span>{% else %}<span class="badge off">sending off</span>{% endif %}
+    {% if gate.on %}<span class="badge on">sending ON</span>{% else %}<span class="badge off" title="Sending: {{ gate.label }}">sending off</span>{% endif %}
     {% if display_name %}<span class="name">{{ display_name }}</span>{% endif %}
   </span>
 </header>

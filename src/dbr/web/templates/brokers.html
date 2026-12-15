@@ -3,7 +3,8 @@
 {% block content %}
 <h1>Brokers</h1>
 <p>The latest status for each family member at each broker, from the evidence log and
-broker replies. A request's state outranks a later re-scan of the same broker.</p>
+broker replies. A request's state outranks a later re-scan of the same broker. Turn
+brokers on or off for this household in <a href="/settings/brokers">Settings, Brokers</a>.</p>
 {% if ctx.household and ctx.brokers %}
 <div class="scroll">
 <table>
@@ -12,7 +13,7 @@ broker replies. A request's state outranks a later re-scan of the same broker.</
   <tbody>
   {% for b in ctx.brokers %}
   <tr>
-    <th scope="row">{{ b.name }}</th>
+    <th scope="row">{{ b.name }}{% if b.id in disabled %} <span class="muted">(turned off)</span>{% endif %}</th>
     <td>{% if b.id in ctx.flows %}yes{% else %}<span class="muted">no flow</span>{% endif %}</td>
     {% for m in ctx.household.members %}{% set s = cells.get((m.id, b.id)) %}
     <td>{% if not m.may_act %}<span class="muted">skipped (no consent)</span>{% elif s %}<span class="st st-{{ s }}">{{ status_label(s) }}</span>{% else %}<span class="muted">not searched</span>{% endif %}</td>

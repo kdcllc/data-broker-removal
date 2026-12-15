@@ -1,9 +1,18 @@
 """The only way anything leaves this system.
 
 The send gate is off by default. While it is off every action is held: nothing is
-emailed, submitted or clicked. Turning it on is the owner's decision
-(``DBR_SENDING_ENABLED=true``), and even then an action goes out only through a
-configured transport for its channel.
+emailed, submitted or clicked. It has two keys, and it is on only while both are:
+
+- the Azure switch, ``DBR_SENDING_ENABLED`` in the job's Terraform (a ceiling the owner
+  raises with a reviewed apply; it stays ``"false"`` in this repo);
+- the household's own switch, ``sending_requested`` in its settings file
+  (``dbr.household_settings``), which the owner turns on from the web UI's Sending page
+  after reading the letter previews, and may turn off there at any time.
+
+``dbr.gate.SendGate`` is the one place the two are combined. Every outward path takes its
+``on``: the outbox, and the inbox's confirmation links (``dbr.agents.inbox.LinkOpener``).
+Even with the gate on an action goes out only through a configured transport for its
+channel.
 """
 
 from __future__ import annotations
@@ -32,6 +41,8 @@ class RecordingTransport:
 
 
 class Outbox:
+    """Dispatches actions. ``sending_enabled`` must be ``SendGate.on``, both keys."""
+
     def __init__(
         self,
         *,

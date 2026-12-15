@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Sending{% endblock %}
+{% block content %}
+<h1>Sending</h1>
+{% if changed == "on" %}<p class="ok">Your switch is on.{% if not gate.azure %} Nothing is sent until the Azure switch is on too.{% endif %}</p>{% endif %}
+{% if changed == "off" %}<p class="ok">Your switch is off. Nothing is sent.</p>{% endif %}
+{% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
+{% if stored and stored.notes %}
+<div class="notice"><p>Some choices in the settings file are not valid and are read as their defaults; while this stands your switch counts as off:</p>
+<ul>{% for n in stored.notes %}<li>{{ n }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if errors %}
+<div class="errors" role="alert"><p>Not done:</p>
+<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+
+<section class="gate {{ 'on' if gate.on else 'off' }}">
+  <h2>Sending: {{ gate.label }}</h2>
+  <p>Requests are sent, and broker confirmation links opened, only while both keys are on.</p>
+  <dl class="facts">
+    <dt>Azure switch</dt><dd>{{ "on" if gate.azure else "off" }}</dd>
+    <dt>Your switch</dt><dd>{% if gate.household %}on{% if requested_at %}, since {{ requested_at }}{% endif %}{% elif gate.household_problem %}off ({{ gate.household_problem }}){% else %}off{% endif %}</dd>
+  </dl>
+</section>
+{% if not gate.azure %}
+<p class="notice">The Azure switch is off, so turning your switch on has no effect yet:
+nothing is sent until the Azure switch is on as well. It is the setting
+<code>DBR_SENDING_ENABLED</code> of the jobs, in Terraform
+(<code>resources/container-apps/main.tf</code>), changed only by the owner with a
+reviewed apply; see <code>docs/DEPLOY.md</code>, "The send gate". This page cannot change it.</p>
+{% endif %}
+
+{% if ctx.household and preview %}
+<h2>Letters the next cycle would send</h2>
+<p class="small">A letter goes only for a listing a cycle finds and decides is this
+person, and only by email for now. No listing page is saved, so each letter below shows
+an <strong>example listing</strong> line where the page of a found listing would be:
+the evidence log keeps ids only and a cycle's results are cleared when it ends. Making
+this preview visits no site and sends nothing.{% if preview.last_cycle %} Counts of listings
+marked for removal are from the latest cycle, {{ preview.last_cycle }}.{% endif %}</p>
+{% if preview.letters %}
+{% for letter in preview.letters %}{% include "_letter.html" %}{% endfor %}
+{% else %}
+<p><strong>No letter would go yet:</strong> no broker that is on for this household has a
+removal email in the catalog. Each person's letter would read like this one, to an
+example broker:</p>
+{% for letter in preview.samples %}{% include "_letter.html" %}{% endfor %}
+{% endif %}
+
+{% if preview.skipped_people or preview.skipped_brokers %}
+<h2>Skipped</h2>
+<ul>
+{% for name, why in preview.skipped_people %}<li>{{ name }}: {{ why }}</li>{% endfor %}
+{% for name, why in preview.skipped_brokers %}<li>{{ name }}: {{ why }}</li>{% endfor %}
+</ul>
+{% endif %}
+<p class="small">Change the wording in <a href="/settings/letters">Settings, Letters</a>
+and the brokers in <a href="/settings/brokers">Settings, Brokers</a>. Either change turns
+your switch off again, so you read the new letters first.</p>
+
+<h2>Your switch</h2>
+{% if gate.household %}
+<form method="post" action="/sending/off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p><button type="submit" class="danger">Turn my switch off</button></p>
+</form>
+{% else %}
+<form method="post" action="/sending/on">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <label class="choice"><input type="checkbox" name="read_previews" value="yes" required>
+    I have read the letter previews above</label>
+  <p><button type="submit">Turn my switch on</button></p>
+</form>
+{% if stored and stored.sending_requested %}
+<form method="post" action="/sending/off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p><button type="submit" class="danger">Turn my switch off</button></p>
+</form>
+{% endif %}
+{% endif %}
+<p class="small">Turning your switch on records when and who (a hash of your sign-in id,
+never the id) in this household's settings file. It starts nothing: the jobs read it at
+their next run. Turning it off is always allowed and takes effect at the next run.</p>
+{% endif %}
+{% endblock %}

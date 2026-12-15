@@ -4,13 +4,22 @@ Server-rendered pages (FastAPI and Jinja2, autoescaped), plain HTML forms, no
 JavaScript. It reads the same data directory and household file as the job.
 
 What it never does: send anything, search a broker itself, open a link, start a job or
-change the send gate. It writes three things: the household file (family members, state
-of residence and reply address) and the household's settings file (the schedule and the
-Run page's requests; see ``dbr.household_settings``), each atomically with a backup of
-the previous version in the data directory; and the mailbox settings, to the mail Key
-Vault only (never to disk), after a connection check that logs in to the mail servers
-and leaves without sending or reading a message. A password is never shown back, logged
-or kept on disk.
+change the Azure switch of the send gate (the jobs' setting in Terraform). It
+writes three things: the household file (family members, state of residence and reply
+address) and the household's settings file (the schedule, the Run page's requests, the
+household's own sending switch, the brokers turned off and the letter wording; see
+``dbr.household_settings``), each atomically with a backup of the previous version in
+the data directory; and the mailbox settings, to the mail Key Vault only (never to
+disk), after a connection check that logs in to the mail servers and leaves without
+sending or reading a message. A password is never shown back, logged or kept on disk.
+
+The Sending page sets only the household's key of the two-key send gate
+(``dbr.gate.SendGate``): on, after the owner ticks that they read the letter previews
+shown above the button (and only for the previews they read: a changed preview refuses
+the post); off, at any time. Nothing is sent until the Azure switch is on as well, and
+even then only by the jobs, through the outbox. Changing the letter wording or the
+brokers turned off turns the household's key off again, so the owner reads the new
+letters before any of them can go.
 
 The Run page's two buttons only write a request (a time, nothing typed) into the
 settings file, at most once in ten minutes each. The main job's ``dbr scheduled``
@@ -22,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -42,10 +52,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
+from dbr.gate import SendGate, load_gate, send_gate
 from dbr.household_settings import (
+    BROKER_FIELDS,
     CHECK_INTERVAL,
     INTERVAL_DAYS,
     JOB_TIMEOUT,
+    LETTER_FIELDS,
     REQUEST_FIELD,
     REQUEST_TTL,
     START_INTERVAL,
@@ -57,6 +70,7 @@ from dbr.household_settings import (
     recent,
     update_settings,
 )
+from dbr.letters import MAX_CHARS, MAX_LINES, LetterWording, check_wording
 from dbr.mail.check import CheckBusy, CheckResult, check_mailbox
 from dbr.mail.vault import (
     IMAP_SECRET,
@@ -70,7 +84,7 @@ from dbr.mail.vault import (
     save_mailbox,
     store_for,
 )
-from dbr.models import Broker, Household
+from dbr.models import Broker, Consent, Household
 from dbr.profiles import ProfileError, load_household, save_household
 from dbr.search.flows import load_flows
 from dbr.web.family import (
@@ -84,6 +98,7 @@ from dbr.web.family import (
     remove_member,
 )
 from dbr.web.mailbox import GMAIL, HINTS, MailboxForm, parse_mailbox
+from dbr.web.preview import build_preview, example_person, sample_letter
 from dbr.web.security import Csrf, Guard, PersonIds
 from dbr.web.settings import AuthMode, WebSettings
 from dbr.web.status import LINK_STATUSES, REPLY_KINDS, build_status, history_rows, read_evidence
@@ -174,6 +189,15 @@ SCHEDULE_CHOICES = [
 WORK_LABELS: dict[str, Work] = {"cycle": "cycle", "inbox": "inbox"}
 
 
+def channel_label(broker: Broker) -> str:
+    """How the catalog says a request reaches ``broker``, in plain words."""
+    if broker.privacy_email:
+        return "email"
+    if broker.opt_out_url:
+        return "web form (not built yet)"
+    return "none in the catalog yet"
+
+
 def _when(at: datetime | None) -> str | None:
     return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if at else None
 
@@ -248,6 +272,12 @@ def create_app(
     def principal(request: Request) -> str:
         return str(request.scope["state"]["principal"])
 
+    def gate_for(ctx: Context) -> SendGate:
+        """Both keys of the send gate, as the jobs would read them now."""
+        if ctx.household is None:
+            return send_gate(settings.sending_enabled, None, "no household file")
+        return load_gate(settings.sending_enabled, settings.data_dir, ctx.household.id)[0]
+
     def render(
         request: Request, template: str, data: dict[str, Any], status_code: int = 200
     ) -> Response:
@@ -257,10 +287,16 @@ def create_app(
         new_cookie = None
         if token is None:
             token, new_cookie = csrf.new_cookie(who)
+        gate = data.get("gate")
+        if not isinstance(gate, SendGate):
+            ctx = data.get("ctx")
+            gate = gate_for(ctx if isinstance(ctx, Context) else context())
         page = {
             "csrf_token": token,
             "display_name": request.scope["state"].get("display_name"),
-            "sending_enabled": settings.sending_enabled,
+            # Both keys: every page's badge and gate box show the effective state.
+            "gate": gate,
+            "sending_enabled": gate.on,
             "nav": request.url.path,
             **data,
         }
@@ -276,8 +312,9 @@ def create_app(
             )
         return response
 
-    async def checked_form(request: Request) -> Any:
-        """The posted form, after the CSRF check. Refuses with 403 otherwise."""
+    async def checked_form(request: Request, max_fields: int = MAX_FORM_FIELDS) -> Any:
+        """The posted form, after the CSRF check. Refuses with 403 otherwise. A form with
+        one field per catalog broker passes a higher ``max_fields``."""
         length = request.headers.get("content-length")
         if length is not None and (
             not (length.isascii() and length.isdigit()) or int(length) > MAX_FORM_BYTES
@@ -298,7 +335,7 @@ def create_app(
                 body.decode("utf-8"),
                 keep_blank_values=True,
                 strict_parsing=False,
-                max_num_fields=MAX_FORM_FIELDS,
+                max_num_fields=max_fields,
             )
         except (UnicodeDecodeError, ValueError) as exc:
             raise StarletteHTTPException(400) from exc
@@ -808,6 +845,351 @@ def create_app(
     async def request_inbox(request: Request) -> Response:
         return await request_work(request, "inbox")
 
+    # --- sending: the household's key of the send gate, after the letter previews -----
+
+    def who_turned_on(request: Request) -> str:
+        """``owner`` on loopback; otherwise 12 hex characters of a hash of the signed-in
+        principal id, so the settings file never holds the id itself."""
+        if web.auth is AuthMode.LOCAL:
+            return "owner"
+        return hashlib.sha256(principal(request).encode()).hexdigest()[:12]
+
+    def wording_of(stored: HouseholdSettings | None) -> LetterWording:
+        if stored is None:
+            return LetterWording()
+        return LetterWording(stored.letter_intro, stored.letter_closing)
+
+    def sending_page(
+        request: Request, status: int = 200, *, errors: list[str] | None = None, **extra: Any
+    ) -> Response:
+        ctx = context()
+        stored, problem = read_settings(ctx)
+        preview = None
+        if ctx.household is not None:
+            lines, _ = read_evidence(
+                EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
+            )
+            disabled = set(stored.disabled_brokers) if stored else set()
+            preview = build_preview(ctx.household, ctx.brokers, disabled, wording_of(stored), lines)
+        data = {
+            "ctx": ctx,
+            "stored": stored,
+            "settings_problem": problem,
+            "gate": gate_for(ctx),
+            "preview": preview,
+            "version": preview.version if preview else "none",
+            "requested_at": _when(stored.sending_requested_at) if stored else None,
+            "errors": errors or [],
+            **extra,
+        }
+        return render(request, "sending.html", data, status_code=status)
+
+    @app.get("/sending", response_class=HTMLResponse)
+    async def sending(request: Request) -> Response:
+        changed = request.query_params.get("changed")
+        return sending_page(request, changed=changed if changed in ("on", "off") else None)
+
+    async def set_household_key(household_id: str, on: bool, by: str | None, at: datetime) -> None:
+        def change(current: HouseholdSettings) -> HouseholdSettings:
+            # Only the household's key; everything else is kept as it is.
+            return current.model_copy(
+                update={
+                    "sending_requested": on,
+                    "sending_requested_at": at if on else None,
+                    "sending_requested_by": by if on else None,
+                }
+            )
+
+        await asyncio.to_thread(update_settings, settings.data_dir, household_id, change, now=at)
+
+    @app.post("/sending/on", response_class=HTMLResponse)
+    async def sending_on(request: Request) -> Response:
+        posted = await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return sending_page(
+                request, 409, errors=["The household file is needed. Nothing changed."]
+            )
+        if posted.get("read_previews") != "yes":
+            return sending_page(
+                request,
+                400,
+                errors=[
+                    "read_previews: tick “I have read the letter previews above” to "
+                    "turn your switch on. Nothing changed."
+                ],
+            )
+        stored, problem = read_settings(ctx)
+        if stored is None:
+            return sending_page(request, 409, errors=[f"{problem} Nothing changed."])
+        if stored.notes:
+            # A write would make the broken choice's default stick and keep the key off.
+            return sending_page(
+                request,
+                409,
+                errors=[
+                    "A choice in the settings file is not valid (see above). Save the "
+                    "Brokers and Letters settings again first. Nothing changed."
+                ],
+            )
+        lines, _ = read_evidence(
+            EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
+        )
+        current = build_preview(
+            ctx.household, ctx.brokers, set(stored.disabled_brokers), wording_of(stored), lines
+        )
+        if posted.get("version") != current.version:
+            return sending_page(
+                request,
+                409,
+                errors=[
+                    "The letters changed since this page was loaded. Read the previews "
+                    "below again. Nothing changed."
+                ],
+            )
+        try:
+            await set_household_key(ctx.household.id, True, who_turned_on(request), now())
+        except (SettingsError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+            return sending_page(
+                request,
+                500,
+                errors=[f"The settings file could not be written ({reason}). Nothing changed."],
+            )
+        return RedirectResponse("/sending?changed=on", status_code=303)
+
+    @app.post("/sending/off", response_class=HTMLResponse)
+    async def sending_off(request: Request) -> Response:
+        """Always allowed: nothing in the form is read but the CSRF token."""
+        await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return sending_page(
+                request, 409, errors=["The household file is needed. Nothing changed."]
+            )
+        try:
+            await set_household_key(ctx.household.id, False, None, now())
+        except (SettingsError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+            return sending_page(
+                request,
+                500,
+                errors=[
+                    f"The settings file could not be written ({reason}). While it cannot be "
+                    "read your switch counts as off, so nothing is sent."
+                ],
+            )
+        return RedirectResponse("/sending?changed=off", status_code=303)
+
+    def turn_off_if(changed: bool, current: HouseholdSettings) -> dict[str, Any]:
+        """The update that turns the household's key off when the letters changed, so the
+        owner reads the new previews before any of them can go."""
+        if not changed or not current.sending_requested:
+            return {}
+        return {
+            "sending_requested": False,
+            "sending_requested_at": None,
+            "sending_requested_by": None,
+        }
+
+    # --- settings: brokers --------------------------------------------------------------
+
+    def brokers_page(
+        request: Request, status: int = 200, *, errors: list[str] | None = None, **extra: Any
+    ) -> Response:
+        ctx = context()
+        stored, problem = read_settings(ctx)
+        disabled = set(stored.disabled_brokers) if stored else set()
+        rows = [
+            {"broker": b, "on": b.id not in disabled, "channel": channel_label(b)}
+            for b in ctx.brokers
+        ]
+        data = {
+            "ctx": ctx,
+            "stored": stored,
+            "rows": rows,
+            "settings_problem": problem,
+            "version": stored.owner_version(BROKER_FIELDS) if stored else "none",
+            "errors": errors or [],
+            **extra,
+        }
+        return render(request, "settings_brokers.html", data, status_code=status)
+
+    @app.get("/settings/brokers", response_class=HTMLResponse)
+    async def broker_settings(request: Request) -> Response:
+        saved = request.query_params.get("saved")
+        return brokers_page(request, saved=saved if saved in ("1", "off") else None)
+
+    @app.post("/settings/brokers", response_class=HTMLResponse)
+    async def save_broker_settings(request: Request) -> Response:
+        ctx = context()
+        posted = await checked_form(request, MAX_FORM_FIELDS + len(ctx.brokers))
+        if ctx.household is None:
+            return RedirectResponse("/settings/brokers", status_code=303)
+        if not ctx.brokers:
+            return brokers_page(
+                request, 409, errors=["The broker catalog could not be read. Nothing was saved."]
+            )
+        known = {b.id for b in ctx.brokers}
+        ticked = set()
+        for key, value in posted.items():
+            if not key.startswith("broker_"):
+                continue
+            broker_id = key.removeprefix("broker_")
+            if broker_id not in known or value != "on":
+                # Names the rule only: the posted key is not echoed.
+                return brokers_page(
+                    request,
+                    400,
+                    errors=["brokers: only catalog brokers can be chosen. Nothing was saved."],
+                )
+            ticked.add(broker_id)
+        stored, problem = read_settings(ctx)
+        if stored is None:
+            return brokers_page(request, 409, errors=[f"{problem} Nothing was saved."])
+        if posted.get("version") != stored.owner_version(BROKER_FIELDS):
+            return brokers_page(
+                request,
+                409,
+                errors=[
+                    "The broker choices changed since this page was loaded. Nothing was saved."
+                ],
+            )
+        household_id = ctx.household.id
+        turned_off = False
+
+        def change(current: HouseholdSettings) -> HouseholdSettings:
+            nonlocal turned_off
+            # Ids the catalog no longer lists stay off, so a broker that comes back does too.
+            gone = {x for x in current.disabled_brokers if x not in known}
+            disabled = sorted((known - ticked) | gone)
+            changed = disabled != sorted(set(current.disabled_brokers))
+            update = turn_off_if(changed, current)
+            turned_off = bool(update)
+            return current.model_copy(update={"disabled_brokers": disabled, **update})
+
+        try:
+            await asyncio.to_thread(
+                update_settings, settings.data_dir, household_id, change, now=now()
+            )
+        except (SettingsError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+            return brokers_page(
+                request,
+                500,
+                errors=[f"The settings file could not be written ({reason}). Nothing was saved."],
+            )
+        return RedirectResponse(
+            f"/settings/brokers?saved={'off' if turned_off else '1'}", status_code=303
+        )
+
+    # --- settings: letters --------------------------------------------------------------
+
+    def letters_page(
+        request: Request,
+        status: int = 200,
+        *,
+        intro: str | None = None,
+        closing: str | None = None,
+        shown: LetterWording | None = None,
+        errors: list[str] | None = None,
+        **extra: Any,
+    ) -> Response:
+        ctx = context()
+        stored, problem = read_settings(ctx)
+        saved_wording = wording_of(stored)
+        wording = shown or saved_wording
+        sample = None
+        guardian = None
+        if ctx.household is not None:
+            person = example_person(ctx.household)
+            if person is not None:
+                sample = sample_letter(ctx.household, person, wording)
+            for m in ctx.household.members:
+                if m.consent is Consent.GUARDIAN and m.id != person:
+                    guardian = sample_letter(ctx.household, m.id, wording)
+                    break
+        data = {
+            "ctx": ctx,
+            "stored": stored,
+            "settings_problem": problem,
+            "intro": (saved_wording.intro or "") if intro is None else intro,
+            "closing": (saved_wording.closing or "") if closing is None else closing,
+            "sample": sample,
+            "guardian": guardian,
+            "previewing": shown is not None,
+            "version": stored.owner_version(LETTER_FIELDS) if stored else "none",
+            "max_chars": MAX_CHARS,
+            "max_lines": MAX_LINES,
+            "errors": errors or [],
+            **extra,
+        }
+        return render(request, "settings_letters.html", data, status_code=status)
+
+    @app.get("/settings/letters", response_class=HTMLResponse)
+    async def letter_settings(request: Request) -> Response:
+        saved = request.query_params.get("saved")
+        return letters_page(request, saved=saved if saved in ("1", "off") else None)
+
+    @app.post("/settings/letters", response_class=HTMLResponse)
+    async def save_letter_settings(request: Request) -> Response:
+        posted = await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return RedirectResponse("/settings/letters", status_code=303)
+        intro, closing = posted.get("letter_intro", ""), posted.get("letter_closing", "")
+        wording, errors = check_wording(intro, closing)
+        if errors:
+            return letters_page(request, 400, intro=intro, closing=closing, errors=errors)
+        if posted.get("action") == "preview":
+            # Shown, not saved: the same letter a save would give.
+            return letters_page(request, intro=intro, closing=closing, shown=wording)
+        stored, problem = read_settings(ctx)
+        if stored is None:
+            return letters_page(
+                request, 409, intro=intro, closing=closing, errors=[f"{problem} Nothing was saved."]
+            )
+        if posted.get("version") != stored.owner_version(LETTER_FIELDS):
+            return letters_page(
+                request,
+                409,
+                intro=intro,
+                closing=closing,
+                errors=[
+                    "The letter wording changed since this page was loaded. Nothing was saved."
+                ],
+            )
+        household_id = ctx.household.id
+        turned_off = False
+
+        def change(current: HouseholdSettings) -> HouseholdSettings:
+            nonlocal turned_off
+            new = {"letter_intro": wording.intro, "letter_closing": wording.closing}
+            changed = new != {
+                "letter_intro": current.letter_intro,
+                "letter_closing": current.letter_closing,
+            }
+            update = turn_off_if(changed, current)
+            turned_off = bool(update)
+            return current.model_copy(update={**new, **update})
+
+        try:
+            await asyncio.to_thread(
+                update_settings, settings.data_dir, household_id, change, now=now()
+            )
+        except (SettingsError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+            return letters_page(
+                request,
+                500,
+                intro=intro,
+                closing=closing,
+                errors=[f"The settings file could not be written ({reason}). Nothing was saved."],
+            )
+        return RedirectResponse(
+            f"/settings/letters?saved={'off' if turned_off else '1'}", status_code=303
+        )
+
     @app.get("/brokers", response_class=HTMLResponse)
     async def brokers(request: Request) -> Response:
         ctx = context()
@@ -817,7 +1199,10 @@ def create_app(
                 EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
             )
             cells = build_status(lines, bad).cells
-        return render(request, "brokers.html", {"ctx": ctx, "cells": cells})
+        stored, _ = read_settings(ctx)
+        disabled = set(stored.disabled_brokers) if stored else set()
+        data = {"ctx": ctx, "cells": cells, "disabled": disabled}
+        return render(request, "brokers.html", data)
 
     @app.get("/inbox", response_class=HTMLResponse)
     async def inbox(request: Request) -> Response:

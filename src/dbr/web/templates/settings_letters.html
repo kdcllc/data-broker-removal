@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}Letter settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% include "_settings_nav.html" %}
+<h2>Letters</h2>
+{% if saved == "1" %}<p class="ok">Saved. The letter below is what the next cycle writes.</p>{% endif %}
+{% if saved == "off" %}<p class="ok">Saved. The letters changed, so your sending switch was turned off: read the new previews on the <a href="/sending">Sending</a> page.</p>{% endif %}
+{% if previewing %}<p class="ok">Preview only: nothing was saved.</p>{% endif %}
+{% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
+{% if errors %}
+<div class="errors" role="alert"><p>Nothing was saved:</p>
+<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if ctx.household and stored %}
+<p class="small">Your own words go around the fixed part of each letter. The fixed part
+is not editable: the opening that says what the request rests on (a privacy law only
+where the person has one, otherwise a voluntary request; for a minor, from their parent
+or guardian), the listing (page, name, places), "Please confirm by reply once it is
+done." and the signature. Leave a box empty for no words of your own.</p>
+<form method="post" action="/settings/letters">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <label>Intro <span class="small">(after "Hello,", before the fixed opening)</span>
+    <textarea name="letter_intro" rows="4" maxlength="{{ max_chars * 2 }}">{{ intro }}</textarea>
+  </label>
+  <label>Closing <span class="small">(after "Please confirm by reply once it is done.", before the signature)</span>
+    <textarea name="letter_closing" rows="4" maxlength="{{ max_chars * 2 }}">{{ closing }}</textarea>
+  </label>
+  <p class="small">Each: plain text, at most {{ max_chars }} characters and {{ max_lines }}
+  lines. Not allowed: web addresses or domain names, email addresses, lines that start
+  with a label and a colon, curly braces, and legal claims (laws, residency, lawyers,
+  courts).</p>
+  <p><button type="submit" name="action" value="preview">Preview</button>
+  <button type="submit" name="action" value="save">Save wording</button></p>
+</form>
+{% if sample %}
+<h2>{% if previewing %}Preview{% else %}As saved{% endif %}: one example letter</h2>
+<p class="small">For {{ sample.person_name }}, to an example broker, with an example listing.
+Not sent; the <a href="/sending">Sending</a> page shows every letter.</p>
+{% set letter = sample %}{% include "_letter.html" %}
+{% if guardian %}
+<p class="small">For a minor, the letter comes from their parent or guardian:</p>
+{% set letter = guardian %}{% include "_letter.html" %}
+{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -22,3 +22,25 @@ def household() -> Household:
 @pytest.fixture
 def brokers() -> list[Broker]:
     return load_catalog(FIXTURES / "catalog.yaml")
+
+
+def household_switch_on(data_dir: Path, household_id: str = "example-family") -> None:
+    """Turn the household's key of the send gate on in its settings file (the Azure key is
+    DBR_SENDING_ENABLED). Both keys must be on for anything to go out."""
+    from datetime import UTC, datetime
+
+    from dbr.household_settings import update_settings
+
+    at = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    update_settings(
+        data_dir,
+        household_id,
+        lambda s: s.model_copy(
+            update={
+                "sending_requested": True,
+                "sending_requested_at": at,
+                "sending_requested_by": "owner",
+            }
+        ),
+        now=at,
+    )

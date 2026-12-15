@@ -25,7 +25,7 @@ from dbr.household_settings import (  # noqa: E402
 from dbr.web.app import create_app  # noqa: E402
 from dbr.web.settings import AuthMode, WebSettings  # noqa: E402
 
-from .conftest import EXAMPLE, FIXTURES  # noqa: E402
+from .conftest import EXAMPLE, FIXTURES, household_switch_on  # noqa: E402
 
 HID = "example-family"
 OWNER = "owner-object-id"
@@ -122,9 +122,12 @@ def test_run_page_is_in_the_nav_and_shows_the_state(data_dir):
     assert "honours a request whatever the schedule" in page
 
 
-def test_run_page_shows_sending_on_but_offers_no_way_to_change_it(data_dir):
-    page = _client(data_dir, sending=True).get("/run").text
-    assert "Sending is ON" in page
+def test_run_page_shows_sending_on_and_leaves_the_switch_to_the_sending_page(data_dir):
+    c = _client(data_dir, sending=True)
+    assert "Sending: off (your switch off)" in c.get("/run").text
+    household_switch_on(data_dir)
+    page = c.get("/run").text
+    assert "Sending is ON" in page and 'href="/sending"' in page
     for form in re.findall(r"<form.*?</form>", page, re.S):
         assert "sending" not in form.lower()
 

@@ -23,7 +23,7 @@ from dbr.web.security import CSP  # noqa: E402
 from dbr.web.settings import AuthMode, WebSettings, WebSettingsError  # noqa: E402
 from dbr.web.status import PAGE_SIZE, build_status, read_evidence  # noqa: E402
 
-from .conftest import EXAMPLE, FIXTURES, NAMES, ROOT  # noqa: E402
+from .conftest import EXAMPLE, FIXTURES, NAMES, ROOT, household_switch_on  # noqa: E402
 
 HID = "example-family"
 OWNER = "owner-object-id"
@@ -264,6 +264,11 @@ def test_overview_shows_counts_and_that_sending_is_off(client):
 
 def test_overview_says_when_sending_is_on(data_dir):
     c = TestClient(_app(data_dir, LOCAL, sending=True), base_url=LOOPBACK)
+    # The Azure switch alone is not enough: the household's own switch is off.
+    page = c.get("/").text
+    assert "Sending is on" not in page
+    assert "Sending: off (your switch off)" in page
+    household_switch_on(data_dir)
     assert "Sending is on" in c.get("/").text
 
 
@@ -677,6 +682,13 @@ def test_unexpected_errors_show_a_plain_page_and_log_the_type_only(data_dir, cap
 
 # The Run page: the schedule form and the two buttons that only write a request into the
 # settings file (tested in test_web_run.py: a time, nothing typed; no job is started).
+# The household's key of the send gate: on after the previews, off at any time. They
+# write the settings file only; nothing is sent from the web UI.
+SENDING_ROUTES = {
+    ("/sending", "GET"),
+    ("/sending/on", "POST"),
+    ("/sending/off", "POST"),
+}
 RUN_ROUTES = {
     ("/run", "GET"),
     ("/run/schedule", "POST"),
@@ -700,7 +712,12 @@ EXPECTED_ROUTES = {
     ("/settings/household", "POST"),
     ("/settings/mailbox", "GET"),
     ("/settings/mailbox", "POST"),
+    ("/settings/brokers", "GET"),
+    ("/settings/brokers", "POST"),
+    ("/settings/letters", "GET"),
+    ("/settings/letters", "POST"),
     *RUN_ROUTES,
+    *SENDING_ROUTES,
 }
 
 
@@ -716,7 +733,7 @@ def test_the_ui_has_no_route_that_sends_searches_or_changes_the_gate(data_dir):
     assert routes == EXPECTED_ROUTES
     for path, method in routes:
         for word in ("send", "search", "scan", "gate", "run", "open", "link", "approve"):
-            assert word not in path or (path, method) in RUN_ROUTES
+            assert word not in path or (path, method) in RUN_ROUTES | SENDING_ROUTES
 
 
 FORBIDDEN_IMPORTS = (

@@ -16,17 +16,36 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     last_inbox_started_at: ...       # the same for the inbox read
     last_inbox_finished_at: ...
     last_inbox_exit: 0
+    sending_requested: false         # the household's half of the send gate (default off)
+    sending_requested_at: ...        # when the owner turned it on, after the previews
+    sending_requested_by: owner      # "owner" (local) or a hash of the signed-in id
+    disabled_brokers: [radaris]      # catalog brokers turned off for this household
+    letter_intro: ...                # the owner's own words in each letter (dbr.letters)
+    letter_closing: ...
 
-Kept apart from the household file because it holds no personal data and is written by
-the jobs too, many times a day, while the household file is the owner's alone. Every
+Kept apart from the household file because it holds no personal data (apart from the
+owner's own letter words, if they write any) and is written by the jobs too, many times
+a day, while the household file is the owner's alone. It sits beside the household file
+in the data directory and is never logged. Every
 write goes through ``update_settings``: it holds the lock file ``<household id>.yaml.lock``
 next to the settings file (``dbr.locks``; an ``O_EXCL`` create, which works on the Azure
 Files share where ``flock`` does not) from the read to the write, so two writers never
 interleave, and writes atomically, with the previous version kept in
 ``<data dir>/backups/settings-*.yaml`` (the same rules as the household file's
-backups). Later settings (the sending switch, broker choices, letter wording) are added
-as fields here: a field this code does not know is kept on every write, so an older
-image rolled back to never drops a newer setting.
+backups). A field this code does not know is kept on every write, so an older image
+rolled back to never drops a newer setting.
+
+The owner's sending switch, broker choices and letter wording are read leniently: a
+value that is not valid is replaced by its default and a note says which field (never
+the value), so a hand edit can never stop the job. The defaults are the safe ones:
+sending not requested, no broker turned off, no own words. While any such note stands
+the household's half of the send gate counts as off (``dbr.gate.SendGate``): a
+broken choice is not taken as the owner's yes. ``disabled_brokers`` holds the brokers
+turned off, not the ones turned on, so a broker added to the catalog later is on for
+every household, as it would be with no settings file at all; the preview on the
+Sending page lists it before the owner turns sending on. A write over a file with such a
+note also turns the household's sending switch off (``update_settings``), since the
+write makes the default stick.
 
 The web UI starts no job. Its Run page only writes a request (``run_requested_at`` or
 ``inbox_requested_at``); the main job runs ``dbr scheduled`` every 15 minutes, which
@@ -58,11 +77,21 @@ from collections.abc import Callable, Collection
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+)
 
+from dbr.letters import check_text
 from dbr.locks import LockHeld, exclusive
 from dbr.models import Slug
 from dbr.profiles import write_with_backup
@@ -93,6 +122,14 @@ LOCK_STALE_SECONDS = 60.0
 # The fields the owner sets. The form's stale-write check covers only these, so a job
 # recording a start time does not make the owner's open page stale.
 OWNER_FIELDS = ("schedule",)
+# The household's half of the send gate and the owner's letter and broker choices. Read
+# leniently (see the module docstring).
+SENDING_FIELDS = ("sending_requested", "sending_requested_at", "sending_requested_by")
+BROKER_FIELDS = ("disabled_brokers",)
+LETTER_FIELDS = ("letter_intro", "letter_closing")
+# Who turned sending on: "owner" (loopback, no sign-in) or 12 hex characters of a hash
+# of the signed-in principal id (never the id itself).
+RequestedBy = Annotated[str, StringConstraints(pattern=r"^(?:owner|[0-9a-f]{12})$")]
 BACKUP_PREFIX = "settings-"
 # The request field and the start-time field of each kind of work.
 Work = Literal["cycle", "inbox"]
@@ -151,10 +188,23 @@ class HouseholdSettings(BaseModel):
     last_inbox_started_at: AwareDatetime | None = None
     last_inbox_finished_at: AwareDatetime | None = None
     last_inbox_exit: int | None = None
+    sending_requested: bool = False
+    sending_requested_at: AwareDatetime | None = None
+    sending_requested_by: RequestedBy | None = None
+    disabled_brokers: list[Slug] = Field(default_factory=list)
+    letter_intro: str | None = None
+    letter_closing: str | None = None
+    # Which lenient fields were not valid in the file and were read as their default
+    # (field names and rules only). Not written back.
+    _notes: list[str] = PrivateAttr(default_factory=list)
 
-    def owner_version(self) -> str:
-        """A short hash of the owner's fields, for the form's stale-write check."""
-        owned = self.model_dump(mode="json", include=set(OWNER_FIELDS))
+    @property
+    def notes(self) -> list[str]:
+        return list(self._notes)
+
+    def owner_version(self, fields: Collection[str] = OWNER_FIELDS) -> str:
+        """A short hash of the owner's ``fields``, for a form's stale-write check."""
+        owned = self.model_dump(mode="json", include=set(fields))
         return hashlib.sha256(json.dumps(owned, sort_keys=True).encode()).hexdigest()[:16]
 
     def requested_at(self, work: Work) -> datetime | None:
@@ -230,6 +280,39 @@ def settings_path(data_dir: Path, household_id: str) -> Path:
     return data_dir / "settings" / f"{household_id}.yaml"
 
 
+_LENIENT: dict[str, TypeAdapter[Any]] = {
+    "sending_requested": TypeAdapter(bool),
+    "sending_requested_at": TypeAdapter(AwareDatetime | None),
+    "sending_requested_by": TypeAdapter(RequestedBy | None),
+    "disabled_brokers": TypeAdapter(list[Slug]),
+    "letter_intro": TypeAdapter(str | None),
+    "letter_closing": TypeAdapter(str | None),
+}
+
+
+def _lenient(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``raw`` with each owner choice that is not valid removed (so it reads as its
+    default), and a note per removed field. Names the field and the rule only."""
+    kept, notes = dict(raw), []
+    for field, adapter in _LENIENT.items():
+        if field not in kept:
+            continue
+        try:
+            value = adapter.validate_python(kept[field], strict=field == "sending_requested")
+        except ValidationError:
+            del kept[field]
+            notes.append(f"{field}: not valid, read as the default")
+            continue
+        if field in LETTER_FIELDS:
+            checked, errors = check_text(field, value)
+            if errors:
+                del kept[field]
+                notes.append(f"{field}: breaks a wording rule, read as none")
+                continue
+            kept[field] = checked
+    return kept, notes
+
+
 def _parse(text: str, household_id: str) -> HouseholdSettings:
     failure: str | None = None
     parsed: HouseholdSettings | None = None
@@ -239,7 +322,9 @@ def _parse(text: str, household_id: str) -> HouseholdSettings:
             raw = {}
         if not isinstance(raw, dict):
             raise SettingsError("the settings file must hold a mapping")
+        raw, notes = _lenient(raw)
         parsed = HouseholdSettings.model_validate({"household_id": household_id, **raw})
+        parsed._notes = notes
     except SettingsError:
         raise
     except ValidationError as exc:
@@ -306,9 +391,15 @@ def update_settings(
                     if before is not None
                     else HouseholdSettings(household_id=household_id)
                 )
-                updated = HouseholdSettings.model_validate(
-                    change(current).model_dump(warnings=False)
-                )
+                changed = change(current)
+                if current.notes:
+                    # The file held a broken owner choice, read as its default. Writing
+                    # would make that default stick, so the household's sending switch
+                    # is turned off with it: a default is never taken as the owner's yes.
+                    changed = changed.model_copy(
+                        update={f: None for f in SENDING_FIELDS[1:]} | {"sending_requested": False}
+                    )
+                updated = HouseholdSettings.model_validate(changed.model_dump(warnings=False))
                 text = dump_settings(updated)
                 after = path.read_bytes() if path.exists() else None
                 if after != before:

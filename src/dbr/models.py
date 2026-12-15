@@ -210,6 +210,8 @@ class CycleRequest(_Record):
 
     household: Household
     brokers: list[Broker]
+    # Brokers the owner turned off for this household: the scout skips them.
+    disabled_brokers: list[Slug] = Field(default_factory=list)
     cycle_id: str = Field(default_factory=lambda: utcnow().strftime("%Y%m%dT%H%M%SZ"))
 
 

@@ -362,4 +362,59 @@ def test_the_settings_file_holds_no_personal_data(tmp_path):
         "household_id",
         "schedule",
         "last_cycle_started_at",
+        "sending_requested",
+        "disabled_brokers",
     }
+
+
+def test_owner_choices_round_trip_and_unknown_fields_are_kept(tmp_path):
+    path = settings_path(tmp_path, HID)
+    path.parent.mkdir(parents=True)
+    path.write_text("future_field: kept\n")
+    update_settings(
+        tmp_path,
+        HID,
+        lambda s: s.model_copy(
+            update={
+                "sending_requested": True,
+                "sending_requested_at": NOW,
+                "sending_requested_by": "0123456789ab",
+                "disabled_brokers": ["spokeo"],
+                "letter_intro": "Hello again.",
+                "letter_closing": "Thanks.",
+            }
+        ),
+        now=NOW,
+    )
+    s = load_settings(tmp_path, HID)
+    assert s.notes == [] and s.sending_requested and s.sending_requested_at == NOW
+    assert s.sending_requested_by == "0123456789ab" and s.disabled_brokers == ["spokeo"]
+    assert (s.letter_intro, s.letter_closing) == ("Hello again.", "Thanks.")
+    assert yaml.safe_load(path.read_text())["future_field"] == "kept"
+
+
+@pytest.mark.parametrize(
+    ("text", "note"),
+    [
+        ("sending_requested: maybe\n", "sending_requested: not valid, read as the default"),
+        ("sending_requested_at: soon\n", "sending_requested_at: not valid, read as the default"),
+        ("sending_requested_by: Avery\n", "sending_requested_by: not valid, read as the default"),
+        ("disabled_brokers: [Spokeo Inc]\n", "disabled_brokers: not valid, read as the default"),
+        ("letter_intro: [1, 2]\n", "letter_intro: not valid, read as the default"),
+        ("letter_closing: 'call 555-0100: ok'\n", None),
+        ("letter_closing: 'Email: avery@example.test'\n", "letter_closing: breaks a wording rule"),
+    ],
+)
+def test_a_bad_owner_choice_reads_as_its_default_with_a_note_and_no_value(tmp_path, text, note):
+    path = settings_path(tmp_path, HID)
+    path.parent.mkdir(parents=True)
+    path.write_text("schedule: weekly\n" + text)
+    s = load_settings(tmp_path, HID)  # never raises for these fields
+    assert s.schedule is Schedule.WEEKLY
+    if note is None:
+        assert s.notes == []
+        return
+    assert len(s.notes) == 1 and s.notes[0].startswith(note)
+    assert not s.sending_requested
+    for word in ("maybe", "soon", "Avery", "Spokeo", "avery@"):
+        assert word not in s.notes[0]
