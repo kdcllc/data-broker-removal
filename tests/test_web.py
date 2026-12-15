@@ -687,6 +687,10 @@ EXPECTED_ROUTES = {
     ("/brokers", "GET"),
     ("/inbox", "GET"),
     ("/history", "GET"),
+    ("/settings/household", "GET"),
+    ("/settings/household", "POST"),
+    ("/settings/mailbox", "GET"),
+    ("/settings/mailbox", "POST"),
 }
 
 
@@ -722,18 +726,70 @@ FORBIDDEN_IMPORTS = (
 )
 
 
+# The only mail code the UI may use: the mail vault (settings in, never a message) and
+# the connection check (log in and leave). Both are held to that below.
+ALLOWED_MAIL_IMPORTS = {"dbr.mail.vault", "dbr.mail.check"}
+
+
+def _imports(tree: ast.AST) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names.append(node.module or "")
+    return names
+
+
 def test_the_ui_code_cannot_send_search_or_open_links():
+    used = set()
     for f in (ROOT / "src" / "dbr" / "web").glob("*.py"):
-        tree = ast.parse(f.read_text())
-        for node in ast.walk(tree):
-            names = []
-            if isinstance(node, ast.Import):
-                names = [a.name for a in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                names = [node.module or ""]
-            for name in names:
-                assert not name.startswith(FORBIDDEN_IMPORTS), (f.name, name)
+        for name in _imports(ast.parse(f.read_text())):
+            if name in ALLOWED_MAIL_IMPORTS:
+                used.add(name)
+                continue
+            assert not name.startswith(FORBIDDEN_IMPORTS), (f.name, name)
         assert "DBR_SENDING_ENABLED" not in f.read_text() or f.name == "__init__.py"
+    assert used == ALLOWED_MAIL_IMPORTS
+
+
+# Calls that would send, read or change mail. The check module only logs in and leaves.
+MAIL_ACTIONS = {
+    "send_message",
+    "sendmail",
+    "mail",
+    "rcpt",
+    "data",
+    "fetch",
+    "uid",
+    "search",
+    "store",
+    "expunge",
+    "append",
+    "copy",
+    "move",
+    "noop",
+}
+
+
+def test_the_connection_check_only_logs_in_and_the_vault_holds_no_mail_code():
+    check = ast.parse((ROOT / "src" / "dbr" / "mail" / "check.py").read_text())
+    for node in ast.walk(check):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in MAIL_ACTIONS, node.attr
+    assert set(_imports(check)) <= {
+        "__future__",
+        "asyncio",
+        "concurrent.futures",
+        "dataclasses",
+        "threading",
+        "dbr.mail.imap",
+        "dbr.mail.smtp",
+        "dbr.mail.vault",
+    }
+    vault = ast.parse((ROOT / "src" / "dbr" / "mail" / "vault.py").read_text())
+    for name in _imports(vault):
+        assert not name.startswith(("smtplib", "imaplib", "socket", "dbr.mail.", "urllib")), name
 
 
 def test_sending_setting_is_read_only_in_the_ui(client, data_dir):

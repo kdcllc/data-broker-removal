@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -30,6 +31,7 @@ from dbr.config import Settings
 from dbr.evidence import EvidenceLog
 from dbr.mail import MailError
 from dbr.mail.smtp import from_settings as smtp_from_settings
+from dbr.mail.vault import MailVaultError, Side, load_mail_settings, store_for
 from dbr.models import Broker, CycleRequest, Household, ReplyKind, inbox_counts
 from dbr.outbox import Outbox
 from dbr.profiles import ProfileError, load_household
@@ -137,6 +139,33 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _with_mail(settings: Settings, side: Side) -> tuple[Settings | None, str, int]:
+    """One side of the mailbox settings, from the environment or the mail Key Vault.
+
+    ``dbr run`` asks for ``smtp`` (only while sending is on) and ``dbr inbox`` for
+    ``imap``: the inbox reads untrusted mail, so it never fetches the SMTP document.
+    Returns (settings, source, 0), or (None, "", exit code) after printing why. A
+    stored document that is not valid leaves the side unset, with a one-line note."""
+    try:
+        loaded, source, problem = load_mail_settings(
+            settings, side, lambda: store_for(settings, os.environ.get("AZURE_CLIENT_ID"))
+        )
+    except ImportError as exc:
+        print(
+            f"dbr: mail vault unavailable ({exc.name or 'missing package'}). "
+            "Install with: uv sync --extra azure",
+            file=sys.stderr,
+        )
+        return None, "", 2
+    except MailVaultError as exc:
+        print(f"dbr: {exc}", file=sys.stderr)
+        return None, "", 1
+    if problem:
+        # Names the secret and the error's class, never the content.
+        print(f"dbr: mail settings: {problem}", file=sys.stderr)
+    return loaded, source, 0
+
+
 def _agents(settings: Settings) -> tuple[Any | None, Any | None]:
     """The match and extract agents, or None each when no model is configured."""
     if not settings.azure_openai_endpoint:
@@ -206,6 +235,14 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     except (OSError, ValueError) as exc:
         print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
         return 2
+    if settings.sending_enabled:
+        # The SMTP settings are needed only to send: read them only with the gate on.
+        loaded, _, code = await asyncio.to_thread(_with_mail, settings, "smtp")
+        if loaded is None:
+            return code
+        settings = loaded
+    elif settings.mail_vault_uri and not settings.smtp_host:
+        print("dbr: sending is off: mail settings not read, no email transport", file=sys.stderr)
     data_dir = args.data_dir or settings.data_dir
     evidence = EvidenceLog(data_dir, household.id)
     match_agent, extract_agent = _agents(settings)
@@ -271,7 +308,16 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
             return 2
         reader = DirectoryMailbox(args.mailbox_dir)
     else:
+        loaded, source, code = await asyncio.to_thread(_with_mail, settings, "imap")
+        if loaded is None:
+            return code
+        settings = loaded
         reader = ImapReader.from_settings(settings)
+        if reader is None and source == "vault":
+            # The inbox job always exists; until the mailbox is saved it reads nothing.
+            print("dbr: the mailbox is not set up yet (save it on the web UI's Mailbox page)")
+            print("inbox: nothing read")
+            return 0
     if reader is None:
         print(
             "dbr: IMAP is not configured: set DBR_IMAP_HOST and the mailbox login, "

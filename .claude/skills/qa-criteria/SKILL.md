@@ -31,7 +31,7 @@ clean every surface is.
 - `--local` binds loopback only; any other mode refuses requests without an allowed signed-in owner.
 - Pages touched by the change load, show the send-gate state correctly, and have labelled form fields and readable error messages.
 - No page sends, searches, opens a link or changes the send gate.
-- The only write is the household file: atomic, with a backup in the data directory; an invalid form changes nothing.
+- The only writes are the household file (atomic, with a backup in the data directory) and the mailbox settings (to the mail Key Vault only, after a login-only check; the password never shown back); an invalid form changes nothing.
 - History shows ids only.
 
 ## Cross-cutting checks

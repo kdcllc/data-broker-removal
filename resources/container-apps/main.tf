@@ -38,35 +38,22 @@ locals {
 
   # Sending stays off in this infrastructure. Turning it on is its own change,
   # made only after the owner says yes.
+  #
+  # The mailbox settings are not Container Apps secrets: each run reads them from the
+  # mail vault with the job's identity (dbr.mail.vault), so a mailbox saved on the
+  # owner's Mailbox page is used by the next run, with no apply. DBR_MAIL_VAULT_URI is
+  # an address, not a secret. `dbr run` reads only the SMTP side and `dbr inbox` only
+  # the IMAP side.
   job_env = {
     DBR_DATA_DIR            = "/data/state"
     DBR_HOUSEHOLD_FILE      = "/data/household.yaml"
     DBR_SENDING_ENABLED     = "false"
     AZURE_CLIENT_ID         = data.azurerm_user_assigned_identity.this.client_id
     DBR_KEY_VAULT_URI       = local.vault_uri
+    DBR_MAIL_VAULT_URI      = data.azurerm_key_vault.mail.vault_uri
     AZURE_OPENAI_ENDPOINT   = data.azurerm_cognitive_account.this.endpoint
     AZURE_OPENAI_DEPLOYMENT = var.openai_deployment
   }
-
-  # Mail secrets are Key Vault references (version-less), read with the job's
-  # identity. They exist only once the owner has added them (mail_secrets_ready).
-  # Key Vault secret names, built from the setting names so the secret scanner
-  # does not read them as passwords.
-  smtp_secret_env = {
-    for setting in ["HOST", "USERNAME", "PASSWORD"] :
-    "DBR_SMTP_${setting}" => "dbr-smtp-${lower(replace(setting, "_", "-"))}"
-  }
-  imap_secret_env = {
-    for setting in ["HOST", "USERNAME", "PASSWORD", "AUTHSERV_ID"] :
-    "DBR_IMAP_${setting}" => "dbr-imap-${lower(replace(setting, "_", "-"))}"
-  }
-
-  smtp_secrets = var.mail_secrets_ready ? {
-    for name in values(local.smtp_secret_env) : name => "${local.vault_uri}secrets/${name}"
-  } : {}
-  imap_secrets = var.mail_secrets_ready ? {
-    for name in values(local.imap_secret_env) : name => "${local.vault_uri}secrets/${name}"
-  } : {}
 }
 
 module "cycle_job" {
@@ -88,14 +75,13 @@ module "cycle_job" {
   volume_storage_name          = module.data_volume.name
   volume_mount_path            = "/data"
 
-  env               = local.job_env
-  key_vault_secrets = local.smtp_secrets
-  secret_env        = var.mail_secrets_ready ? local.smtp_secret_env : {}
+  env = local.job_env
 }
 
-# Reads the mailbox with `dbr inbox`. Exists only when the mail secrets do. It reads untrusted mail, so it gets the IMAP secrets only, never the outbound SMTP password.
+# Reads the mailbox with `dbr inbox`. It always exists; until the owner saves the
+# mailbox it reads nothing and exits cleanly. It reads untrusted mail, so its code
+# fetches only the IMAP settings, never the outbound SMTP password.
 module "inbox_job" {
-  count  = var.mail_secrets_ready ? 1 : 0
   source = "../../modules/container_app_job"
 
   organization_name   = var.organization_name
@@ -115,7 +101,12 @@ module "inbox_job" {
   volume_storage_name          = module.data_volume.name
   volume_mount_path            = "/data"
 
-  env               = local.job_env
-  key_vault_secrets = local.imap_secrets
-  secret_env        = local.imap_secret_env
+  env = local.job_env
+}
+
+# The inbox job used to exist only behind a flag (count = 0 or 1). Where it was
+# created that way, keep it rather than replace it.
+moved {
+  from = module.inbox_job[0]
+  to   = module.inbox_job
 }

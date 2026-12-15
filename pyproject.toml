@@ -19,6 +19,8 @@ azure = [
   "agent-framework-openai==1.18.2",
   "azure-identity>=1.17,<2",
   "aiohttp>=3.9,<4",  # needed by azure-identity's async credential
+  # The mail Key Vault: the web UI saves the mailbox settings, the jobs read them.
+  "azure-keyvault-secrets==4.12.0",
 ]
 browser = [
   # Headless Chromium for the Scout's live searcher. Browsers come separately:

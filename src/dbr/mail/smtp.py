@@ -16,6 +16,8 @@ import asyncio
 import hashlib
 import smtplib
 import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from typing import TYPE_CHECKING
@@ -27,6 +29,10 @@ if TYPE_CHECKING:
     from dbr.models import Household
 
 IMPLICIT_TLS_PORT = 465
+
+
+class StartTlsMissing(MailError):
+    """The server offers no STARTTLS on a non-465 port: nothing is sent or logged in."""
 
 
 def opaque_id(message_id: str) -> str:
@@ -95,22 +101,33 @@ class SmtpTransport:
             raise MailError(f"smtp send failed ({failure})")
 
     def _deliver(self, msg: EmailMessage) -> None:
-        context = ssl.create_default_context()
-        if self.port == IMPLICIT_TLS_PORT:
-            with smtplib.SMTP_SSL(
-                self.host, self.port, timeout=self.timeout_s, context=context
-            ) as smtp:
-                smtp.login(self.username, self._password)
-                smtp.send_message(msg)
-            return
-        with smtplib.SMTP(self.host, self.port, timeout=self.timeout_s) as smtp:
-            smtp.ehlo()
-            if not smtp.has_extn("starttls"):
-                raise MailError("smtp server does not offer STARTTLS; not sending")
-            smtp.starttls(context=context)
-            smtp.ehlo()
-            smtp.login(self.username, self._password)
+        with logged_in(self.host, self.port, self.username, self._password, self.timeout_s) as smtp:
             smtp.send_message(msg)
+
+
+@contextmanager
+def logged_in(
+    host: str, port: int, username: str, password: str, timeout_s: float
+) -> Iterator[smtplib.SMTP]:
+    """An SMTP session, encrypted and logged in; QUIT when the block ends.
+
+    The one place the TLS rules live, for sending and for the web UI's connection check
+    (``dbr.mail.check``): port 465 is implicit TLS, any other port must offer STARTTLS,
+    both with a certificate-verifying context, and the login happens only after that."""
+    context = ssl.create_default_context()
+    if port == IMPLICIT_TLS_PORT:
+        with smtplib.SMTP_SSL(host, port, timeout=timeout_s, context=context) as smtp:
+            smtp.login(username, password)
+            yield smtp
+        return
+    with smtplib.SMTP(host, port, timeout=timeout_s) as smtp:
+        smtp.ehlo()
+        if not smtp.has_extn("starttls"):
+            raise StartTlsMissing("smtp server does not offer STARTTLS; not sending")
+        smtp.starttls(context=context)
+        smtp.ehlo()
+        smtp.login(username, password)
+        yield smtp
 
 
 def from_settings(settings: Settings, household: Household) -> SmtpTransport | None:

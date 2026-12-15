@@ -20,9 +20,9 @@ module "user_assigned_identity" {
   tags                = var.tags
 }
 
-# The owner's web UI has its own identity: it may pull the image and read its own
-# three Key Vault secrets, nothing the job can (granted by the registry and vault
-# stacks, which own those targets).
+# The owner's web UI has its own identity: it may pull the image, read its own three
+# Key Vault secrets and write the mailbox settings in the mail vault, nothing the job
+# can (granted by the registry and vault stacks, which own those targets).
 module "web_identity" {
   source = "../../modules/user_assigned_identity"
 

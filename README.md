@@ -86,7 +86,9 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 Each household has a dedicated alias mailbox (`contact_email` in the household file):
 requests ask brokers to reply there, and nothing else is read.
 A new Gmail account kept only for this works with an app password; the steps are in
-[docs/DEPLOY.md](docs/DEPLOY.md#using-a-gmail-mailbox).
+[docs/DEPLOY.md](docs/DEPLOY.md#using-a-gmail-mailbox). On Azure the mailbox is set up
+on the web UI's **Settings, Mailbox** page and kept in a Key Vault of its own; on your
+own computer, with the variables below.
 
 - **Out.** With `DBR_SMTP_HOST`, `DBR_SMTP_USERNAME` and `DBR_SMTP_PASSWORD` set,
   `dbr run` gives the Outbox an SMTP transport that sends as the alias, over STARTTLS
@@ -151,7 +153,17 @@ uv run dbr inbox --household examples/household.example.yaml \
 ```
 
 It prints counts by kind and link status, unverified "removed" replies on their own
-line, whether sender checks are on, and `sending: off|ON`, never addresses or names. In Azure the mail settings are Container Apps secrets backed by Key Vault.
+line, whether sender checks are on, and `sending: off|ON`, never addresses or names.
+
+In Azure the mail settings live in the mail Key Vault (`DBR_MAIL_VAULT_URI`): the web UI
+saves them there as two JSON secrets, `dbr-mail-smtp` and `dbr-mail-imap`, each
+written whole in one call, and each run reads them with the job's managed identity:
+`dbr run` only `dbr-mail-smtp` and only while sending is on, `dbr inbox` only
+`dbr-mail-imap`. Both jobs share one identity, so that split is kept in code, not by
+Azure (see [docs/DEPLOY.md](docs/DEPLOY.md#mail-settings)). Variables win: a side
+whose host is set (`DBR_SMTP_HOST`, `DBR_IMAP_HOST`) comes wholly from the
+environment. A missing, unparsable or partial secret means that side is not set up:
+nothing is sent, and the inbox reads nothing.
 
 ## Web UI
 
@@ -169,10 +181,22 @@ directory and household file as the job:
   search flow.
 - **Inbox**: per broker, counts of reply kinds and link statuses. Nothing from mail text.
 - **History**: the evidence log, newest first, ids and statuses only.
+- **Settings, Household**: the state of residence and the reply address
+  (`contact_email`); the household id is shown, not edited. Written like a family edit.
+- **Settings, Mailbox**: the broker mailbox, Gmail or another provider: address, app
+  password and, for Other, the SMTP and IMAP servers and the authserv-id. Before
+  saving, the page logs in to both servers and leaves (SMTP: TLS, login, QUIT; IMAP:
+  login, Inbox read-only, logout), sending and reading nothing; only if both work does
+  it save, to the mail Key Vault on Azure, never to disk. It shows whether each side
+  is set and when it was saved, and fills in the form from what is saved, never the
+  password. A blank password keeps the stored one only while the servers and address
+  stay as saved. With no mail vault (on your own
+  computer) it lists the variables to set instead.
 
 The UI never sends, searches a broker, opens a link or changes the send gate. URLs use
 opaque ids, never names; every form is CSRF-protected; pages carry a strict
-Content-Security-Policy and `Cache-Control: no-store`; nothing personal is logged.
+Content-Security-Policy and `Cache-Control: no-store`; nothing personal is logged. A
+failed mail check shows the side and the error's type only, never the server's text.
 
 On your own computer, with no sign-in, bound to loopback only:
 
@@ -205,7 +229,7 @@ outside Azure Container Apps. Setup: see the "Web UI" section of
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
-| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate |
+| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings |
 | Sending requests | Off until the owner says yes |
 
 ## Safety

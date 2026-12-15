@@ -4,12 +4,19 @@ Server-rendered pages (FastAPI and Jinja2, autoescaped), plain HTML forms, no
 JavaScript. It reads the same data directory and household file as the job.
 
 What it never does: send anything, search a broker, open a link, or change the send
-gate. Its only write is the household file (family members), done atomically with a
-backup of the previous version in the data directory.
+gate. It writes two things: the household file (family members, state of residence and
+reply address), atomically with a backup of the previous version in the data directory;
+and the mailbox settings, to the mail Key Vault only (never to disk), after a
+connection check that logs in to the mail servers and leaves without sending or reading
+a message. A password is never shown back, logged or kept on disk.
 """
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
+import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,17 +34,33 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
+from dbr.mail.check import CheckBusy, CheckResult, check_mailbox
+from dbr.mail.vault import (
+    IMAP_SECRET,
+    SMTP_SECRET,
+    MailboxSettings,
+    MailVaultError,
+    SecretStore,
+    StoredMailbox,
+    read_stored,
+    same_servers,
+    save_mailbox,
+    store_for,
+)
 from dbr.models import Broker, Household
 from dbr.profiles import ProfileError, load_household, save_household
 from dbr.search.flows import load_flows
 from dbr.web.family import (
     CONSENT_CHOICES,
     LAST_MEMBER,
+    HouseholdForm,
     MemberForm,
+    apply_household,
     apply_member,
     file_version,
     remove_member,
 )
+from dbr.web.mailbox import GMAIL, HINTS, MailboxForm, parse_mailbox
 from dbr.web.security import Csrf, Guard, PersonIds
 from dbr.web.settings import WebSettings
 from dbr.web.status import LINK_STATUSES, REPLY_KINDS, build_status, history_rows, read_evidence
@@ -75,16 +98,49 @@ class Context:
     flows: set[str]
 
 
+MailCheck = Callable[[MailboxSettings], Awaitable[CheckResult]]
+# The variables to set for the mailbox instead, where there is no mail vault (local use).
+MAIL_ENV_VARS = [
+    "DBR_SMTP_HOST",
+    "DBR_SMTP_PORT",
+    "DBR_SMTP_USERNAME",
+    "DBR_SMTP_PASSWORD",
+    "DBR_IMAP_HOST",
+    "DBR_IMAP_PORT",
+    "DBR_IMAP_USERNAME",
+    "DBR_IMAP_PASSWORD",
+    "DBR_IMAP_AUTHSERV_ID",
+]
+
+
+def _mail_store(settings: Settings) -> tuple[SecretStore | None, str | None]:
+    """The mail vault from ``DBR_MAIL_VAULT_URI``, signed in with the app's own managed
+    identity (``AZURE_CLIENT_ID``); or None and why not."""
+    if not settings.mail_vault_uri:
+        return None, None
+    try:
+        return store_for(settings, os.environ.get("AZURE_CLIENT_ID")), None
+    except ImportError:
+        return None, "The Azure packages are missing from this install (the azure extra)."
+
+
 def create_app(
     settings: Settings,
     web: WebSettings | None = None,
     *,
     catalog: Path | None = None,
     flows: Path | None = None,
+    secret_store: SecretStore | None = None,
+    mail_check: MailCheck = check_mailbox,
 ) -> Any:
     """Build the app. ``web`` defaults to ``WebSettings.from_env()``, which refuses to
-    start in entra mode without ``DBR_WEB_SECRET``."""
+    start in entra mode without ``DBR_WEB_SECRET``. ``secret_store`` defaults to the
+    mail vault named by ``DBR_MAIL_VAULT_URI`` (none without it); ``mail_check`` to the
+    real connection check. Tests pass fakes for both."""
     web = web or WebSettings.from_env()
+    store_problem: str | None = None
+    if secret_store is None:
+        secret_store, store_problem = _mail_store(settings)
     household_path = settings.household_file or settings.data_dir / "household.yaml"
     backups = settings.data_dir / "backups"
     csrf = Csrf(web)
@@ -333,6 +389,170 @@ def create_app(
             return render(request, "member_remove.html", data, status_code=400)
         write(updated)
         return RedirectResponse("/family?saved=1", status_code=303)
+
+    # --- settings: household --------------------------------------------------------
+
+    def household_page(
+        request: Request, ctx: Context, form: HouseholdForm, status: int = 200, **extra: Any
+    ) -> Response:
+        data = {"ctx": ctx, "form": form, "version": file_version(household_path), **extra}
+        return render(request, "settings_household.html", data, status_code=status)
+
+    @app.get("/settings/household", response_class=HTMLResponse)
+    async def household_settings(request: Request) -> Response:
+        ctx = context()
+        form = HouseholdForm.from_household(ctx.household) if ctx.household else HouseholdForm()
+        saved = request.query_params.get("saved") == "1"
+        return household_page(request, ctx, form, saved=saved)
+
+    @app.post("/settings/household", response_class=HTMLResponse)
+    async def save_household_settings(request: Request) -> Response:
+        posted = await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return RedirectResponse("/settings/household", status_code=303)
+        form = HouseholdForm.from_post(posted)
+        if stale(posted):
+            form.errors = [STALE]
+            return household_page(request, ctx, form, status=409)
+        updated, errors = apply_household(ctx.household, form)
+        if updated is None:
+            form.errors = errors
+            return household_page(request, ctx, form, status=400)
+        write(updated)
+        return RedirectResponse("/settings/household?saved=1", status_code=303)
+
+    # --- settings: mailbox ----------------------------------------------------------
+
+    async def vault_status() -> tuple[list[dict[str, Any]], str | None]:
+        """Each side's secret: set or not, and when it was last saved. Never a value."""
+        if secret_store is None:
+            return [], None
+        sides = (("SMTP", SMTP_SECRET), ("IMAP", IMAP_SECRET))
+        try:
+            found = await asyncio.to_thread(secret_store.status, [n for _, n in sides])
+        except MailVaultError as exc:
+            return [], f"The mail vault could not be read ({exc.kind}). Nothing was changed."
+        rows = []
+        for side, name in sides:
+            when = found.get(name)
+            at = when.strftime("%Y-%m-%d %H:%M UTC") if when else None
+            rows.append({"side": side, "name": name, "set": when is not None, "at": at})
+        return rows, None
+
+    async def mailbox_page(
+        request: Request, form: MailboxForm, status: int = 200, **extra: Any
+    ) -> Response:
+        ctx = context()
+        rows, problem = await vault_status()
+        data = {
+            "ctx": ctx,
+            "form": form,
+            "rows": rows,
+            "store": secret_store is not None,
+            "store_problem": store_problem,
+            "vault_problem": problem,
+            "gmail": GMAIL,
+            "env_vars": MAIL_ENV_VARS,
+            "version": file_version(household_path),
+            **extra,
+        }
+        return render(request, "settings_mailbox.html", data, status_code=status)
+
+    async def stored_mailbox() -> StoredMailbox:
+        """Both sides as stored (raises MailVaultError). The values stay on the server:
+        the form shows the servers and the address, never a password."""
+        assert secret_store is not None
+        return await asyncio.to_thread(read_stored, secret_store)
+
+    @app.get("/settings/mailbox", response_class=HTMLResponse)
+    async def mailbox_settings(request: Request) -> Response:
+        saved = request.query_params.get("saved") == "1"
+        form = MailboxForm()
+        notes: list[str] = []
+        if secret_store is not None:
+            try:
+                stored = await stored_mailbox()
+            except MailVaultError as exc:
+                notes.append(f"The stored settings could not be read ({exc.kind}).")
+            else:
+                form = MailboxForm.from_stored(stored)
+                notes.extend(f"{p}; save the mailbox again." for p in stored.problems)
+        return await mailbox_page(request, form, saved=saved, notes=notes)
+
+    @app.post("/settings/mailbox", response_class=HTMLResponse)
+    async def save_mailbox_settings(request: Request) -> Response:
+        posted = await checked_form(request)
+        form, password = MailboxForm.from_post(posted)
+        if secret_store is None:
+            form.errors = ["Saving needs the mail Key Vault, on Azure. Nothing was saved."]
+            return await mailbox_page(request, form, status=409)
+        mailbox, errors = parse_mailbox(form, password)
+        del password  # from here on only the parsed settings hold it
+        household = None
+        if form.use_as_reply:
+            household = context().household
+            if household is None:
+                errors.append(
+                    "use_as_reply: the household file could not be read; untick it or "
+                    "fix the file first"
+                )
+            elif stale(posted):
+                form.errors = [STALE]
+                return await mailbox_page(request, form, status=409)
+        if mailbox is None or errors:
+            form.errors = errors
+            return await mailbox_page(request, form, status=400)
+        if mailbox.password is None:
+            # A blank password keeps the stored one, but only for exactly the stored
+            # servers and address: never send it to a host it was not saved with.
+            try:
+                stored = await stored_mailbox()
+            except MailVaultError as exc:
+                form.errors = [f"The mail vault could not be read ({exc.kind}). Nothing was saved."]
+                return await mailbox_page(request, form, status=502)
+            if stored.smtp is None and stored.imap is None:
+                form.errors = ["password: required, no password is stored yet"]
+                return await mailbox_page(request, form, status=400)
+            if not same_servers(mailbox, stored):
+                form.errors = ["password: required when the server or address changes"]
+                return await mailbox_page(request, form, status=400)
+            assert stored.smtp is not None and stored.imap is not None
+            imap_password = stored.imap.password
+            mailbox = dataclasses.replace(
+                mailbox,
+                password=stored.smtp.password,
+                imap_password=None if imap_password == stored.smtp.password else imap_password,
+            )
+            del stored, imap_password
+        try:
+            result = await mail_check(mailbox)
+        except CheckBusy as exc:
+            form.errors = [f"{exc}. Nothing was saved."]
+            return await mailbox_page(request, form, status=429)
+        if not result.ok:
+            failures = [
+                {"side": side, "error": error, "hint": HINTS.get(error)}
+                for side, error in (("SMTP", result.smtp), ("IMAP", result.imap))
+                if error is not None
+            ]
+            form.errors = ["The connection check failed. Nothing was saved."]
+            return await mailbox_page(request, form, status=400, failures=failures)
+        try:
+            # Both sides, each one document in one write; a kept password is written
+            # back as it was stored.
+            await asyncio.to_thread(save_mailbox, secret_store, mailbox)
+        except MailVaultError as exc:
+            again = "" if exc.hint else " Save again."
+            form.errors = [f"The mail vault refused the change: {exc}.{again}"]
+            return await mailbox_page(request, form, status=502)
+        del mailbox
+        if household is not None and household.contact_email != form.address:
+            reply = HouseholdForm(household.residence_state, form.address)
+            updated, _ = apply_household(household, reply)
+            if updated is not None:
+                write(updated)
+        return RedirectResponse("/settings/mailbox?saved=1", status_code=303)
 
     @app.get("/brokers", response_class=HTMLResponse)
     async def brokers(request: Request) -> Response:

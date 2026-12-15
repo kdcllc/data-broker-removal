@@ -24,6 +24,12 @@ data "azurerm_key_vault" "this" {
   resource_group_name = local.upstream_rg["key-vaults"]
 }
 
+# The mail vault: its address only, passed to the jobs as DBR_MAIL_VAULT_URI.
+data "azurerm_key_vault" "mail" {
+  name                = "kv-${var.organization_name}-${var.resource}-mail-${var.environment}"
+  resource_group_name = local.upstream_rg["key-vaults"]
+}
+
 data "azurerm_container_registry" "this" {
   name                = "acr${var.organization_name}${var.resource}${var.environment}"
   resource_group_name = local.upstream_rg["container-registry"]

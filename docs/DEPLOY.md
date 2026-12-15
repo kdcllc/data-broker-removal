@@ -16,11 +16,11 @@ No subscription, tenant or client ID is ever committed; they live in GitHub secr
 | --- | --- | --- |
 | `identity` | `rg-kdcllc-dbr-id-prod` | `id-kdcllc-dbr-prod`, the job's managed identity, and `id-kdcllc-dbr-web-prod`, the web UI's |
 | `observability` | `rg-kdcllc-dbr-obs-prod` | `log-kdcllc-dbr-prod`, Log Analytics with a 0.5 GB daily cap |
-| `key-vaults` | `rg-kdcllc-dbr-kv-prod` | `kv-kdcllc-dbr-prod`, RBAC-only, purge protection; job can read secrets; the web UI can read only its own three, once they exist |
+| `key-vaults` | `rg-kdcllc-dbr-kv-prod` | `kv-kdcllc-dbr-prod`, RBAC-only, purge protection; job can read secrets; the web UI can read only its own three, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
 | `container-registry` | `rg-kdcllc-dbr-acr-prod` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
 | `storage` | `rg-kdcllc-dbr-st-prod` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
 | `openai` | `rg-kdcllc-dbr-oai-prod` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
-| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job and, once the mail secrets exist, the inbox job (manual, no schedule; it gets only the IMAP secrets) |
+| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual, no schedule; it reads only the IMAP settings) |
 | `monitoring` | `rg-kdcllc-dbr-mon-prod` | An email action group, an alert on failed job runs, and a monthly cost budget (default $25) for the app's resource groups |
 | `web` | `rg-kdcllc-dbr-web-prod` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment (see [Web UI](#web-ui)) |
 
@@ -66,8 +66,8 @@ It creates:
   secret;
 - its roles: Storage Blob Data Contributor on the state container, Contributor on the
   subscription, and Role Based Access Control Administrator on the subscription,
-  limited to granting AcrPull, AcrPush, Key Vault Secrets User and Cognitive Services
-  OpenAI User;
+  limited to granting AcrPull, AcrPush, Key Vault Secrets User, Key Vault Secrets
+  Officer (for the web UI on the mail vault) and Cognitive Services OpenAI User;
 - the GitHub environment `prod`, with you as required reviewer and deployments allowed
   from `main` only;
 - the secrets and variables below.
@@ -78,7 +78,6 @@ It creates:
 | `prod` environment secret | `ALERT_EMAIL` | the alert address (used only by Terraform Monitoring) |
 | `prod` environment variable | `ACR_NAME` | `acrkdcllcdbrprod` |
 | `prod` environment variable | `WEB_SECRETS_READY` | `false` (only when absent; `scripts/setup-web-auth.sh` sets it to `true`) |
-| `prod` environment variable | `MAIL_SECRETS_READY` | `false` (only when absent; you set it to `true`, see [Mail settings](#mail-settings)) |
 | repository variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` | the state storage |
 | repository variable | `AZURE_DEPLOY_ENABLED` | `true` (turns on the image push on a merge to main) |
 
@@ -112,6 +111,8 @@ until the stacks it reads from exist, which is expected.
 6. `scripts/setup-web-auth.sh` (yours: see [Web UI](#web-ui))
 7. Terraform Key Vaults again (the web secrets are now ready)
 8. Terraform Web
+9. Save the broker mailbox on the web UI's **Settings, Mailbox** page (see
+   [Mail settings](#mail-settings))
 
 Two things about the queue. GitHub keeps one queued run per stack: a third run of the
 same stack cancels the second, so wait for a run before starting another of that
@@ -171,87 +172,138 @@ az storage file upload --auth-mode login --enable-file-backup-request-intent \
 
 ## Mail settings
 
-The alias mailbox's settings (`DBR_SMTP_*` and `DBR_IMAP_*`, listed in `.env.example`)
-become Container Apps secrets that reference Key Vault secrets, read by the job's
-managed identity, so no mail password is in Terraform state, a workflow or the image.
-Until you turn them on, the job neither sends nor reads mail and the inbox job does
-not exist.
+The broker mailbox is set up in the web UI: **Settings, Mailbox**. Choose Gmail or
+Other, enter the mailbox address and its app password, and press **Check and save**.
+The page first checks the settings: it logs in to the SMTP server (STARTTLS on 587, or
+TLS on 465, with certificate checks) and quits, and logs in to the IMAP server, opens
+the Inbox read-only and logs out. Nothing is sent and no mail is read. Only if both
+logins work does it save, and then only to the mail Key Vault
+`kv-kdcllc-dbr-mail-prod`, never to disk. A failed check shows which side failed and
+the error's type, never the server's text. Only one check runs at a time; while one
+(or a thread of one that timed out) is still running, the page says so and checks
+nothing. The page shows, for each side, whether it is set and when it was last saved,
+and fills in the form (provider, address, servers, ports, authserv-id) from what is
+saved; it never shows the password. Leave the password empty to keep the stored one,
+but only while the servers, ports, address and authserv-id stay exactly as saved: if
+any of them changes, the page asks for the password again and checks and saves
+nothing, so a stored password is never sent to a new server.
 
-To turn mail on:
+The mail vault holds two secrets, one per side, each a JSON document written in one
+call (IMAP first, then SMTP), so a side is never half-saved:
 
-1. Add seven secrets to `kv-kdcllc-dbr-prod` (you need Key Vault Secrets Officer on the
-   vault): `dbr-smtp-host`, `dbr-smtp-username`, `dbr-smtp-password`, `dbr-imap-host`,
-   `dbr-imap-username`, `dbr-imap-password` and `dbr-imap-authserv-id`. Read each value
-   without echo and store it without a trailing newline, so it stays out of your shell
-   history and the server gets it exact:
+| Secret | Value |
+| --- | --- |
+| `dbr-mail-smtp` | `host`, `port` (587 or 465), `username` (the mailbox address), `password` (its app password) |
+| `dbr-mail-imap` | `host`, `port` (993), `username`, `password` and `authserv_id`, the authserv-id of the provider's receiving server (see below) |
 
-   ```bash
-   read -rs VALUE
-   FILE="$(mktemp)"   # readable only by you
-   printf '%s' "$VALUE" >"$FILE"
-   az keyvault secret set --vault-name kv-kdcllc-dbr-prod \
-     --name dbr-smtp-password --file "$FILE" --output none
-   rm -f "$FILE"; unset VALUE FILE
-   ```
+A save that keeps the password writes both documents again with the stored
+password. Each run checks the document it reads with the same rules as the
+environment variables; a missing, unparsable or partial document means that side is
+not set up (no transport), and the run names the secret and the error's type, never
+its content. If Key Vault still holds a deleted copy of a secret (purge protection
+keeps one for the soft-delete period), the page recovers it and saves again; if that
+does not work yet, it says to try again in a minute.
 
-2. Set the `prod` environment variable `MAIL_SECRETS_READY` to `true`.
-3. Run **Terraform Container Apps**. The main job gets only the three
-   SMTP ones; the new inbox job gets only the four IMAP ones (it reads untrusted mail,
-   so it is never given the SMTP password). The mail ports are the defaults, 587 and 993.
-4. Start the inbox job by hand when you want the replies read:
+The web UI's identity has Key Vault Secrets Officer on this vault only, so it can save
+them (and recover a deleted one) without any right on the main vault; the jobs'
+identity has Key Vault Secrets User on it. Terraform creates the vault and the two
+roles and never a secret, so no mail value is in Terraform state, a workflow, the image
+or the repo.
 
-   ```bash
-   az containerapp job start --name caj-kdcllc-dbr-inbox-prod \
-     --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
-   ```
+Each job run reads the settings from the vault with the job's managed identity
+(`DBR_MAIL_VAULT_URI` tells it where), so a saved mailbox is used by the next run: no
+Terraform apply and no GitHub variable is needed. The main job (`dbr run`) reads only
+`dbr-mail-smtp`, and only while sending is on: with sending off it does not open the
+mail vault at all, so a vault it cannot read does not stop the run. The inbox job
+(`dbr inbox`) reads only `dbr-mail-imap`, never the SMTP document. Until a mailbox is
+saved, the job sends nothing and the inbox job reads nothing and exits cleanly. Sending
+still needs the send gate, which stays off.
+
+**What the split does not do.** Both jobs run as one identity, which holds Key Vault
+Secrets User on the whole mail vault, so the inbox job's identity could read
+`dbr-mail-smtp` too. The inbox job does not ask for it, but that is kept in code only
+(`dbr.mail.vault.load_mail_settings`, tested), not by Azure. And with Gmail the same
+app password is used on both sides, so the IMAP document holds the very password that
+sends mail anyway. The split keeps the inbox code from handling the SMTP settings; it
+is not a security boundary.
+
+Start the inbox job by hand when you want the replies read:
+
+```bash
+az containerapp job start --name caj-kdcllc-dbr-inbox-prod \
+  --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
+```
+
+On your own computer there is no mail vault: set the `DBR_SMTP_*` and `DBR_IMAP_*`
+variables instead (see `.env.example`); the Mailbox page then says so and saves
+nothing. Variables always win: a side whose host is set in the environment
+(`DBR_SMTP_HOST` or `DBR_IMAP_HOST`) is taken from the environment as a whole, never
+mixed with vault values.
+
+### On an existing deployment: adding the mail vault
+
+Run these once, in this order, after this change is merged:
+
+1. `scripts/setup-azure.sh` again (yours: it changes what the pipeline may grant). It
+   replaces the pipeline's RBAC administrator assignment with one whose condition also
+   allows Key Vault Secrets Officer; without it, the next step fails at the web UI's
+   role. Dry run first with `--dry-run`.
+2. **Terraform Key Vaults**: creates `kv-kdcllc-dbr-mail-prod` and the two roles.
+3. **Terraform Container Apps**: passes `DBR_MAIL_VAULT_URI` to both jobs, drops the
+   old Key Vault references for mail and creates the inbox job if it did not exist.
+4. **Terraform Web**: passes `DBR_MAIL_VAULT_URI` and `AZURE_CLIENT_ID` to the web UI.
+5. **Image**, if the merge did not already start one, so the apps run the new code.
+6. Save the mailbox on the Mailbox page. A new role can take a few minutes to reach
+   Key Vault; if the page says the vault could not be read, wait and try again.
+
+The `MAIL_SECRETS_READY` GitHub variable is no longer read; you may delete it. Mail
+secrets you added by hand to `kv-kdcllc-dbr-prod` are no longer read either; delete
+them there once the Mailbox page has saved the mailbox (purge protection keeps them
+recoverable for the soft-delete period).
 
 ### Using a Gmail mailbox
 
-The broker mailbox can be a new Gmail account kept only for this. The code needs no
-change for Gmail: it sends with STARTTLS on port 587 and reads over TLS on port 993,
-which are the defaults. These steps are yours to do:
+The broker mailbox can be a new Gmail account kept only for this. These steps are
+yours, because they create an account and change its security:
 
 1. Create a new Gmail account for broker mail only. Don't use your own mailbox.
 2. Turn on 2-Step Verification for it (Google Account, Security).
 3. Make an app password (Google Account, Security, App passwords). Google shows it
-   once, as four groups of letters; enter it without the spaces.
+   once, as four groups of letters.
 4. IMAP is on for new Gmail accounts. If Gmail's settings still show an IMAP switch
    (Settings, Forwarding and POP/IMAP), turn it on.
-5. Add the seven secrets as in step 1 above, with these values:
 
-   | Secret | Value |
-   | --- | --- |
-   | `dbr-smtp-host` | `smtp.gmail.com` |
-   | `dbr-smtp-username` | the new Gmail address |
-   | `dbr-smtp-password` | the app password |
-   | `dbr-imap-host` | `imap.gmail.com` |
-   | `dbr-imap-username` | the new Gmail address |
-   | `dbr-imap-password` | the app password |
-   | `dbr-imap-authserv-id` | `mx.google.com` |
+Then, on the web UI's **Settings, Mailbox** page:
 
-6. Set `contact_email` in your household file to the same Gmail address. Gmail
-   replaces a From address that isn't the signed-in account, so requests must go out
-   from that address.
+5. Choose **Gmail** (`smtp.gmail.com` port 587, `imap.gmail.com` port 993,
+   authserv-id `mx.google.com`), enter the new Gmail address and the app password
+   (the page removes the spaces), and keep **Also use this address as the household's
+   reply address** ticked. Gmail replaces a From address that isn't the signed-in
+   account, so requests must go out from that address; the box sets the household's
+   `contact_email` to it (you can also change it on **Settings, Household**).
+6. Press **Check and save**. If the check fails with `SMTPAuthenticationError` or
+   `IMAP4.error`, the app password or the address is wrong, or 2-Step Verification is
+   off.
 7. Check the authserv-id: send the new address a mail from another account, open it
    in Gmail, choose **Show original**, and confirm the top `Authentication-Results:`
    line starts with `mx.google.com`. Then do the forged-header test described below.
-8. Carry on from step 2 above (`MAIL_SECRETS_READY`, then **Terraform Container Apps**).
 
 Two things to know about Gmail. The inbox job reads only the Inbox folder, so a
 broker reply that Gmail puts in Spam isn't read; look in Spam now and then and mark
 broker mail as not spam. And a new account that sends many similar mails at once can
 be held by Google, so the first sends should go out a few at a time.
 
-`dbr-imap-authserv-id` is not really a secret, but it is kept in Key Vault with the
-rest so one place holds the mailbox settings. It is the authserv-id the mailbox
+The authserv-id (`authserv_id` in `dbr-mail-imap`) is not really a secret, but it is
+kept in the mail vault with the rest so one place holds the mailbox settings. It is the authserv-id the mailbox
 provider's receiving server puts
 first in its `Authentication-Results` header (look at the raw source of any received
 mail). The inbox trusts SPF, DKIM and DMARC verdicts only from that server, and only
-from the topmost `Authentication-Results` header of a mail. **Without `DBR_IMAP_AUTHSERV_ID` no mail is authenticated:** every broker reply
+from the topmost `Authentication-Results` header of a mail. **Without an authserv-id
+no mail is authenticated:** every broker reply
 is recorded as unverified, a "removed" reply never counts as confirmed and no
-confirmation link is opened.
+confirmation link is opened. The Mailbox page requires one for **Other**.
 
-Before setting it, check that the provider meets RFC 8601 section 5: it must add its
+Before relying on it, check that the provider meets RFC 8601 section 5: it must add its
 own `Authentication-Results` header to every incoming mail, at the top, and must remove
 any incoming `Authentication-Results` header that already carries its authserv-id. A
 provider that does not strip them lets a sender forge a pass. Send a
@@ -275,7 +327,7 @@ The job's log shows ids and counts only, for example
 ## Web UI
 
 `ca-kdcllc-dbr-web-prod` serves `dbr web` from the same image, next to the job: the
-overview, family, brokers, inbox and history pages (see the README). It never sends,
+overview, family, brokers, inbox, history and settings pages (see the README). It never sends,
 searches, opens links or changes the send gate (`DBR_SENDING_ENABLED` is `false` here
 too, and the page only shows it). It scales to zero: when nobody has looked for a while
 no replica runs and nothing is billed, and the first page after that takes a few
@@ -311,8 +363,9 @@ internal before the authConfig is removed. At no point is the app reachable from
 internet without sign-in.
 
 The app has its own identity, `id-kdcllc-dbr-web-prod`, with only AcrPull on the
-registry and Key Vault Secrets User on each of its three secrets (scoped to the
-secret, not the vault). It shares nothing with the job's identity.
+registry, Key Vault Secrets User on each of its three secrets (scoped to the secret,
+not the vault) and Key Vault Secrets Officer on the mail vault, where the Mailbox page
+saves the mailbox settings. It shares nothing with the job's identity.
 
 ### One-time setup (yours: it is account security)
 
