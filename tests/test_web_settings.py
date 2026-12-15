@@ -229,7 +229,8 @@ def test_mailbox_page_shows_status_per_side_never_a_password(data_dir):
     store = MemorySecretStore({SMTP_SECRET: json.dumps(EXPECTED_GMAIL[SMTP_SECRET])})
     c = _client(data_dir, store)
     page = c.get("/settings/mailbox").text
-    assert PASSWORD not in page and "smtp.gmail.com" in page  # the Gmail preset's label
+    assert PASSWORD not in page
+    assert re.search(r"\bsmtp\.gmail\.com\b", page)  # the Gmail preset's label
     rows = dict(re.findall(r"<code>(dbr-[a-z-]+)</code></td>\s*<td>(.*?)</td>", page))
     assert set(rows) == set(MAIL_SECRETS)
     assert rows[SMTP_SECRET] == "set" and "not set" in rows[IMAP_SECRET]
