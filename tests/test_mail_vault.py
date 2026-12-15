@@ -4,7 +4,9 @@ check. Offline: an in-memory store, fake Key Vault clients and fake smtplib/imap
 from __future__ import annotations
 
 import imaplib
+import json
 import smtplib
+import threading
 import traceback
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -14,17 +16,22 @@ import pytest
 from dbr.cli import main
 from dbr.config import Settings
 from dbr.mail import MailError
-from dbr.mail.check import check_imap, check_mailbox, check_smtp
+from dbr.mail.check import BUSY, CheckBusy, check_imap, check_mailbox, check_smtp
 from dbr.mail.imap import ImapReader
 from dbr.mail.smtp import from_settings as smtp_from_settings
 from dbr.mail.vault import (
-    IMAP_SECRETS,
-    SMTP_SECRETS,
+    DELETED_HINT,
+    IMAP_SECRET,
+    MAIL_SECRETS,
+    SMTP_SECRET,
     KeyVaultSecretStore,
     MailboxSettings,
     MailVaultError,
     MemorySecretStore,
     load_mail_settings,
+    parse_side,
+    read_stored,
+    same_servers,
     save_mailbox,
 )
 from dbr.models import Household
@@ -32,17 +39,20 @@ from dbr.models import Household
 from .conftest import EXAMPLE, FIXTURES
 
 PASSWORD = "vault-s3cret-test"
-VAULT = {
-    "dbr-smtp-host": "smtp.example.test",
-    "dbr-smtp-port": "465",
-    "dbr-smtp-username": "removals@example.test",
-    "dbr-smtp-password": PASSWORD,
-    "dbr-imap-host": "imap.example.test",
-    "dbr-imap-port": "993",
-    "dbr-imap-username": "removals@example.test",
-    "dbr-imap-password": PASSWORD,
-    "dbr-imap-authserv-id": "MX.Example.TEST",
+SMTP_DOC = {
+    "host": "smtp.example.test",
+    "port": 465,
+    "username": "removals@example.test",
+    "password": PASSWORD,
 }
+IMAP_DOC = {
+    "host": "imap.example.test",
+    "port": 993,
+    "username": "removals@example.test",
+    "password": PASSWORD,
+    "authserv_id": "MX.Example.TEST",
+}
+VAULT = {"dbr-mail-smtp": json.dumps(SMTP_DOC), "dbr-mail-imap": json.dumps(IMAP_DOC)}
 VAULT_URI = "https://kv-test-dbr-mail-prod.vault.azure.net/"
 
 
@@ -55,12 +65,12 @@ def _settings(**env: str) -> Settings:
 
 def test_vault_values_fill_the_smtp_side_and_read_only_smtp_secrets():
     store = MemorySecretStore(VAULT)
-    settings, source = load_mail_settings(_settings(), "smtp", lambda: store)
-    assert source == "vault"
+    settings, source, problem = load_mail_settings(_settings(), "smtp", lambda: store)
+    assert source == "vault" and problem is None
     assert (settings.smtp_host, settings.smtp_port) == ("smtp.example.test", 465)
     assert settings.smtp_username == "removals@example.test"
     assert settings.smtp_password == PASSWORD
-    assert set(store.reads) <= set(SMTP_SECRETS)
+    assert store.reads == [SMTP_SECRET]
     assert settings.imap_host is None and settings.imap_password is None
     household = Household.model_validate(
         {
@@ -73,12 +83,11 @@ def test_vault_values_fill_the_smtp_side_and_read_only_smtp_secrets():
     assert smtp_from_settings(settings, household) is not None
 
 
-def test_the_inbox_side_never_asks_for_any_smtp_secret():
+def test_the_inbox_side_reads_only_the_imap_document():
     store = MemorySecretStore(VAULT)
-    settings, source = load_mail_settings(_settings(), "imap", lambda: store)
+    settings, source, _ = load_mail_settings(_settings(), "imap", lambda: store)
     assert source == "vault"
-    assert set(store.reads) == set(IMAP_SECRETS)
-    assert not any(name.startswith("dbr-smtp-") for name in store.reads)
+    assert store.reads == [IMAP_SECRET] and SMTP_SECRET not in store.reads
     assert settings.smtp_password is None and settings.smtp_host is None
     assert settings.imap_password == PASSWORD and settings.imap_authserv_id == "mx.example.test"
     assert ImapReader.from_settings(settings) is not None
@@ -87,15 +96,16 @@ def test_the_inbox_side_never_asks_for_any_smtp_secret():
 def test_the_inbox_side_never_falls_back_to_an_smtp_password():
     # Only the SMTP side in the environment: the IMAP side still comes from the vault,
     # whole, and an empty IMAP password there stays empty.
-    store = MemorySecretStore({k: v for k, v in VAULT.items() if k != "dbr-imap-password"})
+    store = MemorySecretStore({SMTP_SECRET: VAULT[SMTP_SECRET]})
     env = {
         "DBR_SMTP_HOST": "smtp.env.test",
         "DBR_SMTP_USERNAME": "env@example.test",
         "DBR_SMTP_PASSWORD": "env-smtp-password",
     }
-    settings, source = load_mail_settings(_settings(**env), "imap", lambda: store)
+    settings, source, _ = load_mail_settings(_settings(**env), "imap", lambda: store)
     assert source == "vault" and settings.imap_password is None
     assert ImapReader.from_settings(settings) is None
+    assert store.reads == [IMAP_SECRET]
 
 
 @pytest.mark.parametrize("side", ["smtp", "imap"])
@@ -107,7 +117,7 @@ def test_the_environment_wins_and_the_vault_is_not_opened(side):
         "DBR_IMAP_HOST": "imap.env.test",
     }
     opened = []
-    settings, source = load_mail_settings(_settings(**env), side, lambda: opened.append(1))
+    settings, source, _ = load_mail_settings(_settings(**env), side, lambda: opened.append(1))
     assert source == "env" and opened == []
     assert settings.smtp_host == "smtp.env.test" and settings.imap_host == "imap.env.test"
     assert settings.imap_password == "env-password"  # the existing env fallback
@@ -115,43 +125,75 @@ def test_the_environment_wins_and_the_vault_is_not_opened(side):
 
 def test_no_vault_leaves_the_settings_alone():
     settings = Settings.from_env({})
-    assert load_mail_settings(settings, "smtp", lambda: None) == (settings, "none")
+    assert load_mail_settings(settings, "smtp", lambda: None) == (settings, "none", None)
 
 
-@pytest.mark.parametrize("missing", ["dbr-smtp-host", "dbr-smtp-password", "dbr-smtp-username"])
-def test_a_missing_secret_means_mail_is_not_configured(missing):
-    store = MemorySecretStore({k: v for k, v in VAULT.items() if k != missing})
-    settings, _ = load_mail_settings(_settings(), "smtp", lambda: store)
-    household = Household.model_validate(
-        {
-            "id": "h",
-            "residence_state": "NC",
-            "contact_email": "removals@example.test",
-            "members": [],
-        }
+_HOUSEHOLD = {"id": "h", "residence_state": "NC", "contact_email": "a@example.test", "members": []}
+
+
+@pytest.mark.parametrize("missing", ["host", "port", "username", "password"])
+def test_a_partial_document_means_mail_is_not_configured(missing):
+    doc = {k: v for k, v in SMTP_DOC.items() if k != missing}
+    store = MemorySecretStore({SMTP_SECRET: json.dumps(doc)})
+    settings, source, problem = load_mail_settings(_settings(), "smtp", lambda: store)
+    assert (
+        source == "vault"
+        and problem == f"{SMTP_SECRET} is not valid (KeyError); treated as not set"
     )
-    assert smtp_from_settings(settings, household) is None
+    assert settings.smtp_host is None and settings.smtp_password is None
+    assert smtp_from_settings(settings, Household.model_validate(_HOUSEHOLD)) is None
 
 
-def test_missing_ports_use_the_defaults():
-    store = MemorySecretStore({k: v for k, v in VAULT.items() if not k.endswith("-port")})
-    smtp, _ = load_mail_settings(_settings(), "smtp", lambda: store)
-    imap, _ = load_mail_settings(_settings(), "imap", lambda: store)
-    assert smtp.smtp_port == 587 and imap.imap_port == 993
+def test_an_imap_document_without_an_authserv_id_is_not_configured():
+    doc = {k: v for k, v in IMAP_DOC.items() if k != "authserv_id"}
+    store = MemorySecretStore({IMAP_SECRET: json.dumps(doc)})
+    settings, _, problem = load_mail_settings(_settings(), "imap", lambda: store)
+    assert problem and "KeyError" in problem and settings.imap_password is None
+
+
+def test_a_missing_document_means_not_configured_without_a_problem():
+    settings, source, problem = load_mail_settings(_settings(), "smtp", lambda: MemorySecretStore())
+    assert (source, problem) == ("vault", None) and settings.smtp_host is None
 
 
 @pytest.mark.parametrize(
-    ("name", "value"),
+    "text",
     [
-        ("dbr-smtp-port", "not-a-port"),
-        ("dbr-smtp-host", "smtp.example.test:25"),
+        f'{{"host": "smtp.example.test", "password": "{PASSWORD}"',  # cut short
+        f'["smtp.example.test", 587, "a@example.test", "{PASSWORD}"]',
+        json.dumps({**SMTP_DOC, "port": "not-a-port"}),
+        json.dumps({**SMTP_DOC, "port": True}),
+        json.dumps({**SMTP_DOC, "host": "smtp.example.test:25"}),
+        json.dumps({**SMTP_DOC, "username": "a@example.test\r\nBcc: b@example.test"}),
+        json.dumps({**SMTP_DOC, "password": ""}),
     ],
 )
-def test_a_malformed_vault_value_names_the_secret_never_the_value(name, value):
-    store = MemorySecretStore({**VAULT, name: value})
-    with pytest.raises(ValueError, match=name) as info:
-        load_mail_settings(_settings(), "smtp", lambda: store)
-    assert value not in str(info.value)
+def test_a_bad_document_is_not_configured_and_never_echoed(text):
+    store = MemorySecretStore({SMTP_SECRET: text})
+    settings, source, problem = load_mail_settings(_settings(), "smtp", lambda: store)
+    assert source == "vault" and settings.smtp_password is None
+    assert problem.startswith(f"{SMTP_SECRET} is not valid (")
+    assert PASSWORD not in problem and "example.test" not in problem
+    with pytest.raises(Exception) as info:
+        parse_side("smtp", text)
+    assert info.value.__context__ is None and info.value.__cause__ is None
+    assert PASSWORD not in "".join(traceback.format_exception(info.value))
+
+
+def test_missing_ports_are_partial_but_string_ports_are_read():
+    store = MemorySecretStore({SMTP_SECRET: json.dumps({**SMTP_DOC, "port": "465"})})
+    smtp, _, problem = load_mail_settings(_settings(), "smtp", lambda: store)
+    assert problem is None and smtp.smtp_port == 465
+    imap, _, _ = load_mail_settings(_settings(), "imap", lambda: MemorySecretStore(VAULT))
+    assert imap.imap_port == 993 and imap.imap_authserv_id == "mx.example.test"
+
+
+def test_read_stored_names_a_bad_side_and_keeps_the_good_one():
+    store = MemorySecretStore({**VAULT, SMTP_SECRET: "{not json"})
+    stored = read_stored(store)
+    assert stored.smtp is None and stored.imap is not None
+    assert stored.problems == (f"{SMTP_SECRET} is not valid (JSONDecodeError); treated as not set",)
+    assert PASSWORD not in repr(stored)
 
 
 def test_the_vault_address_is_checked():
@@ -181,7 +223,7 @@ def test_key_vault_store_reads_writes_and_lists_metadata_only():
             self.set_calls = []
 
         def get_secret(self, name):
-            if name == "dbr-imap-host":
+            if name == IMAP_SECRET:
                 raise ResourceNotFoundError("missing")
             return SimpleNamespace(value="v-" + name)
 
@@ -190,12 +232,8 @@ def test_key_vault_store_reads_writes_and_lists_metadata_only():
 
         def list_properties_of_secrets(self):
             return [
-                SimpleNamespace(
-                    name="dbr-smtp-host", enabled=True, updated_on=when, created_on=None
-                ),
-                SimpleNamespace(
-                    name="dbr-smtp-port", enabled=False, updated_on=when, created_on=None
-                ),
+                SimpleNamespace(name=SMTP_SECRET, enabled=True, updated_on=when, created_on=None),
+                SimpleNamespace(name=IMAP_SECRET, enabled=False, updated_on=when, created_on=None),
                 SimpleNamespace(
                     name="dbr-web-secret", enabled=True, updated_on=when, created_on=None
                 ),
@@ -203,12 +241,59 @@ def test_key_vault_store_reads_writes_and_lists_metadata_only():
 
     client = Client()
     store = _vault_store(client)
-    assert store.get("dbr-smtp-host") == "v-dbr-smtp-host"
-    assert store.get("dbr-imap-host") is None
-    store.set("dbr-smtp-host", "x")
-    assert client.set_calls == [("dbr-smtp-host", {"content_type": "text/plain"})]
-    status = store.status(["dbr-smtp-host", "dbr-smtp-port", "dbr-imap-host"])
-    assert status == {"dbr-smtp-host": when, "dbr-smtp-port": None, "dbr-imap-host": None}
+    assert store.get(SMTP_SECRET) == "v-" + SMTP_SECRET
+    assert store.get(IMAP_SECRET) is None
+    store.set(SMTP_SECRET, "{}")
+    assert client.set_calls == [(SMTP_SECRET, {"content_type": "application/json"})]
+    status = store.status([SMTP_SECRET, IMAP_SECRET, "dbr-other"])
+    assert status == {SMTP_SECRET: when, IMAP_SECRET: None, "dbr-other": None}
+
+
+class _DeletedClient:
+    """A fake SecretClient whose secret was deleted and is still held for recovery."""
+
+    def __init__(self, conflicts: int, recover_fails: bool = False, status_409: bool = False):
+        self.conflicts = conflicts
+        self.recover_fails = recover_fails
+        self.status_409 = status_409
+        self.calls: list[str] = []
+
+    def set_secret(self, name, value, **kw):
+        from azure.core.exceptions import HttpResponseError, ResourceExistsError
+
+        self.calls.append("set")
+        if self.conflicts:
+            self.conflicts -= 1
+            if self.status_409:
+                error = HttpResponseError(f"Conflict {value}")
+                error.status_code = 409
+                raise error
+            raise ResourceExistsError(f"ObjectIsDeletedButRecoverable {value}")
+
+    def begin_recover_deleted_secret(self, name):
+        self.calls.append("recover")
+        if self.recover_fails:
+            raise RuntimeError("Forbidden")
+        return SimpleNamespace(wait=lambda: self.calls.append("wait"))
+
+
+@pytest.mark.parametrize("status_409", [False, True])
+def test_a_deleted_secret_is_recovered_then_set_again(status_409):
+    client = _DeletedClient(conflicts=1, status_409=status_409)
+    _vault_store(client).set(SMTP_SECRET, PASSWORD)
+    assert client.calls == ["set", "recover", "wait", "set"]
+
+
+@pytest.mark.parametrize("client", [_DeletedClient(conflicts=2), _DeletedClient(1, True)])
+def test_a_deleted_secret_that_stays_deleted_gets_the_fixed_hint(client):
+    with pytest.raises(MailVaultError) as info:
+        _vault_store(client).set(SMTP_SECRET, PASSWORD)
+    assert info.value.hint == DELETED_HINT and DELETED_HINT in str(info.value)
+    assert PASSWORD not in "".join(traceback.format_exception(info.value))
+    assert info.value.__context__ is None
+    with pytest.raises(MailVaultError, match="try again in a minute") as saved:
+        save_mailbox(_vault_store(_DeletedClient(conflicts=5)), MAILBOX)
+    assert saved.value.hint == DELETED_HINT and str(saved.value).startswith("nothing saved")
 
 
 def test_key_vault_errors_carry_the_class_only_and_no_context():
@@ -222,7 +307,7 @@ def test_key_vault_errors_carry_the_class_only_and_no_context():
             raise HttpResponseError(f"Forbidden writing {value}")
 
     store = _vault_store(Client())
-    for call in (lambda: store.get("dbr-smtp-password"), lambda: store.set("x", PASSWORD)):
+    for call in (lambda: store.get(SMTP_SECRET), lambda: store.set("x", PASSWORD)):
         with pytest.raises(MailVaultError) as info:
             call()
         assert info.value.kind == "HttpResponseError"
@@ -231,33 +316,67 @@ def test_key_vault_errors_carry_the_class_only_and_no_context():
         assert PASSWORD not in "".join(traceback.format_exception(info.value))
 
 
-def test_save_mailbox_writes_passwords_last_and_reports_how_far_it_got():
-    mailbox = MailboxSettings(
-        smtp_host="smtp.example.test",
-        smtp_port=587,
-        imap_host="imap.example.test",
-        imap_port=993,
-        address="removals@example.test",
-        password=PASSWORD,
-        authserv_id="mx.example.test",
-    )
+def test_save_mailbox_writes_one_document_per_side_imap_first():
     store = MemorySecretStore()
-    save_mailbox(store, mailbox)
-    assert store.writes[-2:] == ["dbr-smtp-password", "dbr-imap-password"]
-    assert len(store.writes) == 9
+    save_mailbox(store, MAILBOX)
+    assert store.writes == [IMAP_SECRET, SMTP_SECRET] and tuple(store.writes) == MAIL_SECRETS
+    assert json.loads(store.get(SMTP_SECRET)) == {
+        "host": "smtp.example.test",
+        "port": 587,
+        "username": "removals@example.test",
+        "password": PASSWORD,
+    }
+    assert json.loads(store.get(IMAP_SECRET)) == {
+        "host": "imap.example.test",
+        "port": 993,
+        "username": "removals@example.test",
+        "password": PASSWORD,
+        "authserv_id": "mx.example.test",
+    }
+    stored = read_stored(store)
+    assert stored.problems == () and same_servers(MAILBOX, stored)
 
+
+def test_save_mailbox_keeps_a_different_imap_password():
+    store = MemorySecretStore()
+    save_mailbox(store, MailboxSettings(**{**MAILBOX.__dict__, "imap_password": "other-pw"}))
+    assert json.loads(store.get(IMAP_SECRET))["password"] == "other-pw"
+    assert json.loads(store.get(SMTP_SECRET))["password"] == PASSWORD
+
+
+def test_save_mailbox_reports_which_side_was_saved():
     class Failing(MemorySecretStore):
         def set(self, name, value):
-            if len(self.writes) == 3:
+            if name == SMTP_SECRET:
                 raise MailVaultError("mail vault write failed (Boom)", "Boom")
             super().set(name, value)
 
-    with pytest.raises(MailVaultError, match=r"after 3 of 9 values \(Boom\)") as info:
-        save_mailbox(Failing(), mailbox)
-    assert info.value.kind == "Boom"
-    kept = MemorySecretStore()
-    save_mailbox(kept, MailboxSettings(**{**mailbox.__dict__, "password": None}))
-    assert len(kept.writes) == 7 and "dbr-smtp-password" not in kept.writes
+    store = Failing()
+    with pytest.raises(MailVaultError) as info:
+        save_mailbox(store, MAILBOX)
+    assert str(info.value) == (
+        f"{IMAP_SECRET} saved, {SMTP_SECRET} not saved: mail vault write failed (Boom)"
+    )
+    assert info.value.kind == "Boom" and store.writes == [IMAP_SECRET]
+    with pytest.raises(ValueError, match="password"):
+        save_mailbox(MemorySecretStore(), MailboxSettings(**{**MAILBOX.__dict__, "password": None}))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"smtp_host": "smtp.other.test"},
+        {"smtp_port": 465},
+        {"imap_host": "imap.other.test"},
+        {"imap_port": 143},
+        {"address": "other@example.test"},
+        {"authserv_id": "mx.other.test"},
+    ],
+)
+def test_same_servers_is_false_for_any_change(change):
+    store = MemorySecretStore()
+    save_mailbox(store, MAILBOX)
+    assert not same_servers(MailboxSettings(**{**MAILBOX.__dict__, **change}), read_stored(store))
 
 
 def test_mailbox_settings_hide_the_password():
@@ -306,7 +425,22 @@ def test_cli_inbox_with_an_empty_vault_reads_nothing_and_succeeds(tmp_path, caps
     assert main(_inbox(tmp_path)) == 0
     out = capsys.readouterr().out
     assert "not set up yet" in out and "nothing read" in out
-    assert not any(name.startswith("dbr-smtp-") for name in store.reads)
+    assert store.reads == [IMAP_SECRET]
+
+
+def test_cli_inbox_with_a_bad_document_reads_nothing_and_names_only_the_class(
+    tmp_path, capsys, monkeypatch
+):
+    _clean_env(monkeypatch)
+    store = MemorySecretStore({IMAP_SECRET: f'{{"password": "{PASSWORD}"'})
+    monkeypatch.setattr("dbr.cli.store_for", lambda settings, client_id=None: store)
+    assert main(_inbox(tmp_path)) == 0
+    captured = capsys.readouterr()
+    assert "nothing read" in captured.out
+    assert captured.err.strip() == (
+        f"dbr: mail settings: {IMAP_SECRET} is not valid (JSONDecodeError); treated as not set"
+    )
+    assert PASSWORD not in captured.out + captured.err
 
 
 def test_cli_inbox_reads_the_imap_side_from_the_vault(tmp_path, capsys, monkeypatch):
@@ -340,28 +474,70 @@ def test_cli_inbox_reads_the_imap_side_from_the_vault(tmp_path, capsys, monkeypa
     out = capsys.readouterr().out
     assert seen == {"server": ("imap.example.test", 993), "login": ("removals@example.test", True)}
     assert "sender checks: on" in out and PASSWORD not in out
-    assert set(store.reads) == set(IMAP_SECRETS)
+    assert store.reads == [IMAP_SECRET]
 
 
-def test_cli_run_reads_only_the_smtp_side(tmp_path, capsys, monkeypatch):
+def _run_args(tmp_path):
+    return [
+        "run",
+        "--household",
+        str(EXAMPLE),
+        "--catalog",
+        str(FIXTURES / "catalog.yaml"),
+        "--fixtures",
+        str(FIXTURES / "search"),
+        "--data-dir",
+        str(tmp_path),
+    ]
+
+
+def test_cli_run_with_sending_on_reads_only_the_smtp_side(tmp_path, capsys, monkeypatch):
     _clean_env(monkeypatch)
+    monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
     store = MemorySecretStore(VAULT)
     monkeypatch.setattr("dbr.cli.store_for", lambda settings, client_id=None: store)
-    code = main(
-        [
-            "run",
-            "--household",
-            str(EXAMPLE),
-            "--catalog",
-            str(FIXTURES / "catalog.yaml"),
-            "--fixtures",
-            str(FIXTURES / "search"),
-            "--data-dir",
-            str(tmp_path),
-        ]
-    )
-    assert code == 0 and "sending off" in capsys.readouterr().out
-    assert store.reads and set(store.reads) <= set(SMTP_SECRETS)
+    sent = []
+
+    async def no_send(self, *args, **kwargs):
+        sent.append(1)
+        raise MailError("not in tests")
+
+    monkeypatch.setattr("dbr.mail.smtp.SmtpTransport.send", no_send)
+    assert main(_run_args(tmp_path)) == 0
+    assert store.reads == [SMTP_SECRET]
+
+
+def test_cli_run_with_sending_off_does_not_read_the_vault(tmp_path, capsys, monkeypatch):
+    _clean_env(monkeypatch)
+
+    class Down(MemorySecretStore):
+        def get(self, name):
+            raise MailVaultError("mail vault read failed (ServiceRequestError)", "X")
+
+    opened = []
+
+    def down(settings, client_id=None):
+        opened.append(1)
+        return Down()
+
+    monkeypatch.setattr("dbr.cli.store_for", down)
+    assert main(_run_args(tmp_path)) == 0
+    captured = capsys.readouterr()
+    assert "sending off" in captured.out and opened == []
+    assert captured.err.strip() == "dbr: sending is off: mail settings not read, no email transport"
+
+
+def test_cli_run_with_sending_on_and_the_vault_down_fails(tmp_path, capsys, monkeypatch):
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
+
+    class Down(MemorySecretStore):
+        def get(self, name):
+            raise MailVaultError("mail vault read failed (ServiceRequestError)", "X")
+
+    monkeypatch.setattr("dbr.cli.store_for", lambda settings, client_id=None: Down())
+    assert main(_run_args(tmp_path)) == 1
+    assert "mail vault read failed (ServiceRequestError)" in capsys.readouterr().err
 
 
 def test_cli_vault_failure_is_one_line_with_the_class_only(tmp_path, capsys, monkeypatch):
@@ -514,15 +690,68 @@ async def test_check_failures_name_the_side_and_class_only(fakes):
     assert FakeIMAP.instances[0].calls[-1] == ("logout",)
 
 
-async def test_check_times_out(monkeypatch):
-    import time
+def _wait_idle():
+    import concurrent.futures
 
     import dbr.mail.check as check
 
-    monkeypatch.setattr(check, "check_smtp", lambda mailbox: time.sleep(0.5))
-    monkeypatch.setattr(check, "check_imap", lambda mailbox: None)
-    result = await check_mailbox(MAILBOX, timeout_s=0.05)
-    assert result.smtp == "TimeoutError" and result.imap is None
+    concurrent.futures.wait(list(check._running), timeout=5)
+    for _ in range(100):  # the done callbacks run just after
+        if not check.running():
+            return
+        threading.Event().wait(0.01)
+    raise AssertionError("a check thread is still running")
+
+
+async def test_check_times_out_and_socket_timeouts_never_exceed_it(monkeypatch):
+    import dbr.mail.check as check
+
+    release = threading.Event()
+    seen = []
+
+    def slow(mailbox, timeout_s):
+        seen.append(timeout_s)
+        release.wait(5)
+
+    def quick(mailbox, timeout_s):
+        seen.append(timeout_s)
+
+    monkeypatch.setattr(check, "check_smtp", slow)
+    monkeypatch.setattr(check, "check_imap", quick)
+    try:
+        result = await check_mailbox(MAILBOX, timeout_s=0.05)
+        assert result.smtp == "TimeoutError" and result.imap is None
+        assert seen == [0.05, 0.05]
+    finally:
+        release.set()
+        _wait_idle()
+
+
+async def test_a_new_check_is_refused_while_a_timed_out_one_still_runs(monkeypatch):
+    import dbr.mail.check as check
+
+    release = threading.Event()
+    calls = []
+
+    def slow(mailbox, timeout_s):
+        calls.append("smtp")
+        release.wait(5)
+
+    def quick(mailbox, timeout_s):
+        calls.append("imap")
+
+    monkeypatch.setattr(check, "check_smtp", slow)
+    monkeypatch.setattr(check, "check_imap", quick)
+    try:
+        assert (await check_mailbox(MAILBOX, timeout_s=0.05)).smtp == "TimeoutError"
+        with pytest.raises(CheckBusy, match=BUSY):
+            await check_mailbox(MAILBOX, timeout_s=0.05)
+        assert calls.count("smtp") == 1  # the refused check started nothing
+    finally:
+        release.set()
+        _wait_idle()
+    assert (await check_mailbox(MAILBOX, timeout_s=1)).ok
+    _wait_idle()
 
 
 def test_check_imap_reports_a_refused_inbox(fakes, monkeypatch):
@@ -554,6 +783,10 @@ def test_key_vault_store_signs_in_with_the_managed_identity(monkeypatch):
     monkeypatch.setattr(azure.keyvault.secrets, "SecretClient", Client)
     KeyVaultSecretStore(VAULT_URI, "client-id-test")
     assert made["mi"] == "client-id-test"
-    assert made["client"] == (VAULT_URI, "MI", {"retry_total": 2})
+    assert made["client"] == (
+        VAULT_URI,
+        "MI",
+        {"retry_total": 2, "connection_timeout": 10, "read_timeout": 20},
+    )
     KeyVaultSecretStore(VAULT_URI)
     assert "default" in made  # no client id: az login or the like, never a browser prompt

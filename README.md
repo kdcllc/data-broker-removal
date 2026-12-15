@@ -156,11 +156,14 @@ It prints counts by kind and link status, unverified "removed" replies on their 
 line, whether sender checks are on, and `sending: off|ON`, never addresses or names.
 
 In Azure the mail settings live in the mail Key Vault (`DBR_MAIL_VAULT_URI`): the web UI
-saves them there and each run reads them with the job's managed identity, `dbr run`
-only the SMTP side and `dbr inbox` only the IMAP side and the authserv-id (never the
-SMTP password). Variables win: a side whose host is set (`DBR_SMTP_HOST`,
-`DBR_IMAP_HOST`) comes wholly from the environment. A missing setting means mail is
-not set up: nothing is sent, and the inbox reads nothing.
+saves them there as two JSON secrets, `dbr-mail-smtp` and `dbr-mail-imap`, each
+written whole in one call, and each run reads them with the job's managed identity:
+`dbr run` only `dbr-mail-smtp` and only while sending is on, `dbr inbox` only
+`dbr-mail-imap`. Both jobs share one identity, so that split is kept in code, not by
+Azure (see [docs/DEPLOY.md](docs/DEPLOY.md#mail-settings)). Variables win: a side
+whose host is set (`DBR_SMTP_HOST`, `DBR_IMAP_HOST`) comes wholly from the
+environment. A missing, unparsable or partial secret means that side is not set up:
+nothing is sent, and the inbox reads nothing.
 
 ## Web UI
 
@@ -184,8 +187,10 @@ directory and household file as the job:
   password and, for Other, the SMTP and IMAP servers and the authserv-id. Before
   saving, the page logs in to both servers and leaves (SMTP: TLS, login, QUIT; IMAP:
   login, Inbox read-only, logout), sending and reading nothing; only if both work does
-  it save, to the mail Key Vault on Azure, never to disk. It shows whether each setting
-  is set and when it was saved, never the password. With no mail vault (on your own
+  it save, to the mail Key Vault on Azure, never to disk. It shows whether each side
+  is set and when it was saved, and fills in the form from what is saved, never the
+  password. A blank password keeps the stored one only while the servers and address
+  stay as saved. With no mail vault (on your own
   computer) it lists the variables to set instead.
 
 The UI never sends, searches a broker, opens a link or changes the send gate. URLs use

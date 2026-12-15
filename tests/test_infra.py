@@ -474,28 +474,20 @@ def test_terraform_never_holds_a_secret_value():
     for f in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
         text = f.read_text()
         assert "azurerm_key_vault_secret" not in text, f
-        for name in ("password", "username", "authserv"):
-            assert f"dbr-smtp-{name}" not in text and f"dbr-imap-{name}" not in text, f
+        for name in ("dbr-mail-smtp", "dbr-mail-imap", "password", "authserv"):
+            assert f'"{name}' not in text, f
 
 
 def test_mail_secret_names_are_the_documented_ones():
-    from dbr.mail.vault import ALL_SECRETS
+    from dbr.mail.vault import MAIL_SECRETS
 
-    documented = {
-        "dbr-smtp-host",
-        "dbr-smtp-port",
-        "dbr-smtp-username",
-        "dbr-smtp-password",
-        "dbr-imap-host",
-        "dbr-imap-port",
-        "dbr-imap-username",
-        "dbr-imap-password",
-        "dbr-imap-authserv-id",
-    }
-    assert set(ALL_SECRETS) == documented
+    documented = {"dbr-mail-smtp", "dbr-mail-imap"}
+    assert set(MAIL_SECRETS) == documented
     deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
     for name in documented:
         assert f"`{name}`" in deploy, name
+    for old in ("dbr-smtp-password", "dbr-imap-password", "dbr-imap-authserv-id"):
+        assert old not in deploy, old
 
 
 def test_workflows_pass_the_ready_flags_from_github_variables():

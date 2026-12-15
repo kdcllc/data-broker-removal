@@ -46,8 +46,9 @@ module "web_reads_its_secrets" {
   principal_id         = data.azurerm_user_assigned_identity.web.principal_id
 }
 
-# The mail vault holds only the broker mailbox's settings (dbr-smtp-*, dbr-imap-*),
-# kept apart so the web UI can save them without any right on the main vault.
+# The mail vault holds only the broker mailbox's settings (one JSON secret per side,
+# SMTP and IMAP), kept apart so the web UI can save them without any right on the main
+# vault.
 # Terraform creates the vault and its roles, never a secret: the owner saves the
 # mailbox on the web UI's Mailbox page, so no value is in Terraform state.
 module "mail_key_vault" {

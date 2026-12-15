@@ -1,30 +1,33 @@
 """The mailbox settings in the mail Key Vault: written by the web UI, read by the jobs.
 
 The mail vault (``kv-<org>-dbr-mail-<env>``) holds only the alias mailbox's settings,
-one secret each, named ``dbr-<side>-<setting>``:
+one secret per side, each a JSON document written in one call, so a side is never
+half-saved:
 
-    dbr-smtp-host  dbr-smtp-port  dbr-smtp-username  dbr-smtp-password
-    dbr-imap-host  dbr-imap-port  dbr-imap-username  dbr-imap-password
-    dbr-imap-authserv-id
+    dbr-mail-smtp  {"host", "port", "username", "password"}
+    dbr-mail-imap  {"host", "port", "username", "password", "authserv_id"}
 
 The web UI's identity may write them (Key Vault Secrets Officer on this vault only);
 the jobs' identity may read them (Key Vault Secrets User). Terraform creates the vault
 and the roles, never a secret, so no value is ever in Terraform state.
 
-At run time ``load_mail_settings`` reads one side: ``dbr run`` the SMTP side, ``dbr
-inbox`` the IMAP side and the authserv-id. The inbox job reads untrusted mail, so it
-never asks for ``dbr-smtp-password`` (or any SMTP value). Environment variables win: a
-side whose host is set in the environment (``DBR_SMTP_HOST`` or ``DBR_IMAP_HOST``) is
-taken from the environment as a whole, never mixed with vault values, so a password is
-never sent to a host it was not saved with. A missing secret means that setting is not
-set, the same as an empty variable; with no host or password there is no transport.
+At run time ``load_mail_settings`` reads one side: ``dbr run`` the SMTP document (only
+while sending is on), ``dbr inbox`` the IMAP document. The inbox job reads untrusted
+mail, so it never asks for ``dbr-mail-smtp``. Both jobs share one identity, which may
+read the whole vault, so this split is kept in code only (and tested). Environment
+variables win: a side whose host is set in the environment (``DBR_SMTP_HOST`` or
+``DBR_IMAP_HOST``) is taken from the environment as a whole, never mixed with vault
+values, so a password is never sent to a host it was not saved with.
 
-Errors name the secret or the error's class, never a value.
+A document is checked on read with the validators ``dbr.config`` uses for the
+variables. A missing, unparsable or partial document means that side is not set up:
+no transport. Errors name the secret or the error's class, never a value.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -36,36 +39,72 @@ if TYPE_CHECKING:
     from dbr.config import Settings
 
 Side = Literal["smtp", "imap"]
-SMTP_SETTINGS = ("host", "port", "username", "password")
-IMAP_SETTINGS = ("host", "port", "username", "password", "authserv_id")
 DEFAULT_PORTS = {"smtp": 587, "imap": 993}
 
 
-def secret_name(side: Side, setting: str) -> str:
-    """The Key Vault secret name of one setting, e.g. ``dbr-imap-authserv-id``. Built
-    from the setting's name, so the code holds no literal that reads as a password."""
-    return f"dbr-{side}-{setting.replace('_', '-')}"
+def secret_name(side: Side) -> str:
+    """The Key Vault secret that holds one side's settings: ``dbr-mail-smtp`` or
+    ``dbr-mail-imap``."""
+    return f"dbr-mail-{side}"
 
 
-SMTP_SECRETS = tuple(secret_name("smtp", s) for s in SMTP_SETTINGS)
-IMAP_SECRETS = tuple(secret_name("imap", s) for s in IMAP_SETTINGS)
-ALL_SECRETS = SMTP_SECRETS + IMAP_SECRETS
-PASSWORD_SECRETS = (secret_name("smtp", "password"), secret_name("imap", "password"))
+SMTP_SECRET = secret_name("smtp")
+IMAP_SECRET = secret_name("imap")
+# Written in this order: IMAP, then SMTP.
+MAIL_SECRETS = (IMAP_SECRET, SMTP_SECRET)
+# Shown when Key Vault still holds a deleted copy of the secret after a recovery try.
+DELETED_HINT = "a deleted copy of this setting is still held by Key Vault; try again in a minute"
 
 
 class MailVaultError(Exception):
     """Reading or writing the mail vault failed. The message names the step and the
-    error's class (``kind``), never a value or the service's own text."""
+    error's class (``kind``), never a value or the service's own text. ``hint`` is fixed
+    advice of ours for the owner, when there is any."""
 
-    def __init__(self, message: str, kind: str = "") -> None:
+    def __init__(self, message: str, kind: str = "", hint: str | None = None) -> None:
         super().__init__(message)
         self.kind = kind or type(self).__name__
+        self.hint = hint
+
+
+class MailSettingsInvalid(Exception):
+    """A stored document is not valid JSON or misses a setting. The message names the
+    secret and the error's class only, never its content."""
+
+    def __init__(self, secret: str, kind: str) -> None:
+        super().__init__(f"{secret} is not valid ({kind}); treated as not set")
+        self.secret = secret
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class SideSettings:
+    """One side's stored settings, checked. ``authserv_id`` is for IMAP only."""
+
+    host: str
+    port: int
+    username: str
+    password: str = field(repr=False)
+    authserv_id: str | None = None
+
+
+@dataclass(frozen=True)
+class StoredMailbox:
+    """What the mail vault holds now: each side, or None when it is not set (or not
+    valid; ``problems`` then names the secret and the error's class)."""
+
+    smtp: SideSettings | None
+    imap: SideSettings | None
+    problems: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class MailboxSettings:
     """One mailbox, as the Mailbox page saves it: the address is the SMTP and the IMAP
-    login. ``password`` None keeps the stored one."""
+    login. ``password`` None keeps the stored one (the web UI fills it in before the
+    check and the save). ``imap_password`` is the IMAP side's password where it differs
+    from ``password`` (a kept password whose two stored copies differ); None means the
+    same."""
 
     smtp_host: str
     smtp_port: int
@@ -74,6 +113,11 @@ class MailboxSettings:
     address: str
     password: str | None = field(repr=False)
     authserv_id: str
+    imap_password: str | None = field(default=None, repr=False)
+
+    @property
+    def imap_login_password(self) -> str | None:
+        return self.imap_password or self.password
 
 
 class SecretStore(Protocol):
@@ -119,6 +163,9 @@ class MemorySecretStore:
         return {n: self._updated.get(n) if self._values.get(n) else None for n in names}
 
 
+_CONFLICT = "conflict"
+
+
 class KeyVaultSecretStore:
     """The mail Key Vault, through the official SDK (needs the ``azure`` extra).
 
@@ -136,8 +183,14 @@ class KeyVaultSecretStore:
             else DefaultAzureCredential(exclude_interactive_browser_credential=True)
         )
         self.vault_uri = vault_uri
-        # Few retries: a page waits on these calls.
-        self._client = SecretClient(vault_url=vault_uri, credential=credential, retry_total=2)
+        # Few retries and short timeouts: a page waits on these calls.
+        self._client = SecretClient(
+            vault_url=vault_uri,
+            credential=credential,
+            retry_total=2,
+            connection_timeout=10,
+            read_timeout=20,
+        )
 
     def __repr__(self) -> str:
         return f"KeyVaultSecretStore(vault_uri={self.vault_uri!r})"
@@ -158,12 +211,42 @@ class KeyVaultSecretStore:
             raise MailVaultError(f"mail vault {step} failed ({failure})", failure)
         return result
 
+    def _try_set(self, name: str, value: str) -> str | None:
+        """None when the write worked, ``_CONFLICT`` on a 409 (a deleted secret of this
+        name is still held for recovery), else the error's class name."""
+        from azure.core.exceptions import HttpResponseError, ResourceExistsError
+
+        try:
+            self._client.set_secret(name, value, content_type="application/json")
+        except ResourceExistsError:
+            return _CONFLICT
+        except HttpResponseError as exc:
+            return _CONFLICT if exc.status_code == 409 else type(exc).__name__
+        except Exception as exc:  # noqa: BLE001 - only the class is kept
+            return type(exc).__name__
+        return None
+
     def get(self, name: str) -> str | None:
         secret = self._call("read", self._client.get_secret, name)
         return (secret.value or None) if secret is not None else None
 
     def set(self, name: str, value: str) -> None:
-        self._call("write", self._client.set_secret, name, value, content_type="text/plain")
+        failure = self._try_set(name, value)
+        if failure == _CONFLICT:
+            # Purge protection keeps a deleted secret recoverable, and its name cannot be
+            # set until it is recovered (Key Vault Secrets Officer may recover).
+            recovered = True
+            try:
+                self._client.begin_recover_deleted_secret(name).wait()
+            except Exception:  # noqa: BLE001 - only whether it worked matters
+                recovered = False
+            failure = self._try_set(name, value) if recovered else _CONFLICT
+        if failure == _CONFLICT:
+            raise MailVaultError(
+                f"mail vault write failed ({DELETED_HINT})", "ResourceExistsError", DELETED_HINT
+            )
+        if failure is not None:
+            raise MailVaultError(f"mail vault write failed ({failure})", failure)
 
     def status(self, names: Iterable[str]) -> dict[str, datetime | None]:
         wanted = list(names)
@@ -186,67 +269,168 @@ def store_for(settings: Settings, client_id: str | None = None) -> SecretStore |
     return KeyVaultSecretStore(settings.mail_vault_uri, client_id)
 
 
-def load_mail_settings(
-    settings: Settings, side: Side, open_store: Callable[[], SecretStore | None]
-) -> tuple[Settings, str]:
-    """``settings`` with one side's mailbox settings filled in from the mail vault.
+def _required_text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise KeyError(name)
+    if any(c in value for c in "\r\n\x00"):
+        raise ValueError(f"{name} must be one line")
+    return value
 
-    Returns the settings and where that side came from: ``env`` (its host is set in the
-    environment, which wins; the vault is not opened), ``vault``, or ``none`` (no vault:
-    ``open_store`` gave None). Only that side's secrets are read. Raises MailVaultError
-    when the vault cannot be read and ValueError (naming the secret, never its value)
-    for a malformed port, host or authserv-id."""
-    host = settings.smtp_host if side == "smtp" else settings.imap_host
-    if host:
-        return settings, "env"
-    store = open_store()
-    if store is None:
-        return settings, "none"
-    names = SMTP_SETTINGS if side == "smtp" else IMAP_SETTINGS
-    raw = {s: store.get(secret_name(side, s)) for s in names}
-    values: dict[str, Any] = {
-        f"{side}_host": host_name(raw["host"], secret_name(side, "host")),
-        f"{side}_port": port_number(raw["port"], DEFAULT_PORTS[side], secret_name(side, "port")),
-        f"{side}_username": (raw["username"] or "").strip() or None,
-        f"{side}_password": raw["password"] or None,
+
+def parse_side(side: Side, text: str | None) -> SideSettings | None:
+    """One side's document, checked with the validators ``dbr.config`` uses. None when
+    the secret is not set; raises MailSettingsInvalid (the secret's name and the error's
+    class, never the content) when it is not valid JSON or a setting is missing."""
+    if text is None:
+        return None
+    secret = secret_name(side)
+    failure: str | None = None
+    parsed: SideSettings | None = None
+    try:
+        doc = json.loads(text)
+        if not isinstance(doc, dict):
+            raise TypeError(secret)
+        host = host_name(_required_text(doc.get("host"), "host"), f"{secret}.host")
+        port = doc.get("port")
+        if isinstance(port, bool) or not isinstance(port, int | str) or port == "":
+            raise KeyError("port")
+        checked_port = port_number(str(port), DEFAULT_PORTS[side], f"{secret}.port")
+        server_id = None
+        if side == "imap":
+            server_id = authserv_id(
+                _required_text(doc.get("authserv_id"), "authserv_id"), f"{secret}.authserv_id"
+            )
+        if host is None or (side == "imap" and server_id is None):
+            raise KeyError("host")
+        parsed = SideSettings(
+            host=host,
+            port=checked_port,
+            username=_required_text(doc.get("username"), "username").strip(),
+            password=_required_text(doc.get("password"), "password"),
+            authserv_id=server_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - only the class is kept
+        failure = type(exc).__name__
+    if failure is not None:
+        # Raised outside the handler: a JSON error carries the document as context.
+        raise MailSettingsInvalid(secret, failure)
+    return parsed
+
+
+def side_document(side: Side, mailbox: MailboxSettings) -> str:
+    """One side's JSON document, ready for ``set``. The mailbox must carry its
+    password."""
+    password = mailbox.password if side == "smtp" else mailbox.imap_login_password
+    if not password:
+        raise ValueError("saving needs the password")
+    doc: dict[str, Any] = {
+        "host": mailbox.smtp_host if side == "smtp" else mailbox.imap_host,
+        "port": mailbox.smtp_port if side == "smtp" else mailbox.imap_port,
+        "username": mailbox.address,
+        "password": password,
     }
     if side == "imap":
-        values["imap_authserv_id"] = authserv_id(
-            raw["authserv_id"], secret_name("imap", "authserv_id")
-        )
-    return dataclasses.replace(settings, **values), "vault"
+        doc["authserv_id"] = mailbox.authserv_id
+    return json.dumps(doc)
+
+
+def read_stored(store: SecretStore) -> StoredMailbox:
+    """Both sides as stored, for the web UI (the form's defaults and a kept password).
+    Raises MailVaultError when the vault cannot be read; a side that is not valid is
+    None, with the problem named in ``problems``."""
+    sides: dict[str, SideSettings | None] = {}
+    problems: list[str] = []
+    for side in ("smtp", "imap"):
+        try:
+            sides[side] = parse_side(side, store.get(secret_name(side)))
+        except MailSettingsInvalid as exc:
+            sides[side] = None
+            problems.append(str(exc))
+    return StoredMailbox(smtp=sides["smtp"], imap=sides["imap"], problems=tuple(problems))
+
+
+def load_mail_settings(
+    settings: Settings, side: Side, open_store: Callable[[], SecretStore | None]
+) -> tuple[Settings, str, str | None]:
+    """``settings`` with one side's mailbox settings filled in from the mail vault.
+
+    Returns the settings, where that side came from and a problem, if any. The source
+    is ``env`` (its host is set in the environment, which wins; the vault is not
+    opened), ``vault``, or ``none`` (no vault: ``open_store`` gave None). Only that
+    side's secret is read. A document that is not valid leaves the side unset (no
+    transport) and the problem names the secret and the error's class. Raises
+    MailVaultError when the vault cannot be read."""
+    host = settings.smtp_host if side == "smtp" else settings.imap_host
+    if host:
+        return settings, "env", None
+    store = open_store()
+    if store is None:
+        return settings, "none", None
+    problem: str | None = None
+    try:
+        stored = parse_side(side, store.get(secret_name(side)))
+    except MailSettingsInvalid as exc:
+        stored, problem = None, str(exc)
+    if stored is None:
+        # Not set up: the side is cleared, so nothing from the environment (such as the
+        # SMTP password, which the IMAP login falls back to) stands in for it.
+        cleared: dict[str, Any] = {
+            f"{side}_host": None,
+            f"{side}_username": None,
+            f"{side}_password": None,
+        }
+        if side == "imap":
+            cleared["imap_authserv_id"] = None
+        return dataclasses.replace(settings, **cleared), "vault", problem
+    values: dict[str, Any] = {
+        f"{side}_host": stored.host,
+        f"{side}_port": stored.port,
+        f"{side}_username": stored.username,
+        f"{side}_password": stored.password,
+    }
+    if side == "imap":
+        values["imap_authserv_id"] = stored.authserv_id
+    return dataclasses.replace(settings, **values), "vault", None
+
+
+def same_servers(mailbox: MailboxSettings, stored: StoredMailbox) -> bool:
+    """Whether the form's servers, ports, address and authserv-id are exactly what is
+    stored on both sides: only then may a blank password keep the stored one."""
+    smtp, imap = stored.smtp, stored.imap
+    if smtp is None or imap is None:
+        return False
+    return (
+        (smtp.host, smtp.port, smtp.username)
+        == (mailbox.smtp_host, mailbox.smtp_port, mailbox.address)
+        and (imap.host, imap.port, imap.username)
+        == (mailbox.imap_host, mailbox.imap_port, mailbox.address)
+        and imap.authserv_id == mailbox.authserv_id
+    )
 
 
 def save_mailbox(store: SecretStore, mailbox: MailboxSettings) -> None:
-    """Write the mailbox's settings: everything but the passwords first, then the
-    password to both sides (unless ``mailbox.password`` is None, which keeps it).
+    """Write both sides, each as one document in one call: IMAP first, then SMTP. A
+    side is never half-saved. The mailbox must carry its password (a kept one too).
 
-    Raises MailVaultError naming how far it got; the class of the error only."""
-    values = {
-        secret_name("smtp", "host"): mailbox.smtp_host,
-        secret_name("smtp", "port"): str(mailbox.smtp_port),
-        secret_name("smtp", "username"): mailbox.address,
-        secret_name("imap", "host"): mailbox.imap_host,
-        secret_name("imap", "port"): str(mailbox.imap_port),
-        secret_name("imap", "username"): mailbox.address,
-        secret_name("imap", "authserv_id"): mailbox.authserv_id,
-    }
-    if mailbox.password is not None:
-        for name in PASSWORD_SECRETS:
-            values[name] = mailbox.password
-    done = 0
-    failure: str | None = None
-    for name, value in values.items():
+    Raises MailVaultError naming which side was saved; the class of the error only."""
+    documents = [(name, side_document(side, mailbox)) for side, name in _ORDER]
+    saved: list[str] = []
+    failure: MailVaultError | None = None
+    for name, value in documents:
         try:
             store.set(name, value)
         except MailVaultError as exc:
-            failure = exc.kind
+            failure = exc
             break
         except Exception as exc:  # noqa: BLE001 - only the class is kept
-            failure = type(exc).__name__
+            kind = type(exc).__name__
+            failure = MailVaultError(f"mail vault write failed ({kind})", kind)
             break
-        done += 1
+        saved.append(name)
     if failure is not None:
-        raise MailVaultError(
-            f"saving stopped after {done} of {len(values)} values ({failure})", failure
-        )
+        unsaved = ", ".join(name for name, _ in documents if name not in saved)
+        done = f"{', '.join(saved)} saved, {unsaved} not saved" if saved else "nothing saved"
+        raise MailVaultError(f"{done}: {failure}", failure.kind, failure.hint)
+
+
+_ORDER: tuple[tuple[Side, str], ...] = (("imap", IMAP_SECRET), ("smtp", SMTP_SECRET))

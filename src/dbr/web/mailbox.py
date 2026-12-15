@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dbr.config import authserv_id, host_name, port_number
-from dbr.mail.vault import MailboxSettings
+from dbr.mail.vault import MailboxSettings, StoredMailbox
 from dbr.web.family import plain_address
 
 PROVIDERS = ("gmail", "other")
@@ -57,6 +57,30 @@ class MailboxForm:
     authserv_id: str = ""
     use_as_reply: bool = True
     errors: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_stored(cls, stored: StoredMailbox) -> MailboxForm:
+        """The form as saved: provider, address, servers, ports and authserv-id. Never
+        the password. Empty (Gmail, blank) when nothing valid is stored."""
+        smtp, imap = stored.smtp, stored.imap
+        if smtp is None and imap is None:
+            return cls()
+        form = cls(provider="other", address=(imap or smtp).username)  # type: ignore[union-attr]
+        if smtp is not None:
+            form.smtp_host, form.smtp_port = smtp.host, str(smtp.port)
+        if imap is not None:
+            form.imap_host, form.imap_port = imap.host, str(imap.port)
+            form.authserv_id = imap.authserv_id or ""
+        shown = {
+            "smtp_host": form.smtp_host,
+            "smtp_port": form.smtp_port,
+            "imap_host": form.imap_host,
+            "imap_port": form.imap_port,
+            "authserv_id": form.authserv_id,
+        }
+        if shown == {k: str(v) for k, v in GMAIL.items()}:
+            form.provider = "gmail"
+        return form
 
     @classmethod
     def from_post(cls, form: Any) -> tuple[MailboxForm, str]:

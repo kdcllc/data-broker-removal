@@ -179,32 +179,53 @@ TLS on 465, with certificate checks) and quits, and logs in to the IMAP server, 
 the Inbox read-only and logs out. Nothing is sent and no mail is read. Only if both
 logins work does it save, and then only to the mail Key Vault
 `kv-kdcllc-dbr-mail-prod`, never to disk. A failed check shows which side failed and
-the error's type, never the server's text. The page then shows, for each setting,
-whether it is set and when it was last saved; it never shows the password again.
-Leave the password empty to keep the stored one.
+the error's type, never the server's text. Only one check runs at a time; while one
+(or a thread of one that timed out) is still running, the page says so and checks
+nothing. The page shows, for each side, whether it is set and when it was last saved,
+and fills in the form (provider, address, servers, ports, authserv-id) from what is
+saved; it never shows the password. Leave the password empty to keep the stored one,
+but only while the servers, ports, address and authserv-id stay exactly as saved: if
+any of them changes, the page asks for the password again and checks and saves
+nothing, so a stored password is never sent to a new server.
 
-The mail vault holds nine secrets, one per setting:
+The mail vault holds two secrets, one per side, each a JSON document written in one
+call (IMAP first, then SMTP), so a side is never half-saved:
 
 | Secret | Value |
 | --- | --- |
-| `dbr-smtp-host`, `dbr-smtp-port` | the SMTP server (587 or 465) |
-| `dbr-smtp-username`, `dbr-smtp-password` | the mailbox address and its app password |
-| `dbr-imap-host`, `dbr-imap-port` | the IMAP server (993) |
-| `dbr-imap-username`, `dbr-imap-password` | the same address and app password |
-| `dbr-imap-authserv-id` | the authserv-id of the provider's receiving server (see below) |
+| `dbr-mail-smtp` | `host`, `port` (587 or 465), `username` (the mailbox address), `password` (its app password) |
+| `dbr-mail-imap` | `host`, `port` (993), `username`, `password` and `authserv_id`, the authserv-id of the provider's receiving server (see below) |
+
+A save that keeps the password writes both documents again with the stored
+password. Each run checks the document it reads with the same rules as the
+environment variables; a missing, unparsable or partial document means that side is
+not set up (no transport), and the run names the secret and the error's type, never
+its content. If Key Vault still holds a deleted copy of a secret (purge protection
+keeps one for the soft-delete period), the page recovers it and saves again; if that
+does not work yet, it says to try again in a minute.
 
 The web UI's identity has Key Vault Secrets Officer on this vault only, so it can save
-them without any right on the main vault; the jobs' identity has Key Vault Secrets
-User on it. Terraform creates the vault and the two roles and never a secret, so no
-mail value is in Terraform state, a workflow, the image or the repo.
+them (and recover a deleted one) without any right on the main vault; the jobs'
+identity has Key Vault Secrets User on it. Terraform creates the vault and the two
+roles and never a secret, so no mail value is in Terraform state, a workflow, the image
+or the repo.
 
 Each job run reads the settings from the vault with the job's managed identity
 (`DBR_MAIL_VAULT_URI` tells it where), so a saved mailbox is used by the next run: no
 Terraform apply and no GitHub variable is needed. The main job (`dbr run`) reads only
-the SMTP settings; the inbox job (`dbr inbox`) reads only the IMAP settings and the
-authserv-id, never the SMTP password, because it reads untrusted mail. Until a mailbox
-is saved, the job sends nothing and the inbox job reads nothing and exits cleanly.
-Sending still needs the send gate, which stays off.
+`dbr-mail-smtp`, and only while sending is on: with sending off it does not open the
+mail vault at all, so a vault it cannot read does not stop the run. The inbox job
+(`dbr inbox`) reads only `dbr-mail-imap`, never the SMTP document. Until a mailbox is
+saved, the job sends nothing and the inbox job reads nothing and exits cleanly. Sending
+still needs the send gate, which stays off.
+
+**What the split does not do.** Both jobs run as one identity, which holds Key Vault
+Secrets User on the whole mail vault, so the inbox job's identity could read
+`dbr-mail-smtp` too. The inbox job does not ask for it, but that is kept in code only
+(`dbr.mail.vault.load_mail_settings`, tested), not by Azure. And with Gmail the same
+app password is used on both sides, so the IMAP document holds the very password that
+sends mail anyway. The split keeps the inbox code from handling the SMTP settings; it
+is not a security boundary.
 
 Start the inbox job by hand when you want the replies read:
 
@@ -272,8 +293,8 @@ broker reply that Gmail puts in Spam isn't read; look in Spam now and then and m
 broker mail as not spam. And a new account that sends many similar mails at once can
 be held by Google, so the first sends should go out a few at a time.
 
-`dbr-imap-authserv-id` is not really a secret, but it is kept in the mail vault with
-the rest so one place holds the mailbox settings. It is the authserv-id the mailbox
+The authserv-id (`authserv_id` in `dbr-mail-imap`) is not really a secret, but it is
+kept in the mail vault with the rest so one place holds the mailbox settings. It is the authserv-id the mailbox
 provider's receiving server puts
 first in its `Authentication-Results` header (look at the raw source of any received
 mail). The inbox trusts SPF, DKIM and DMARC verdicts only from that server, and only

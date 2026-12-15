@@ -780,7 +780,9 @@ def test_the_connection_check_only_logs_in_and_the_vault_holds_no_mail_code():
     assert set(_imports(check)) <= {
         "__future__",
         "asyncio",
+        "concurrent.futures",
         "dataclasses",
+        "threading",
         "dbr.mail.imap",
         "dbr.mail.smtp",
         "dbr.mail.vault",

@@ -142,11 +142,12 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
 def _with_mail(settings: Settings, side: Side) -> tuple[Settings | None, str, int]:
     """One side of the mailbox settings, from the environment or the mail Key Vault.
 
-    ``dbr run`` asks for ``smtp`` and ``dbr inbox`` for ``imap``: the inbox reads
-    untrusted mail, so it never fetches the SMTP password. Returns (settings, source,
-    0), or (None, "", exit code) after printing why."""
+    ``dbr run`` asks for ``smtp`` (only while sending is on) and ``dbr inbox`` for
+    ``imap``: the inbox reads untrusted mail, so it never fetches the SMTP document.
+    Returns (settings, source, 0), or (None, "", exit code) after printing why. A
+    stored document that is not valid leaves the side unset, with a one-line note."""
     try:
-        loaded, source = load_mail_settings(
+        loaded, source, problem = load_mail_settings(
             settings, side, lambda: store_for(settings, os.environ.get("AZURE_CLIENT_ID"))
         )
     except ImportError as exc:
@@ -159,10 +160,9 @@ def _with_mail(settings: Settings, side: Side) -> tuple[Settings | None, str, in
     except MailVaultError as exc:
         print(f"dbr: {exc}", file=sys.stderr)
         return None, "", 1
-    except ValueError as exc:
-        # The message names the secret, never its value.
-        print(f"dbr: mail settings: {str(exc).splitlines()[0]}", file=sys.stderr)
-        return None, "", 2
+    if problem:
+        # Names the secret and the error's class, never the content.
+        print(f"dbr: mail settings: {problem}", file=sys.stderr)
     return loaded, source, 0
 
 
@@ -235,10 +235,14 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     except (OSError, ValueError) as exc:
         print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
         return 2
-    loaded, _, code = await asyncio.to_thread(_with_mail, settings, "smtp")
-    if loaded is None:
-        return code
-    settings = loaded
+    if settings.sending_enabled:
+        # The SMTP settings are needed only to send: read them only with the gate on.
+        loaded, _, code = await asyncio.to_thread(_with_mail, settings, "smtp")
+        if loaded is None:
+            return code
+        settings = loaded
+    elif settings.mail_vault_uri and not settings.smtp_host:
+        print("dbr: sending is off: mail settings not read, no email transport", file=sys.stderr)
     data_dir = args.data_dir or settings.data_dir
     evidence = EvidenceLog(data_dir, household.id)
     match_agent, extract_agent = _agents(settings)

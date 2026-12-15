@@ -3,6 +3,7 @@ in-memory secret store and a fake connection check; no mail server or vault is r
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import shutil
@@ -14,8 +15,14 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from dbr.config import Settings  # noqa: E402
-from dbr.mail.check import CheckResult  # noqa: E402
-from dbr.mail.vault import ALL_SECRETS, MemorySecretStore, secret_name  # noqa: E402
+from dbr.mail.check import BUSY, CheckBusy, CheckResult  # noqa: E402
+from dbr.mail.vault import (  # noqa: E402
+    IMAP_SECRET,
+    MAIL_SECRETS,
+    SMTP_SECRET,
+    MemorySecretStore,
+    secret_name,
+)
 from dbr.profiles import load_household  # noqa: E402
 from dbr.web.app import create_app  # noqa: E402
 from dbr.web.settings import AuthMode, WebSettings  # noqa: E402
@@ -41,12 +48,15 @@ def data_dir(tmp_path):
 class FakeCheck:
     """Stands in for dbr.mail.check.check_mailbox: records what it was asked to check."""
 
-    def __init__(self, smtp: str | None = None, imap: str | None = None) -> None:
+    def __init__(self, smtp: str | None = None, imap: str | None = None, busy=False) -> None:
         self.result = CheckResult(smtp=smtp, imap=imap)
+        self.busy = busy
         self.calls: list = []
 
     async def __call__(self, mailbox):
         self.calls.append(mailbox)
+        if self.busy:
+            raise CheckBusy()
         return self.result
 
 
@@ -191,31 +201,85 @@ def _mailbox_form(c, **change) -> dict[str, str]:
 
 
 EXPECTED_GMAIL = {
-    "dbr-smtp-host": "smtp.gmail.com",
-    "dbr-smtp-port": "587",
-    "dbr-smtp-username": GMAIL_ADDRESS,
-    "dbr-smtp-password": PASSWORD,
-    "dbr-imap-host": "imap.gmail.com",
-    "dbr-imap-port": "993",
-    "dbr-imap-username": GMAIL_ADDRESS,
-    "dbr-imap-password": PASSWORD,
-    "dbr-imap-authserv-id": "mx.google.com",
+    SMTP_SECRET: {
+        "host": "smtp.gmail.com",
+        "port": 587,
+        "username": GMAIL_ADDRESS,
+        "password": PASSWORD,
+    },
+    IMAP_SECRET: {
+        "host": "imap.gmail.com",
+        "port": 993,
+        "username": GMAIL_ADDRESS,
+        "password": PASSWORD,
+        "authserv_id": "mx.google.com",
+    },
 }
 
 
-def test_mailbox_page_shows_status_never_values(data_dir):
-    store = MemorySecretStore({"dbr-smtp-password": PASSWORD, "dbr-smtp-host": "smtp.gmail.com"})
+def _stored(docs=None) -> MemorySecretStore:
+    return MemorySecretStore({k: json.dumps(v) for k, v in (docs or EXPECTED_GMAIL).items()})
+
+
+def _doc(store, name):
+    return json.loads(store.get(name))
+
+
+def test_mailbox_page_shows_status_per_side_never_a_password(data_dir):
+    store = MemorySecretStore({SMTP_SECRET: json.dumps(EXPECTED_GMAIL[SMTP_SECRET])})
     c = _client(data_dir, store)
     page = c.get("/settings/mailbox").text
     assert PASSWORD not in page and "smtp.gmail.com" in page  # the Gmail preset's label
-    rows = dict(re.findall(r"<code>(dbr-[a-z-]+)</code></th>\s*<td>(.*?)</td>", page))
-    assert set(rows) == set(ALL_SECRETS)
-    assert rows["dbr-smtp-password"] == "set" and "not set" in rows["dbr-imap-password"]
+    rows = dict(re.findall(r"<code>(dbr-[a-z-]+)</code></td>\s*<td>(.*?)</td>", page))
+    assert set(rows) == set(MAIL_SECRETS)
+    assert rows[SMTP_SECRET] == "set" and "not set" in rows[IMAP_SECRET]
     assert 'type="password" value="" autocomplete="new-password"' in page
-    assert store.reads == []  # status reads metadata only
 
 
-def test_gmail_preset_checks_then_writes_exactly_the_expected_secrets(data_dir):
+def test_the_form_is_filled_in_from_the_stored_settings(data_dir):
+    other = {
+        SMTP_SECRET: {
+            "host": "smtp.example.test",
+            "port": 465,
+            "username": "alias@mail.example.test",
+            "password": PASSWORD,
+        },
+        IMAP_SECRET: {
+            "host": "imap.example.test",
+            "port": 993,
+            "username": "alias@mail.example.test",
+            "password": PASSWORD,
+            "authserv_id": "mx.example.test",
+        },
+    }
+    page = _client(data_dir, _stored(other)).get("/settings/mailbox").text
+    assert PASSWORD not in page
+    assert re.search(r'value="other" checked', page) and not re.search(
+        r'value="gmail" checked', page
+    )
+    for name, value in (
+        ("address", "alias@mail.example.test"),
+        ("smtp_host", "smtp.example.test"),
+        ("smtp_port", "465"),
+        ("imap_host", "imap.example.test"),
+        ("imap_port", "993"),
+        ("authserv_id", "mx.example.test"),
+    ):
+        assert re.search(rf'name="{name}"[^>]*value="{re.escape(value)}"', page), name
+    gmail = _client(data_dir, _stored()).get("/settings/mailbox").text
+    assert re.search(r'value="gmail" checked', gmail)
+    assert re.search(rf'name="address"[^>]*value="{GMAIL_ADDRESS}"', gmail)
+
+
+def test_a_bad_stored_document_is_named_by_class_and_not_shown(data_dir):
+    store = MemorySecretStore({SMTP_SECRET: f'{{"password": "{PASSWORD}"', IMAP_SECRET: "[]"})
+    page = _client(data_dir, store).get("/settings/mailbox").text
+    assert f"{SMTP_SECRET} is not valid (JSONDecodeError)" in page
+    assert f"{IMAP_SECRET} is not valid (TypeError)" in page
+    assert PASSWORD not in page
+
+
+def test_gmail_preset_checks_then_writes_one_document_per_side(data_dir):
     store, check = MemorySecretStore(), FakeCheck()
     c = _client(data_dir, store, check)
     r = c.post("/settings/mailbox", data=_mailbox_form(c), follow_redirects=False)
@@ -225,10 +289,9 @@ def test_gmail_preset_checks_then_writes_exactly_the_expected_secrets(data_dir):
     assert (checked.smtp_host, checked.smtp_port) == ("smtp.gmail.com", 587)
     assert (checked.imap_host, checked.imap_port) == ("imap.gmail.com", 993)
     assert checked.address == GMAIL_ADDRESS and checked.password == PASSWORD
-    assert sorted(store.writes) == sorted(EXPECTED_GMAIL)
-    assert {n: store.get(n) for n in EXPECTED_GMAIL} == EXPECTED_GMAIL
-    # Passwords are written last, so a stop part-way leaves the old login working.
-    assert set(store.writes[-2:]) == {"dbr-smtp-password", "dbr-imap-password"}
+    # One write per side, IMAP first: each side is saved whole or not at all.
+    assert store.writes == [IMAP_SECRET, SMTP_SECRET]
+    assert {n: _doc(store, n) for n in EXPECTED_GMAIL} == EXPECTED_GMAIL
     assert load_household(data_dir / "household.yaml").contact_email == GMAIL_ADDRESS
     saved = c.get("/settings/mailbox?saved=1").text
     assert "Saved to the mail Key Vault" in saved and PASSWORD not in saved
@@ -238,7 +301,8 @@ def test_gmail_app_password_spaces_are_removed(data_dir):
     store = MemorySecretStore()
     c = _client(data_dir, store)
     c.post("/settings/mailbox", data=_mailbox_form(c, password="abcd efgh ijkl mnop"))
-    assert store.get("dbr-smtp-password") == "abcdefghijklmnop"
+    assert _doc(store, SMTP_SECRET)["password"] == "abcdefghijklmnop"
+    assert _doc(store, IMAP_SECRET)["password"] == "abcdefghijklmnop"
 
 
 def test_reply_address_is_left_alone_when_unticked(data_dir):
@@ -267,8 +331,8 @@ def test_other_provider_uses_the_typed_servers(data_dir):
     )
     assert c.post("/settings/mailbox", data=form, follow_redirects=False).status_code == 303
     assert check.calls[0].smtp_host == "smtp.example.test"
-    assert store.get("dbr-smtp-port") == "465" and store.get("dbr-imap-port") == "993"
-    assert store.get("dbr-imap-authserv-id") == "mx.example.test"
+    assert _doc(store, SMTP_SECRET)["port"] == 465 and _doc(store, IMAP_SECRET)["port"] == 993
+    assert _doc(store, IMAP_SECRET)["authserv_id"] == "mx.example.test"
 
 
 @pytest.mark.parametrize(
@@ -327,14 +391,102 @@ def test_a_failed_check_saves_nothing_and_shows_only_the_class_name(data_dir):
 
 
 def test_blank_password_keeps_the_stored_one_and_checks_with_it(data_dir):
-    store = MemorySecretStore(dict(EXPECTED_GMAIL))
+    store = _stored()
     check = FakeCheck()
     c = _client(data_dir, store, check)
     r = c.post("/settings/mailbox", data=_mailbox_form(c, password=""), follow_redirects=False)
     assert r.status_code == 303
     assert check.calls[0].password == PASSWORD  # the stored one, for the check only
-    assert "dbr-smtp-password" not in store.writes and "dbr-imap-password" not in store.writes
-    assert store.get("dbr-imap-password") == PASSWORD
+    assert check.calls[0].imap_login_password == PASSWORD
+    # Both documents are written again, whole, with the stored password.
+    assert store.writes == [IMAP_SECRET, SMTP_SECRET]
+    assert {n: _doc(store, n) for n in EXPECTED_GMAIL} == EXPECTED_GMAIL
+
+
+def test_blank_password_keeps_two_different_stored_passwords(data_dir):
+    docs = {**EXPECTED_GMAIL, IMAP_SECRET: {**EXPECTED_GMAIL[IMAP_SECRET], "password": "imap-pw"}}
+    store, check = _stored(docs), FakeCheck()
+    c = _client(data_dir, store, check)
+    r = c.post("/settings/mailbox", data=_mailbox_form(c, password=""), follow_redirects=False)
+    assert r.status_code == 303
+    assert check.calls[0].password == PASSWORD and check.calls[0].imap_login_password == "imap-pw"
+    assert _doc(store, SMTP_SECRET)["password"] == PASSWORD
+    assert _doc(store, IMAP_SECRET)["password"] == "imap-pw"
+
+
+OTHER_STORED = {
+    SMTP_SECRET: {
+        "host": "smtp.example.test",
+        "port": 587,
+        "username": "alias@mail.example.test",
+        "password": PASSWORD,
+    },
+    IMAP_SECRET: {
+        "host": "imap.example.test",
+        "port": 993,
+        "username": "alias@mail.example.test",
+        "password": PASSWORD,
+        "authserv_id": "mx.example.test",
+    },
+}
+OTHER_FORM = {
+    "provider": "other",
+    "address": "alias@mail.example.test",
+    "smtp_host": "smtp.example.test",
+    "smtp_port": "587",
+    "imap_host": "imap.example.test",
+    "imap_port": "993",
+    "authserv_id": "mx.example.test",
+    "password": "",
+    "use_as_reply": None,
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"smtp_host": "smtp.attacker.test"},
+        {"smtp_port": "465"},
+        {"imap_host": "imap.attacker.test"},
+        {"imap_port": "994"},
+        {"address": "someone@mail.example.test"},
+        {"authserv_id": "mx.attacker.test"},
+        {"provider": "gmail"},
+    ],
+)
+def test_blank_password_with_a_changed_server_checks_and_saves_nothing(data_dir, change):
+    store, check = _stored(OTHER_STORED), FakeCheck()
+    c = _client(data_dir, store, check)
+    r = c.post("/settings/mailbox", data=_mailbox_form(c, **{**OTHER_FORM, **change}))
+    assert r.status_code == 400
+    assert "password: required when the server or address changes" in _errors(r.text)
+    assert check.calls == [] and store.writes == []
+    assert PASSWORD not in r.text
+
+
+def test_blank_password_with_the_same_other_servers_is_kept(data_dir):
+    store, check = _stored(OTHER_STORED), FakeCheck()
+    c = _client(data_dir, store, check)
+    r = c.post("/settings/mailbox", data=_mailbox_form(c, **OTHER_FORM), follow_redirects=False)
+    assert r.status_code == 303 and check.calls[0].password == PASSWORD
+    assert {n: _doc(store, n) for n in OTHER_STORED} == OTHER_STORED
+
+
+def test_blank_password_with_only_one_side_stored_is_refused(data_dir):
+    store = _stored({SMTP_SECRET: EXPECTED_GMAIL[SMTP_SECRET]})
+    check = FakeCheck()
+    c = _client(data_dir, store, check)
+    r = c.post("/settings/mailbox", data=_mailbox_form(c, password=""))
+    assert r.status_code == 400 and "password: required" in _errors(r.text)
+    assert check.calls == [] and store.writes == []
+
+
+def test_a_busy_check_is_refused_and_saves_nothing(data_dir):
+    store, check = MemorySecretStore(), FakeCheck(busy=True)
+    c = _client(data_dir, store, check)
+    r = c.post("/settings/mailbox", data=_mailbox_form(c))
+    assert r.status_code == 429 and BUSY in _errors(r.text)
+    assert store.writes == [] and PASSWORD not in r.text
 
 
 def test_blank_password_with_nothing_stored_is_refused(data_dir):
@@ -347,7 +499,7 @@ def test_blank_password_with_nothing_stored_is_refused(data_dir):
 
 def test_the_password_is_never_in_any_response_body(data_dir, caplog):
     caplog.set_level(logging.DEBUG)
-    store = MemorySecretStore(dict(EXPECTED_GMAIL))
+    store = _stored()
     bodies = []
     for check in (FakeCheck(), FakeCheck(smtp="IMAP4.error", imap="TimeoutError")):
         c = _client(data_dir, store, check)
@@ -382,7 +534,7 @@ def test_a_stale_household_file_with_the_reply_box_ticked_saves_nothing(data_dir
 def test_a_vault_that_refuses_the_write_is_reported_by_class(data_dir):
     class Refusing(MemorySecretStore):
         def set(self, name, value):
-            if name == "dbr-imap-host":
+            if name == SMTP_SECRET:
                 raise PermissionError(f"denied for {value}")
             super().set(name, value)
 
@@ -390,8 +542,24 @@ def test_a_vault_that_refuses_the_write_is_reported_by_class(data_dir):
     c = _client(data_dir, store)
     r = c.post("/settings/mailbox", data=_mailbox_form(c))
     assert r.status_code == 502 and "PermissionError" in r.text
+    assert f"{IMAP_SECRET} saved, {SMTP_SECRET} not saved" in r.text and "Save again" in r.text
     assert "denied for" not in r.text and PASSWORD not in r.text
-    assert "dbr-smtp-password" not in store.writes  # stopped before the passwords
+    assert store.writes == [IMAP_SECRET]
+
+
+def test_a_deleted_secret_shows_the_fixed_hint(data_dir):
+    from dbr.mail.vault import DELETED_HINT, MailVaultError
+
+    class Deleted(MemorySecretStore):
+        def set(self, name, value):
+            raise MailVaultError(
+                f"mail vault write failed ({DELETED_HINT})", "ResourceExistsError", DELETED_HINT
+            )
+
+    c = _client(data_dir, Deleted())
+    r = c.post("/settings/mailbox", data=_mailbox_form(c))
+    assert r.status_code == 502 and DELETED_HINT in _errors(r.text)
+    assert "Save again" not in r.text
 
 
 def test_without_a_vault_the_page_explains_and_writes_nothing(data_dir):
@@ -417,9 +585,9 @@ def test_without_a_vault_the_page_explains_and_writes_nothing(data_dir):
     assert PASSWORD not in (data_dir / "household.yaml").read_text()
 
 
-def test_secret_names_are_the_nine_documented_ones():
-    assert set(ALL_SECRETS) == set(EXPECTED_GMAIL)
-    assert secret_name("imap", "authserv_id") == "dbr-imap-authserv-id"
+def test_secret_names_are_the_two_documented_ones():
+    assert MAIL_SECRETS == ("dbr-mail-imap", "dbr-mail-smtp")
+    assert secret_name("smtp") == SMTP_SECRET == "dbr-mail-smtp"
 
 
 def test_the_app_opens_the_vault_named_in_the_settings(data_dir, monkeypatch):

@@ -10,6 +10,7 @@ on disk, and the password is never shown here again.</p>
 {% if saved %}<p class="ok">Saved to the mail Key Vault after the connection check passed. The next job run uses it.</p>{% endif %}
 {% if store_problem %}<p class="notice">{{ store_problem }}</p>{% endif %}
 {% if vault_problem %}<p class="notice">{{ vault_problem }}</p>{% endif %}
+{% for n in notes or [] %}<p class="notice">{{ n }}</p>{% endfor %}
 {% if form.errors %}
 <div class="errors" role="alert"><p>Nothing was saved:</p>
 <ul>{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul>
@@ -20,10 +21,10 @@ on disk, and the password is never shown here again.</p>
 {% if store %}
 <table>
   <caption>What is stored</caption>
-  <thead><tr><th scope="col">Secret</th><th scope="col">Status</th><th scope="col">Last saved</th></tr></thead>
+  <thead><tr><th scope="col">Side</th><th scope="col">Secret</th><th scope="col">Status</th><th scope="col">Last saved</th></tr></thead>
   <tbody>
   {% for r in rows %}
-  <tr><th scope="row"><code>{{ r.name }}</code></th>
+  <tr><th scope="row">{{ r.side }}</th><td><code>{{ r.name }}</code></td>
   <td>{% if r.set %}set{% else %}<span class="muted">not set</span>{% endif %}</td>
   <td>{{ r.at or "" }}</td></tr>
   {% endfor %}
@@ -43,7 +44,7 @@ on disk, and the password is never shown here again.</p>
   <label>Mailbox address <span class="small">(the login for sending and reading)</span>
     <input name="address" type="email" value="{{ form.address }}" required maxlength="254" autocomplete="off">
   </label>
-  <label>App password <span class="small">(leave empty to keep the stored one; for Gmail, spaces are removed)</span>
+  <label>App password <span class="small">(leave empty to keep the stored one, only while the servers and the address stay as saved; for Gmail, spaces are removed)</span>
     <input name="password" type="password" value="" autocomplete="new-password" maxlength="256">
   </label>
   <label class="choice"><input type="checkbox" name="use_as_reply" value="1" {% if form.use_as_reply %}checked{% endif %}>

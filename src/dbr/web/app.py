@@ -34,13 +34,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
-from dbr.mail.check import CheckResult, check_mailbox
+from dbr.mail.check import CheckBusy, CheckResult, check_mailbox
 from dbr.mail.vault import (
-    ALL_SECRETS,
-    PASSWORD_SECRETS,
+    IMAP_SECRET,
+    SMTP_SECRET,
     MailboxSettings,
     MailVaultError,
     SecretStore,
+    StoredMailbox,
+    read_stored,
+    same_servers,
     save_mailbox,
     store_for,
 )
@@ -422,18 +425,19 @@ def create_app(
     # --- settings: mailbox ----------------------------------------------------------
 
     async def vault_status() -> tuple[list[dict[str, Any]], str | None]:
-        """Each mail secret: set or not, and when it was last saved. Never a value."""
+        """Each side's secret: set or not, and when it was last saved. Never a value."""
         if secret_store is None:
             return [], None
+        sides = (("SMTP", SMTP_SECRET), ("IMAP", IMAP_SECRET))
         try:
-            found = await asyncio.to_thread(secret_store.status, ALL_SECRETS)
+            found = await asyncio.to_thread(secret_store.status, [n for _, n in sides])
         except MailVaultError as exc:
             return [], f"The mail vault could not be read ({exc.kind}). Nothing was changed."
         rows = []
-        for name in ALL_SECRETS:
+        for side, name in sides:
             when = found.get(name)
             at = when.strftime("%Y-%m-%d %H:%M UTC") if when else None
-            rows.append({"name": name, "set": when is not None, "at": at})
+            rows.append({"side": side, "name": name, "set": when is not None, "at": at})
         return rows, None
 
     async def mailbox_page(
@@ -455,10 +459,26 @@ def create_app(
         }
         return render(request, "settings_mailbox.html", data, status_code=status)
 
+    async def stored_mailbox() -> StoredMailbox:
+        """Both sides as stored (raises MailVaultError). The values stay on the server:
+        the form shows the servers and the address, never a password."""
+        assert secret_store is not None
+        return await asyncio.to_thread(read_stored, secret_store)
+
     @app.get("/settings/mailbox", response_class=HTMLResponse)
     async def mailbox_settings(request: Request) -> Response:
         saved = request.query_params.get("saved") == "1"
-        return await mailbox_page(request, MailboxForm(), saved=saved)
+        form = MailboxForm()
+        notes: list[str] = []
+        if secret_store is not None:
+            try:
+                stored = await stored_mailbox()
+            except MailVaultError as exc:
+                notes.append(f"The stored settings could not be read ({exc.kind}).")
+            else:
+                form = MailboxForm.from_stored(stored)
+                notes.extend(f"{p}; save the mailbox again." for p in stored.problems)
+        return await mailbox_page(request, form, saved=saved, notes=notes)
 
     @app.post("/settings/mailbox", response_class=HTMLResponse)
     async def save_mailbox_settings(request: Request) -> Response:
@@ -483,18 +503,33 @@ def create_app(
         if mailbox is None or errors:
             form.errors = errors
             return await mailbox_page(request, form, status=400)
-        secret = mailbox.password
-        if secret is None:
+        if mailbox.password is None:
+            # A blank password keeps the stored one, but only for exactly the stored
+            # servers and address: never send it to a host it was not saved with.
             try:
-                secret = await asyncio.to_thread(secret_store.get, PASSWORD_SECRETS[0])
+                stored = await stored_mailbox()
             except MailVaultError as exc:
                 form.errors = [f"The mail vault could not be read ({exc.kind}). Nothing was saved."]
                 return await mailbox_page(request, form, status=502)
-            if secret is None:
+            if stored.smtp is None and stored.imap is None:
                 form.errors = ["password: required, no password is stored yet"]
                 return await mailbox_page(request, form, status=400)
-        result = await mail_check(dataclasses.replace(mailbox, password=secret))
-        del secret
+            if not same_servers(mailbox, stored):
+                form.errors = ["password: required when the server or address changes"]
+                return await mailbox_page(request, form, status=400)
+            assert stored.smtp is not None and stored.imap is not None
+            imap_password = stored.imap.password
+            mailbox = dataclasses.replace(
+                mailbox,
+                password=stored.smtp.password,
+                imap_password=None if imap_password == stored.smtp.password else imap_password,
+            )
+            del stored, imap_password
+        try:
+            result = await mail_check(mailbox)
+        except CheckBusy as exc:
+            form.errors = [f"{exc}. Nothing was saved."]
+            return await mailbox_page(request, form, status=429)
         if not result.ok:
             failures = [
                 {"side": side, "error": error, "hint": HINTS.get(error)}
@@ -504,12 +539,16 @@ def create_app(
             form.errors = ["The connection check failed. Nothing was saved."]
             return await mailbox_page(request, form, status=400, failures=failures)
         try:
+            # Both sides, each one document in one write; a kept password is written
+            # back as it was stored.
             await asyncio.to_thread(save_mailbox, secret_store, mailbox)
         except MailVaultError as exc:
-            form.errors = [f"The mail vault refused the change: {exc}. Save again."]
+            again = "" if exc.hint else " Save again."
+            form.errors = [f"The mail vault refused the change: {exc}.{again}"]
             return await mailbox_page(request, form, status=502)
-        if household is not None and household.contact_email != mailbox.address:
-            reply = HouseholdForm(household.residence_state, mailbox.address)
+        del mailbox
+        if household is not None and household.contact_email != form.address:
+            reply = HouseholdForm(household.residence_state, form.address)
             updated, _ = apply_household(household, reply)
             if updated is not None:
                 write(updated)
