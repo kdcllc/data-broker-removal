@@ -3,8 +3,9 @@ locals {
 }
 
 # A job that runs to completion. Manual trigger unless a cron schedule is given.
+# caj-{organization_name}-{resource}[-{name_segment}]-{environment}
 resource "azurerm_container_app_job" "this" {
-  name                         = "caj-${var.organization_name}-${var.resource}-${var.environment}"
+  name                         = join("-", compact(["caj", var.organization_name, var.resource, var.name_segment, var.environment]))
   location                     = var.location
   resource_group_name          = var.resource_group_name
   container_app_environment_id = var.container_app_environment_id
@@ -20,6 +21,17 @@ resource "azurerm_container_app_job" "this" {
   registry {
     server   = var.registry_server
     identity = var.identity_id
+  }
+
+  # Key Vault references, read with the job's identity. No secret value is in
+  # Terraform state or in the repo.
+  dynamic "secret" {
+    for_each = var.key_vault_secrets
+    content {
+      name                = secret.key
+      key_vault_secret_id = secret.value
+      identity            = var.identity_id
+    }
   }
 
   dynamic "manual_trigger_config" {
@@ -52,6 +64,14 @@ resource "azurerm_container_app_job" "this" {
         content {
           name  = env.key
           value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = var.secret_env
+        content {
+          name        = env.key
+          secret_name = env.value
         }
       }
 

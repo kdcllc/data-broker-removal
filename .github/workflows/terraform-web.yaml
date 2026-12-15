@@ -1,8 +1,7 @@
 # Domain stack workflow for resources/web, calling the shared tf-deploy-base.yaml.
-# Pull requests only plan, and only once Azure is connected (repository variable
-# AZURE_DEPLOY_ENABLED = true) and the branch is in this repository. Apply and
-# destroy run only by hand from the Actions tab; destroy also needs the
-# confirm_destroy box.
+# Plans, applies and destroys are started by hand from main and wait for the owner's
+# approval in the prod environment; destroy also needs the confirm_destroy box.
+# Pull requests are validated offline by CI.
 #
 # The owner's web UI. Its sign-in needs the Entra app registration's client ID, which
 # the base workflow reads from the WEB_AUTH_CLIENT_ID variable of the prod GitHub
@@ -10,14 +9,6 @@
 name: Terraform Web
 
 on:
-  pull_request:
-    paths:
-      - 'resources/web/**'
-      - 'modules/container_app/**'
-      - 'modules/container_app_auth/**'
-      - 'modules/resource_group/**'
-      - '.github/workflows/tf-deploy-base.yaml'
-      - '.github/workflows/terraform-web.yaml'
   workflow_dispatch:
     inputs:
       terraform_action:
@@ -48,10 +39,6 @@ permissions:
 
 jobs:
   terraform:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (vars.AZURE_DEPLOY_ENABLED == 'true' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/tf-deploy-base.yaml
     with:
       working_directory: resources/web

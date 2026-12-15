@@ -5,6 +5,7 @@ locals {
     "key-vaults"         = "rg-${var.organization_name}-${var.resource}-kv-${var.environment}"
     "container-registry" = "rg-${var.organization_name}-${var.resource}-acr-${var.environment}"
     "storage"            = "rg-${var.organization_name}-${var.resource}-st-${var.environment}"
+    "openai"             = "rg-${var.organization_name}-${var.resource}-oai-${var.environment}"
   }
 }
 
@@ -33,4 +34,11 @@ data "azurerm_container_registry" "this" {
 data "azurerm_storage_account" "this" {
   name                = "st${var.organization_name}${var.resource}${var.environment}"
   resource_group_name = local.upstream_rg["storage"]
+}
+
+# Local auth is off on the account, so the provider reads no keys here: it lists
+# them only when local auth is enabled. Only the endpoint is used.
+data "azurerm_cognitive_account" "this" {
+  name                = "oai-${var.organization_name}-${var.resource}-${var.environment}"
+  resource_group_name = local.upstream_rg["openai"]
 }

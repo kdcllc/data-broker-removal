@@ -10,6 +10,7 @@ on:
     paths:
       - 'src/**'
       - 'pyproject.toml'
+      - 'uv.lock'
       - 'Dockerfile'
       - '.dockerignore'
       - '.github/workflows/image.yaml'
