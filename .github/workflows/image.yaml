@@ -1,5 +1,6 @@
-# Builds the dbr image and pushes it to the registry from the container-registry
-# stack. Runs on pushes to main that touch the app, or by hand. It needs Azure
+# Builds the dbr image, pushes it to the registry from the container-registry
+# stack, and moves the running web app and jobs to it. Runs on pushes to main that
+# touch the app, or by hand. It needs Azure
 # connected (repository variable AZURE_DEPLOY_ENABLED = true) and the registry
 # name in the ACR_NAME variable of the prod environment.
 name: Image
@@ -50,3 +51,44 @@ jobs:
           docker build -t "${SERVER}/dbr:${GITHUB_SHA}" -t "${SERVER}/dbr:latest" .
           docker push "${SERVER}/dbr:${GITHUB_SHA}"
           docker push "${SERVER}/dbr:latest"
+
+      # A new image in the registry changes nothing that is already running: the
+      # apps keep the image they were created with. Move the web app and the jobs to
+      # this commit's image. An app or job that does not exist yet is skipped; its
+      # Terraform stack creates it with dbr:latest, which is this same image.
+      - name: Roll the apps to this image
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          ORG: kdcllc
+          WORKLOAD: dbr
+          ENVIRONMENT: prod
+        run: |
+          set -euo pipefail
+          IMAGE="${ACR_NAME}.azurecr.io/dbr:${GITHUB_SHA}"
+          az extension add --name containerapp --upgrade --only-show-errors
+
+          roll_app() {
+            local name="$1" group="$2"
+            if ! az containerapp show --name "${name}" --resource-group "${group}" --query name -o tsv >/dev/null 2>&1; then
+              echo "::notice::${name} does not exist yet; skipped"
+              return 0
+            fi
+            az containerapp update --name "${name}" --resource-group "${group}" \
+              --image "${IMAGE}" --query properties.latestRevisionName -o tsv
+            echo "Moved ${name} to ${GITHUB_SHA}"
+          }
+
+          roll_job() {
+            local name="$1" group="$2"
+            if ! az containerapp job show --name "${name}" --resource-group "${group}" --query name -o tsv >/dev/null 2>&1; then
+              echo "::notice::${name} does not exist yet; skipped"
+              return 0
+            fi
+            az containerapp job update --name "${name}" --resource-group "${group}" \
+              --image "${IMAGE}" --query name -o tsv
+            echo "Moved ${name} to ${GITHUB_SHA}"
+          }
+
+          roll_job "caj-${ORG}-${WORKLOAD}-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-aca-${ENVIRONMENT}"
+          roll_job "caj-${ORG}-${WORKLOAD}-inbox-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-aca-${ENVIRONMENT}"
+          roll_app "ca-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}"

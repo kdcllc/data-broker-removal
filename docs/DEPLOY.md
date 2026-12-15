@@ -119,6 +119,23 @@ stack. And a merge that touches the app starts an Image run on its own; do not a
 it before Terraform Container Registry has been applied, because there is no registry
 to push to yet.
 
+### After the first deploy: new code
+
+Terraform creates the web app and the jobs with `dbr:latest` and then leaves their
+image alone. Each **Image** run pushes `dbr:<commit>` and `dbr:latest`, then moves the
+web app and both jobs to `dbr:<commit>`, so the running app always shows which commit
+it is on. An app or job that does not exist yet is skipped.
+
+Code reaches Azure only through an **Image** run:
+
+- With the repository variable `AZURE_DEPLOY_ENABLED` set to `true`, a merge to `main`
+  that touches the app starts **Image** on its own. It still waits for your approval in
+  the `prod` environment.
+- Without it, merges deploy nothing. Start **Image** by hand from the Actions tab.
+
+Terraform workflows are only for infrastructure changes (`resources/`, `modules/`). They
+never run on a merge.
+
 ## Your household file
 
 Write `household.yaml` from `examples/household.example.yaml` on your own computer,

@@ -159,7 +159,7 @@ def test_web_app_module_starts_internal_and_https_only():
     assert re.search(r"external_enabled\s*=\s*false\b", ingress)
     assert re.search(r"allow_insecure_connections\s*=\s*false\b", ingress)
     lifecycle = _block(module, "lifecycle {")
-    assert re.search(r"ignore_changes\s*=\s*\[ingress\[0\]\.external_enabled\]", lifecycle)
+    assert re.search(r"ignore_changes\s*=\s*\[ingress\[0\]\.external_enabled\b", lifecycle)
     variables = (ROOT / "modules" / "container_app" / "variables.tf").read_text()
     assert 'variable "external_enabled"' not in variables
     assert re.search(r'variable "min_replicas".*?default\s*=\s*0\b', variables, re.S)
@@ -439,3 +439,29 @@ def test_workflows_pass_the_ready_flags_from_github_variables():
     }
     for name, pair in pairs.items():
         assert f"environment_tf_vars: {pair}" in (WORKFLOWS / name).read_text(), name
+
+
+def test_terraform_leaves_the_running_image_to_the_image_workflow():
+    app = _code(ROOT / "modules" / "container_app" / "main.tf")
+    job = _code(ROOT / "modules" / "container_app_job" / "main.tf")
+    for text in (app, job):
+        line = next(x for x in text.splitlines() if "ignore_changes" in x)
+        assert "template[0].container[0].image" in line
+    # The app keeps its ingress rule too.
+    assert "ingress[0].external_enabled" in app
+
+
+def test_image_workflow_moves_every_app_and_job_to_the_commit_image():
+    flow = (WORKFLOWS / "image.yaml").read_text()
+    push = flow.index('docker push "${SERVER}/dbr:${GITHUB_SHA}"')
+    roll = flow.index("Roll the apps to this image")
+    assert roll > push
+    body = flow[roll:]
+    assert 'IMAGE="${ACR_NAME}.azurecr.io/dbr:${GITHUB_SHA}"' in body
+    assert 'roll_job "caj-${ORG}-${WORKLOAD}-${ENVIRONMENT}"' in body
+    assert 'roll_job "caj-${ORG}-${WORKLOAD}-inbox-${ENVIRONMENT}"' in body
+    assert 'roll_app "ca-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}"' in body
+    # A missing app or job is skipped, so a first deploy in the documented order works.
+    assert body.count("does not exist yet; skipped") == 2
+    # Still the only place that needs the prod environment and its approval.
+    assert "environment: prod" in flow
