@@ -6,6 +6,7 @@
     dbr run --household ... --searcher browser              # headless Chromium
     dbr inbox --household ...                               # read broker replies (IMAP)
     dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
+    dbr scheduled --household ...                           # the daily check (cycle job)
     dbr web --local                                         # the owner's web UI, loopback only
 
 Output shows ids and counts, never names or contact details.
@@ -18,6 +19,7 @@ import asyncio
 import os
 import sys
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,13 @@ from dbr.agents.scout import FixtureSearcher, ScoutAgent, SiteSearcher
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
+from dbr.household_settings import (
+    HouseholdSettings,
+    Schedule,
+    SettingsError,
+    load_settings,
+    update_settings,
+)
 from dbr.mail import MailError
 from dbr.mail.smtp import from_settings as smtp_from_settings
 from dbr.mail.vault import MailVaultError, Side, load_mail_settings, store_for
@@ -50,20 +59,17 @@ def _parser() -> argparse.ArgumentParser:
         "--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)"
     )
     run = sub.add_parser("run", help="run one removal cycle")
-    run.add_argument("--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)")
-    run.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
-    run.add_argument(
-        "--searcher",
-        choices=["fixtures", "saved", "browser"],
-        default="fixtures",
-        help="fixtures: saved JSON results; saved: saved results pages; "
-        "browser: headless Chromium (default fixtures)",
+    _cycle_arguments(run, default_searcher="fixtures")
+    scheduled = sub.add_parser(
+        "scheduled",
+        help="the daily check: read the inbox and run a cycle when the schedule (or the "
+        "web UI's Run page) says so",
     )
-    run.add_argument("--fixtures", type=Path, help="saved JSON search results (fixtures)")
-    run.add_argument("--pages", type=Path, help="saved results pages, <host>.html (saved)")
-    run.add_argument("--flows", type=Path, help="search flows YAML (default: bundled)")
-    run.add_argument(
-        "--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)"
+    _cycle_arguments(scheduled, default_searcher="browser")
+    scheduled.add_argument(
+        "--mailbox-dir",
+        type=Path,
+        help="read saved *.eml files from this directory instead of IMAP",
     )
     inbox = sub.add_parser("inbox", help="read broker replies in the alias mailbox")
     inbox.add_argument(
@@ -93,6 +99,23 @@ def _parser() -> argparse.ArgumentParser:
         help="no sign-in, loopback only (127.0.0.1, ::1 or localhost)",
     )
     return p
+
+
+def _cycle_arguments(p: argparse.ArgumentParser, *, default_searcher: str) -> None:
+    """The options of one cycle, shared by ``run`` and ``scheduled``."""
+    p.add_argument("--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)")
+    p.add_argument("--catalog", type=Path, help="broker catalog YAML (default: bundled)")
+    p.add_argument(
+        "--searcher",
+        choices=["fixtures", "saved", "browser"],
+        default=default_searcher,
+        help="fixtures: saved JSON results; saved: saved results pages; "
+        f"browser: headless Chromium (default {default_searcher})",
+    )
+    p.add_argument("--fixtures", type=Path, help="saved JSON search results (fixtures)")
+    p.add_argument("--pages", type=Path, help="saved results pages, <host>.html (saved)")
+    p.add_argument("--flows", type=Path, help="search flows YAML (default: bundled)")
+    p.add_argument("--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)")
 
 
 def _load(args: argparse.Namespace, settings: Settings) -> Household | None:
@@ -370,6 +393,92 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _now() -> datetime:
+    """The clock ``dbr scheduled`` reads (tests replace it)."""
+    return datetime.now(UTC)
+
+
+def _record(
+    data_dir: Path, household: Household, now: datetime, **changes: object
+) -> HouseholdSettings | None:
+    """Write start times to the settings file; None (after printing why) when it fails."""
+    try:
+        return update_settings(
+            data_dir, household.id, lambda s: s.model_copy(update=changes), now=now
+        )
+    except (SettingsError, OSError) as exc:
+        reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+        print(f"dbr: settings file not written ({reason}); nothing was run", file=sys.stderr)
+        return None
+
+
+async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
+    """The cycle job's daily check. Reads the household's settings file (see
+    ``dbr.household_settings``) and:
+
+    - schedule ``off`` and no request from the Run page: does nothing ("not due");
+    - otherwise reads the inbox first, as ``dbr inbox`` does, when a mailbox is set up
+      (the IMAP side only; the cycle's SMTP settings are read after, and only while
+      sending is on, so the step that reads untrusted mail never holds them);
+    - then runs one cycle, as ``dbr run`` does, when one was requested on the Run page
+      within the last hour or the schedule is due, after recording its start time.
+
+    A start time that cannot be recorded stops the run: a job that cannot record its
+    cycles would otherwise run one every day. Prints ids, dates and counts only."""
+    household = _load(args, settings)
+    if household is None:
+        return 2
+    data_dir = args.data_dir or settings.data_dir
+    try:
+        stored = load_settings(data_dir, household.id)
+    except SettingsError as exc:
+        print(f"dbr: settings: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"dbr: settings file could not be read ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    now = _now()
+    reason = stored.cycle_reason(now)
+    schedule = stored.schedule
+    print(f"household {household.id} · schedule {schedule}")
+    if reason is None and schedule is Schedule.OFF:
+        print("not due: the schedule is off and no cycle was requested")
+        return 0
+    codes: list[int] = []
+    mail = args.mailbox_dir is not None or settings.imap_host or settings.mail_vault_uri
+    if mail:
+        if _record(data_dir, household, now, last_inbox_started_at=now) is None:
+            return 2
+        inbox_args = argparse.Namespace(
+            household=args.household,
+            catalog=args.catalog,
+            data_dir=args.data_dir,
+            mailbox_dir=args.mailbox_dir,
+        )
+        codes.append(await _inbox(inbox_args, settings))
+    else:
+        print("inbox: skipped (no mailbox is configured)")
+    if reason is None:
+        next_on = stored.next_cycle_on()
+        when = f"; next on or after {next_on.isoformat()}" if next_on else ""
+        print(f"cycle: not due{when}")
+        return max(codes, default=0)
+    if _record(data_dir, household, now, last_cycle_started_at=now, run_requested_at=None) is None:
+        return 2
+    print(f"cycle: starting ({reason})")
+    run_args = argparse.Namespace(
+        household=args.household,
+        catalog=args.catalog,
+        searcher=args.searcher,
+        fixtures=args.fixtures,
+        pages=args.pages,
+        flows=args.flows,
+        data_dir=args.data_dir,
+    )
+    codes.append(await _run(run_args, settings))
+    return max(codes)
+
+
 def _web(args: argparse.Namespace, settings: Settings) -> int:
     """Serve the web UI. It never sends, searches, opens links or changes the gate."""
     from dbr.web.settings import WebSettings, WebSettingsError
@@ -425,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_inbox(args, settings))
     if args.command == "web":
         return _web(args, settings)
+    if args.command == "scheduled":
+        return asyncio.run(_scheduled(args, settings))
     return asyncio.run(_run(args, settings))
 
 

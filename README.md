@@ -73,6 +73,20 @@ is added only after it is captured and verified against that broker's live site.
 then the browser searcher records `no_flow` for that broker. The run summary prints how
 many searches were found, none, blocked, no_flow and error, never names.
 
+`dbr scheduled` is the daily check the Azure cycle job runs. It reads the household's
+settings file (`<data dir>/settings/<household id>.yaml`, set on the web UI's **Run**
+page) and does nothing while the schedule is off (the default). Weekly or monthly, it
+reads the inbox (when a mailbox is configured) and then, when a cycle is due or was
+requested on the Run page within the last hour, records the start time and runs the
+same cycle as `dbr run`. It takes `dbr run`'s options, with `--searcher browser` as the
+default, and `--mailbox-dir` like `dbr inbox`:
+
+```bash
+uv run dbr scheduled --household examples/household.example.yaml \
+  --catalog tests/fixtures/search_catalog.yaml --searcher fixtures \
+  --fixtures tests/fixtures/search --mailbox-dir tests/fixtures/mail
+```
+
 Optional Azure OpenAI for the match agent (signs in with your Azure identity, no key):
 
 ```bash
@@ -192,8 +206,29 @@ directory and household file as the job:
   password. A blank password keeps the stored one only while the servers and address
   stay as saved. With no mail vault (on your own
   computer) it lists the variables to set instead.
+- **Run**: the schedule and two buttons. The cycle job runs `dbr scheduled` once a
+  day; the schedule decides what that daily check does. **Off** (the default): nothing.
+  **Weekly**: read the inbox every day, and run a cycle at the first daily check at
+  least 7 days (UTC dates) after the last cycle started. **Monthly**: the same with 30
+  days. **Start a cycle now** records a request in the settings file and starts the
+  cycle job, which honours a request made within the last hour (it reads the inbox
+  first, then runs one cycle); **Read the inbox now** starts the inbox job. Both start
+  their job exactly as Terraform configured it (nothing typed on the page reaches a
+  job), at most once in 10 minutes each, and only on Azure, with the web UI's own
+  identity; locally the page says to run `uv run dbr scheduled` or `uv run dbr inbox`
+  instead. The page shows the last start times, the next scheduled cycle and the send
+  gate (read-only). The schedule and the run times live in
+  `<data dir>/settings/<household id>.yaml`, written atomically with a backup; that
+  file holds no personal data.
 
-The UI never sends, searches a broker, opens a link or changes the send gate. URLs use
+While the bundled search flows are empty (`src/dbr/catalog/search_flows.yaml`), a
+cycle, scheduled or started from the page, visits no broker site: each broker is
+recorded as `no_flow`. Flows are added only after each is verified against the
+broker's live site, with the owner's yes.
+
+The UI never sends, searches a broker by itself, opens a link or changes the send gate.
+Its only way to start work is the Run page's two buttons, which start the configured
+jobs. URLs use
 opaque ids, never names; every form is CSRF-protected; pages carry a strict
 Content-Security-Policy and `Cache-Control: no-store`; nothing personal is logged. A
 failed mail check shows the side and the error's type only, never the server's text.
@@ -229,7 +264,7 @@ outside Azure Container Apps. Setup: see the "Web UI" section of
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
-| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings |
+| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings; schedule and run now |
 | Sending requests | Off until the owner says yes |
 
 ## Safety

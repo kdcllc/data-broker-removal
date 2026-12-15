@@ -308,8 +308,10 @@ ensure_role() {
 say "== Roles"
 ids=""
 # Key Vault Secrets Officer is for the web UI's identity on the mail vault only (it
-# saves the mailbox settings); the key-vaults stack grants it nowhere else.
-for r in "AcrPull" "AcrPush" "Key Vault Secrets User" "Key Vault Secrets Officer" "Cognitive Services OpenAI User"; do
+# saves the mailbox settings); the key-vaults stack grants it nowhere else. Container
+# Apps Jobs Operator is for the web UI's identity on the two jobs only (its Run page
+# starts them); the web stack grants it nowhere else.
+for r in "AcrPull" "AcrPush" "Key Vault Secrets User" "Key Vault Secrets Officer" "Cognitive Services OpenAI User" "Container Apps Jobs Operator"; do
   ids="${ids:+${ids},}$(role_id "${r}")"
 done
 CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ids}})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ids}}))"

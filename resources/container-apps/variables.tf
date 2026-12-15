@@ -31,7 +31,7 @@ variable "image_tag" {
 }
 
 variable "job_args" {
-  description = "Arguments to the dbr entrypoint. `check` validates setup and reaches no broker."
+  description = "Arguments to the dbr entrypoint. `check` validates setup and reaches no broker; `scheduled` is the daily check that follows the owner's schedule."
   type        = list(string)
   default     = ["check"]
 }

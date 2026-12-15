@@ -12,7 +12,7 @@ It produces **no score or verdict** and **never replaces** the evaluator.
 - Every new outbound action goes through `dbr.outbox` and its send gate.
 - Every new record carries `household_id`.
 - `uv.lock` is current (`uv lock --check`) when dependencies changed.
-- The web UI still has no route that sends, searches, opens links or changes the send gate.
+- The web UI still has no route that sends, searches by itself, opens links or changes the send gate; the Run page starts only the two configured jobs, with no override.
 
 ## Checks (stack-agnostic)
 

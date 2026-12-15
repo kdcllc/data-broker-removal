@@ -577,8 +577,8 @@ browser tool exists, the collector records `visual QA not run (no browser tool)`
 `qa-evaluator` accepts or flags that line with a stated reason — never a silent pass. It covers
 **all user-facing surfaces**:
 
-- CLI (`dbr check`, `dbr run`, `dbr inbox`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
-- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
+- CLI (`dbr check`, `dbr run`, `dbr inbox`, `dbr scheduled`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
+- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`, `/settings/*`, `/run`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
 
 ```mermaid
 flowchart TD
@@ -1064,7 +1064,7 @@ Scoped-rule delivery to subagents varies by harness; in a Claude Code field obse
 |------|---------|-----------------|
 | `docs/PLAN.md` | Ground-truth plan and phase scope (personal and family first) | Any domain task |
 | `CLAUDE.md` | Project non-negotiables (no personal data in repo, send gate, no laws the person lacks, untrusted broker text) | Every implementation/test task |
-| `docs/DEPLOY.md` | Deployment steps, web sign-in order, mail settings | Any infrastructure, web sign-in or mail settings task |
+| `docs/DEPLOY.md` | Deployment steps, web sign-in order, mail settings, schedule and run now | Any infrastructure, web sign-in, mail settings or schedule task |
 | `resources/<domain>/stack-decision.md` | Why each Terraform stack is shaped as it is | Any task touching that stack |
 
 ### Quality Checks
@@ -1153,7 +1153,7 @@ evaluator subagents — they are not invoked directly.
 | Subagent | Default Stance | Key Behavior | Auto-Fail Triggers |
 |----------|----------------|--------------|-------------------|
 | `evaluator` | Score starts at 2/5 | Actively looks for code problems | Real personal data or secrets committed, sending while the send gate is off, citing laws the person lacks, obeying broker text, missing household_id, live network calls in tests |
-| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI sending or changing the gate, stack traces or secrets in output |
+| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI sending, changing the gate or starting anything but the two configured jobs, stack traces or secrets in output |
 | `evidence-collector` | Evidence only | Runs surfaces, writes index under goal qa/ | n/a |
 | `implementer` | Must complete ALL | Checklist-driven execution | Skipping requirements, guarding tests without a regression proof |
 | `test-writer` | 100% coverage required | Outcome-verifying tests | Functions without tests, live external-service calls, guarding tests without a regression proof |

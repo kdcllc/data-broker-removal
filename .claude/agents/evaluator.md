@@ -103,7 +103,7 @@ On **task evaluation**, re-run at least one recorded regression proof per task w
 - Records missing the `household_id` tenant key
 - Tests that make live network calls, hit real broker sites, or assert nothing
 - Inbox code that marks, moves or deletes mail, or opens a confirmation link outside the rules in `CLAUDE.md`
-- A web UI route that sends, searches, opens links or changes the send gate
+- A web UI route that sends, searches by itself, opens links or changes the send gate, or that starts anything but the two configured jobs (no override, nothing typed reaching them)
 - A real broker flow added without capture and verification against the live site, or any CAPTCHA solving
 - Terraform `apply` or `destroy` run from an agent session, or `DBR_SENDING_ENABLED` set to anything but `"false"` in infrastructure
 - Any change to a kit-owned file (`_kit/kit-guard.sh check` exits 4) — NEEDS FIXES:

@@ -3,9 +3,10 @@
 The agent runs as one Azure Container Apps job, with the owner's web UI as a
 scale-to-zero container app beside it. Terraform builds them from nine domain
 stacks under `resources/`, each with its own state file and workflow. Sending stays
-off: the job's `DBR_SENDING_ENABLED` is fixed to `false`, and it runs `dbr check`
-(reads your household file and the catalog, contacts no broker) until the browser
-worker can search broker sites.
+off: the job's `DBR_SENDING_ENABLED` is fixed to `false`. The job runs `dbr scheduled`
+once a day and follows the schedule you pick on the web UI's **Run** page; it is off
+until you choose weekly or monthly (see [Schedule and run now](#schedule-and-run-now)).
+While the bundled search flows are empty, a scheduled cycle visits no broker site.
 
 Everything below runs in **your** Azure subscription and GitHub repository settings.
 No subscription, tenant or client ID is ever committed; they live in GitHub secrets.
@@ -20,9 +21,9 @@ No subscription, tenant or client ID is ever committed; they live in GitHub secr
 | `container-registry` | `rg-kdcllc-dbr-acr-prod` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
 | `storage` | `rg-kdcllc-dbr-st-prod` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
 | `openai` | `rg-kdcllc-dbr-oai-prod` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
-| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual, no schedule; it reads only the IMAP settings) |
+| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job (`dbr scheduled`, daily at 13:00 UTC) and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual; it reads only the IMAP settings) |
 | `monitoring` | `rg-kdcllc-dbr-mon-prod` | An email action group, an alert on failed job runs, and a monthly cost budget (default $25) for the app's resource groups |
-| `web` | `rg-kdcllc-dbr-web-prod` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment (see [Web UI](#web-ui)) |
+| `web` | `rg-kdcllc-dbr-web-prod` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment (see [Web UI](#web-ui)), and its identity's Container Apps Jobs Operator role on the two jobs |
 
 Key Vault, registry, storage and Azure OpenAI names are global. If one is taken, change
 `organization_name` in every `envs/prod.tfvars` to the same new value, run both setup
@@ -67,7 +68,8 @@ It creates:
 - its roles: Storage Blob Data Contributor on the state container, Contributor on the
   subscription, and Role Based Access Control Administrator on the subscription,
   limited to granting AcrPull, AcrPush, Key Vault Secrets User, Key Vault Secrets
-  Officer (for the web UI on the mail vault) and Cognitive Services OpenAI User;
+  Officer (for the web UI on the mail vault), Cognitive Services OpenAI User and
+  Container Apps Jobs Operator (for the web UI on the two jobs);
 - the GitHub environment `prod`, with you as required reviewer and deployments allowed
   from `main` only;
 - the secrets and variables below.
@@ -110,7 +112,8 @@ until the stacks it reads from exist, which is expected.
    current month and merge that)
 6. `scripts/setup-web-auth.sh` (yours: see [Web UI](#web-ui))
 7. Terraform Key Vaults again (the web secrets are now ready)
-8. Terraform Web
+8. Terraform Web (always after Terraform Container Apps: it looks the two jobs up
+   and grants the web UI's identity a role on each)
 9. Save the broker mailbox on the web UI's **Settings, Mailbox** page (see
    [Mail settings](#mail-settings))
 
@@ -227,7 +230,9 @@ app password is used on both sides, so the IMAP document holds the very password
 sends mail anyway. The split keeps the inbox code from handling the SMTP settings; it
 is not a security boundary.
 
-Start the inbox job by hand when you want the replies read:
+The daily check (`dbr scheduled`) reads the inbox every day while the schedule is
+weekly or monthly. To read it now, press **Read the inbox now** on the web UI's
+**Run** page, or start the inbox job by hand:
 
 ```bash
 az containerapp job start --name caj-kdcllc-dbr-inbox-prod \
@@ -314,22 +319,96 @@ The job gets `AZURE_OPENAI_ENDPOINT` and the deployment name from the `openai` s
 Broker replies the rules cannot place (subject and up to 4,000 characters of text) are
 sent to the owner's Azure OpenAI deployment for classification.
 
-## Run the check
+## Schedule and run now
+
+The cycle job `caj-kdcllc-dbr-prod` runs `dbr scheduled` every day at 13:00 UTC
+(`cron_expression` in `resources/container-apps/envs/prod.tfvars`). That daily check
+reads the household's settings file on the data share,
+`/data/state/settings/<household id>.yaml`, which you set on the web UI's **Run**
+page, so changing the schedule needs no Terraform change:
+
+- **Off** (the default, and while no settings file exists): the check does nothing.
+- **Weekly**: it reads the inbox every day and runs a cycle at the first daily check
+  at least 7 days (UTC dates) after the last cycle started.
+- **Monthly**: the same with 30 days (a fixed count, not a calendar month).
+
+The page's **Start a cycle now** writes a request into the settings file and starts
+the cycle job; the job honours a request made within the last hour, whatever the
+schedule, reads the inbox first and then runs one cycle. **Read the inbox now** starts
+the inbox job. Each button starts its job at most once in 10 minutes, exactly as
+Terraform configured it: the page calls Azure Resource Manager's job start
+(`api-version=2024-03-01`) with no body, so nothing typed on the page reaches a job.
+A cycle's start time is written before it runs; if it cannot be written, nothing runs,
+so the job can never fall into running a cycle every day.
+
+**A scheduled cycle visits no broker site** while the bundled search flows
+(`src/dbr/catalog/search_flows.yaml`) are empty: every broker is recorded as
+`no_flow`. A flow is added only after it is captured and verified against that
+broker's live site, and only with your yes. Sending stays off either way.
+
+The web UI's identity starts the jobs with **Container Apps Jobs Operator**, granted
+by Terraform Web at each job's scope only, never on a resource group or the
+subscription. Terraform Web passes the jobs' resource IDs to the app as
+`DBR_CYCLE_JOB_ID` and `DBR_INBOX_JOB_ID` at apply time; they hold the subscription ID,
+so they are never in the repo. Without them (or on your own computer) the page says
+what is missing and starts nothing.
+
+Before the first apply that grants it, look at what the role allows (it is not in the
+offline role snapshot this repo's tooling uses, which offers only Contributor and Owner
+for starting a job):
+
+```bash
+az role definition list --name "Container Apps Jobs Operator" \
+  --query "[0].permissions[0].actions" -o tsv
+```
+
+It should list reading jobs and their runs and starting and stopping a run, and no
+`Microsoft.App/jobs/write` (which would let the page change a job's command). If the
+name is not found or the list holds a write, stop and say so: nothing broader is
+granted in its place, and `scripts/setup-azure.sh` stops with "role not found".
+
+To start the cycle job by hand instead (it then runs only if the schedule is due or a
+request is waiting):
 
 ```bash
 az containerapp job start --name caj-kdcllc-dbr-prod \
   --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
 ```
 
-The job's log shows ids and counts only, for example
-`household my-family: 4 members, 3 may act` and `sending: off`.
+The job's log shows ids, dates and counts only, for example
+`household my-family · schedule weekly`, `cycle: not due; next on or after 2026-12-22`
+and `sending: off`. To run only `dbr check` once, start the job with
+`--args check` and the image, container name, CPU and memory as in
+[Alerts and budget](#alerts-and-budget).
+
+### On an existing deployment: adding the schedule and run now
+
+Run these once, in this order, after this change is merged:
+
+1. Check the role, as above.
+2. `scripts/setup-azure.sh` again (yours: it changes what the pipeline may grant). It
+   replaces the pipeline's RBAC administrator assignment with one whose condition also
+   allows Container Apps Jobs Operator; without it, step 4 fails at the role. Dry run
+   first with `--dry-run`.
+3. **Terraform Container Apps**: switches the cycle job to `dbr scheduled` on a daily
+   cron. Changing a job's trigger from manual to scheduled makes Terraform **replace**
+   `caj-kdcllc-dbr-prod` (the plan shows it); the new job starts on `dbr:latest`.
+4. **Terraform Web**: looks the two jobs up, grants the role on each and passes their
+   IDs to the app. Apply it after every Container Apps apply that replaces a job:
+   Azure removes a job's role assignments with it.
+5. **Image**, if the merge did not already start one, so the app and both jobs run this
+   commit's code (`dbr scheduled` and the Run page).
+6. Open the Run page and pick a schedule (it is off until you do). A new role can take
+   a few minutes to reach Azure; if **Start a cycle now** says `HTTP 403`, wait and try
+   again.
 
 ## Web UI
 
 `ca-kdcllc-dbr-web-prod` serves `dbr web` from the same image, next to the job: the
-overview, family, brokers, inbox, history and settings pages (see the README). It never sends,
-searches, opens links or changes the send gate (`DBR_SENDING_ENABLED` is `false` here
-too, and the page only shows it). It scales to zero: when nobody has looked for a while
+overview, family, brokers, inbox, history, settings and run pages (see the README). It
+never sends, searches by itself, opens links or changes the send gate
+(`DBR_SENDING_ENABLED` is `false` here too, and the page only shows it); its Run page
+may start the two jobs as configured (see [Schedule and run now](#schedule-and-run-now)). It scales to zero: when nobody has looked for a while
 no replica runs and nothing is billed, and the first page after that takes a few
 seconds to start.
 
@@ -364,8 +443,9 @@ internet without sign-in.
 
 The app has its own identity, `id-kdcllc-dbr-web-prod`, with only AcrPull on the
 registry, Key Vault Secrets User on each of its three secrets (scoped to the secret,
-not the vault) and Key Vault Secrets Officer on the mail vault, where the Mailbox page
-saves the mailbox settings. It shares nothing with the job's identity.
+not the vault), Key Vault Secrets Officer on the mail vault, where the Mailbox page
+saves the mailbox settings, and Container Apps Jobs Operator on the two jobs, which the
+Run page starts. It shares nothing with the job's identity.
 
 ### One-time setup (yours: it is account security)
 

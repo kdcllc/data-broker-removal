@@ -23,6 +23,7 @@ clean every surface is.
 - `dbr check` against the example household prints ids and counts and contacts no broker.
 - `dbr run` against the example household and fixtures completes and prints a per-member summary with ids, not names.
 - `dbr inbox --mailbox-dir tests/fixtures/mail` reads the saved mail, refuses spoofed, lookalike and injection messages, and opens no link while the send gate is off.
+- `dbr scheduled` does nothing while the schedule is off, reads the inbox before a due or requested cycle, and records the cycle's start time before running it.
 - Every outbound action shows status `held` while the send gate is off.
 - The evidence log has one line per step, with `household_id`, and no names, addresses, phones or emails.
 - Errors are one-line `dbr: ...` messages without input values or stack traces.
@@ -30,8 +31,8 @@ clean every surface is.
 ### Web UI (`dbr web`)
 - `--local` binds loopback only; any other mode refuses requests without an allowed signed-in owner.
 - Pages touched by the change load, show the send-gate state correctly, and have labelled form fields and readable error messages.
-- No page sends, searches, opens a link or changes the send gate.
-- The only writes are the household file (atomic, with a backup in the data directory) and the mailbox settings (to the mail Key Vault only, after a login-only check; the password never shown back); an invalid form changes nothing.
+- No page sends, searches by itself, opens a link or changes the send gate; the Run page starts only the two configured jobs (locally it refuses), at most once in ten minutes each.
+- The only writes are the household file and the household's settings file (atomic, with a backup in the data directory) and the mailbox settings (to the mail Key Vault only, after a login-only check; the password never shown back); an invalid form changes nothing.
 - History shows ids only.
 
 ## Cross-cutting checks

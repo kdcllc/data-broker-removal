@@ -59,3 +59,4 @@ fieldset { border: 1px solid var(--line); margin: 0 0 1rem; padding: .6rem 1rem;
 legend { font-weight: 600; }
 form label.choice { display: flex; gap: .5rem; align-items: baseline; }
 form label.choice input { display: inline; width: auto; margin: 0; }
+form.inline { display: inline-block; margin: 0 1rem .6rem 0; }

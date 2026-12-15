@@ -10,15 +10,24 @@ module "resource_group" {
 }
 
 # The owner's web UI: the job's image, `dbr web`, behind Entra sign-in. It never
-# sends, searches, opens links or changes the send gate. It writes the household file
-# on the same share and, on the Mailbox page, the mailbox settings to the mail vault
-# (with its own identity). Scales to zero when nobody is looking.
+# sends, searches by itself, opens links or changes the send gate. It writes the
+# household file and the household's settings file on the same share and, on the
+# Mailbox page, the mailbox settings to the mail vault (with its own identity). On the
+# Run page it may start the two jobs as they are configured (with its own identity,
+# Container Apps Jobs Operator on those two jobs only). Scales to zero when nobody is
+# looking.
 #
 # Order of creation, so it is never public without sign-in:
 #   1. the app, with internal ingress (modules/container_app);
 #   2. built-in authentication in front of it (modules/container_app_auth);
 #   3. only then its ingress switched to external (same module, after step 2).
 locals {
+  # The jobs' resource IDs, from the lookups in data.tf.
+  job_ids = {
+    cycle = data.azurerm_resources.cycle_job.resources[0].id
+    inbox = data.azurerm_resources.inbox_job.resources[0].id
+  }
+
   web_secret_names = {
     "web-secret"                               = var.web_secret_kv_name
     "web-allowed-principal-ids"                = var.web_allowed_principal_ids_kv_name
@@ -64,7 +73,9 @@ module "web_app" {
 
   # Shown read-only in the UI; keep it equal to the job's. Sending stays off here.
   # DBR_MAIL_VAULT_URI is the mail vault's address (not a secret); AZURE_CLIENT_ID
-  # names the app's own identity, which signs in to it.
+  # names the app's own identity, which signs in to it and to Azure Resource Manager.
+  # DBR_CYCLE_JOB_ID and DBR_INBOX_JOB_ID are the two jobs the Run page may start; they
+  # hold the subscription ID, read at apply time, so it never appears in the repo.
   env = {
     DBR_DATA_DIR        = "/data/state"
     DBR_HOUSEHOLD_FILE  = "/data/household.yaml"
@@ -72,7 +83,22 @@ module "web_app" {
     DBR_WEB_AUTH        = "entra"
     DBR_MAIL_VAULT_URI  = data.azurerm_key_vault.mail.vault_uri
     AZURE_CLIENT_ID     = data.azurerm_user_assigned_identity.web.client_id
+    DBR_CYCLE_JOB_ID    = local.job_ids.cycle
+    DBR_INBOX_JOB_ID    = local.job_ids.inbox
   }
+}
+
+# The Run page starts the two jobs with the app's own identity. Container Apps Jobs
+# Operator, at each job's scope only: read the job and its runs, start and stop a run.
+# It cannot change a job's command, image, identity or environment (that needs write,
+# which only Contributor-like roles hold), so the page can start a job only as
+# Terraform configured it. The pipeline may grant this role (scripts/setup-azure.sh).
+module "web_starts_jobs" {
+  source = "../../modules/role_assignments"
+
+  scopes               = local.job_ids
+  role_definition_name = "Container Apps Jobs Operator"
+  principal_id         = data.azurerm_user_assigned_identity.web.principal_id
 }
 
 module "web_auth" {

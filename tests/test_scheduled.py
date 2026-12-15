@@ -1,0 +1,251 @@
+"""`dbr scheduled`, the cycle job's daily check, with a fixed clock. Offline: recording
+stand-ins for the two steps, or the real steps on the fixture searcher and saved mail."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from dbr import cli
+from dbr.household_settings import (
+    HouseholdSettings,
+    Schedule,
+    dump_settings,
+    load_settings,
+    settings_path,
+)
+from dbr.mail.vault import IMAP_SECRET, MemorySecretStore
+
+from .conftest import EXAMPLE, FIXTURES, NAMES
+
+HID = "example-family"
+NOW = datetime(2026, 12, 15, 13, 0, 5, tzinfo=UTC)
+MAIL_ENV = (
+    "DBR_SENDING_ENABLED",
+    "AZURE_OPENAI_ENDPOINT",
+    "DBR_HOUSEHOLD_FILE",
+    "DBR_MAIL_VAULT_URI",
+    "DBR_SMTP_HOST",
+    "DBR_SMTP_USERNAME",
+    "DBR_SMTP_PASSWORD",
+    "DBR_IMAP_HOST",
+    "DBR_IMAP_USERNAME",
+    "DBR_IMAP_PASSWORD",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in MAIL_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "_now", lambda: NOW)
+
+
+def _write(data_dir, **fields) -> None:
+    path = settings_path(data_dir, HID)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dump_settings(HouseholdSettings(household_id=HID, **fields)))
+
+
+class Steps:
+    """Stands in for `_inbox` and `_run`: records each call, its arguments, and the
+    settings file as it was when the step began."""
+
+    def __init__(self, data_dir) -> None:
+        self.data_dir = data_dir
+        self.calls: list[tuple[str, object, HouseholdSettings]] = []
+        self.codes = {"inbox": 0, "cycle": 0}
+
+    def step(self, name):
+        async def run(args, settings):
+            self.calls.append((name, args, load_settings(self.data_dir, HID)))
+            return self.codes[name]
+
+        return run
+
+    @property
+    def names(self) -> list[str]:
+        return [n for n, _, _ in self.calls]
+
+
+@pytest.fixture
+def steps(tmp_path, monkeypatch):
+    s = Steps(tmp_path)
+    monkeypatch.setattr(cli, "_inbox", s.step("inbox"))
+    monkeypatch.setattr(cli, "_run", s.step("cycle"))
+    return s
+
+
+def _scheduled(tmp_path, *extra: str) -> int:
+    args = ["scheduled", "--household", str(EXAMPLE), "--data-dir", str(tmp_path)]
+    return cli.main([*args, *extra])
+
+
+MAILBOX = ("--mailbox-dir", str(FIXTURES / "mail"))
+
+
+def test_off_by_default_runs_nothing_and_writes_nothing(tmp_path, steps, capsys):
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    out = capsys.readouterr().out
+    assert "schedule off" in out and "not due" in out
+    assert steps.calls == []
+    assert not settings_path(tmp_path, HID).exists()
+
+
+def test_off_never_runs_however_long_ago_the_last_cycle(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.OFF, last_cycle_started_at=NOW - timedelta(400))
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.calls == [] and "not due" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("schedule", "days_ago", "due"),
+    [
+        (Schedule.WEEKLY, None, True),
+        (Schedule.WEEKLY, 7, True),
+        (Schedule.WEEKLY, 6, False),
+        (Schedule.MONTHLY, None, True),
+        (Schedule.MONTHLY, 30, True),
+        (Schedule.MONTHLY, 29, False),
+        (Schedule.MONTHLY, 7, False),
+    ],
+)
+def test_weekly_and_monthly_due_and_not_due(tmp_path, steps, capsys, schedule, days_ago, due):
+    # Started 30 seconds later in the day than this check: dates count, not hours.
+    last = None if days_ago is None else NOW - timedelta(days=days_ago, seconds=-30)
+    _write(tmp_path, schedule=schedule, last_cycle_started_at=last)
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    out = capsys.readouterr().out
+    stored = load_settings(tmp_path, HID)
+    # The inbox is read at every daily check while the schedule is on.
+    assert stored.last_inbox_started_at == NOW
+    if due:
+        assert steps.names == ["inbox", "cycle"]  # the inbox first, then the cycle
+        assert "cycle: starting (due)" in out
+        assert stored.last_cycle_started_at == NOW
+        # The start was recorded before the cycle began.
+        assert steps.calls[1][2].last_cycle_started_at == NOW
+    else:
+        assert steps.names == ["inbox"]
+        assert "cycle: not due; next on or after" in out
+        assert stored.last_cycle_started_at == last
+    assert stored.schedule is schedule
+
+
+def test_the_cycle_gets_the_same_options_as_dbr_run(tmp_path, steps):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path) == 0
+    (_, args, _) = steps.calls[0]
+    assert args.searcher == "browser"  # the default: the bundled flows, which are empty
+    assert args.household == EXAMPLE and args.data_dir == tmp_path
+    assert args.flows is None and args.fixtures is None
+
+
+def test_the_inbox_is_skipped_without_a_mailbox(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "inbox: skipped (no mailbox is configured)" in out
+    assert steps.names == ["cycle"]
+    assert load_settings(tmp_path, HID).last_inbox_started_at is None
+
+
+@pytest.mark.parametrize("variable", ["DBR_MAIL_VAULT_URI", "DBR_IMAP_HOST"])
+def test_a_configured_mailbox_means_the_inbox_is_read(tmp_path, steps, monkeypatch, variable):
+    value = "https://kv-example.vault.azure.net/" if "VAULT" in variable else "imap.example.test"
+    monkeypatch.setenv(variable, value)
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(1))
+    assert _scheduled(tmp_path) == 0
+    assert steps.names == ["inbox"]
+
+
+@pytest.mark.parametrize("schedule", list(Schedule))
+def test_a_request_from_the_run_page_runs_a_cycle_and_is_cleared(tmp_path, steps, schedule):
+    _write(
+        tmp_path,
+        schedule=schedule,
+        run_requested_at=NOW - timedelta(minutes=3),
+        last_cycle_started_at=NOW - timedelta(days=1),
+    )
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "cycle"]
+    stored = load_settings(tmp_path, HID)
+    assert stored.run_requested_at is None and stored.last_cycle_started_at == NOW
+
+
+def test_an_old_request_is_ignored(tmp_path, steps, capsys):
+    _write(tmp_path, run_requested_at=NOW - timedelta(hours=2))
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.calls == [] and "not due" in capsys.readouterr().out
+
+
+def test_a_failed_step_is_the_exit_code_and_the_cycle_still_runs(tmp_path, steps):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    steps.codes["inbox"] = 1
+    assert _scheduled(tmp_path, *MAILBOX) == 1
+    assert steps.names == ["inbox", "cycle"]
+
+
+def test_a_start_that_cannot_be_recorded_runs_nothing(tmp_path, steps, monkeypatch, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("/data/state/settings/example-family.yaml")
+
+    monkeypatch.setattr(cli, "update_settings", refuse)
+    assert _scheduled(tmp_path, *MAILBOX) == 2
+    err = capsys.readouterr().err
+    assert "settings file not written (PermissionError); nothing was run" in err
+    assert "/data" not in err
+    assert steps.calls == []
+
+
+def test_an_invalid_settings_file_stops_without_echoing_it(tmp_path, steps, capsys):
+    path = settings_path(tmp_path, HID)
+    path.parent.mkdir(parents=True)
+    path.write_text("schedule: every-hour-please\n")
+    assert _scheduled(tmp_path, *MAILBOX) == 2
+    err = capsys.readouterr().err
+    assert "schedule" in err and "every-hour-please" not in err
+    assert steps.calls == []
+
+
+def test_without_a_household_it_explains(tmp_path, steps, capsys):
+    assert cli.main(["scheduled", "--data-dir", str(tmp_path)]) == 2
+    assert "household" in capsys.readouterr().err and steps.calls == []
+
+
+FIXTURE_CYCLE = (
+    "--catalog",
+    str(FIXTURES / "search_catalog.yaml"),
+    "--searcher",
+    "fixtures",
+    "--fixtures",
+    str(FIXTURES / "search"),
+)
+
+
+def test_end_to_end_on_fixtures_reads_saved_mail_then_runs_a_cycle(tmp_path, capsys):
+    _write(tmp_path, schedule=Schedule.MONTHLY)
+    code = _scheduled(tmp_path, *FIXTURE_CYCLE, *MAILBOX)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"household {HID} · inbox" in out  # dbr inbox's summary
+    assert "cycle: starting (due)" in out and "sending off" in out
+    assert out.index("· inbox") < out.index("cycle: starting")
+    assert not any(n in out for n in NAMES)
+    assert load_settings(tmp_path, HID).last_cycle_started_at == NOW
+
+
+def test_the_inbox_step_reads_only_the_imap_document(tmp_path, monkeypatch, capsys):
+    """The daily check reads untrusted mail first and never asks for the SMTP settings
+    (with sending off, the cycle opens no mail vault at all)."""
+    store = MemorySecretStore()
+    monkeypatch.setenv("DBR_MAIL_VAULT_URI", "https://kv-example.vault.azure.net/")
+    monkeypatch.setattr(cli, "store_for", lambda settings, client_id=None: store)
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 0
+    out = capsys.readouterr().out
+    assert store.reads == [IMAP_SECRET]
+    assert "the mailbox is not set up yet" in out and "cycle: starting" in out

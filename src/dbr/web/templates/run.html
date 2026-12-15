@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Run{% endblock %}
+{% block content %}
+<h1>Run</h1>
+{% if saved %}<p class="ok">Saved. The next daily check follows the new schedule.</p>{% endif %}
+{% if started == "cycle" %}<p class="ok">The cycle job was started. It reads the inbox, then runs one cycle; the Overview shows the results when it ends, usually within minutes.</p>{% endif %}
+{% if started == "inbox" %}<p class="ok">The inbox job was started. The Inbox page shows what it read when it ends.</p>{% endif %}
+{% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
+{% if errors %}
+<div class="errors" role="alert"><p>Not done:</p>
+<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+
+{% if sending_enabled %}
+<section class="gate on"><h2>Sending is ON</h2>
+<p>A cycle may send removal requests. Only the owner changes this, outside this page.</p></section>
+{% else %}
+<section class="gate off"><h2>Sending is off</h2>
+<p>A cycle writes requests and holds them; nothing is sent. This page cannot change that.</p></section>
+{% endif %}
+{% if not ctx.flows %}
+<p class="small">No broker has a search flow yet, so a cycle visits no broker site: every
+broker is recorded as "no flow". Flows are added only after each is checked against the
+broker's own site, and only with your yes.</p>
+{% endif %}
+
+{% if ctx.household %}
+<dl class="facts">
+  <dt>Last cycle started</dt><dd>{{ last_cycle or "never" }}</dd>
+  <dt>Last inbox read started</dt><dd>{{ last_inbox or "never" }}</dd>
+  <dt>Next scheduled cycle</dt><dd>{% if stored and stored.schedule != "off" %}{% if next_cycle %}at the first daily check on or after {{ next_cycle.isoformat() }} (UTC){% else %}at the next daily check{% endif %}{% else %}none (schedule off){% endif %}</dd>
+  {% if pending %}<dt>Requested</dt><dd>a cycle was requested and has not started yet</dd>{% endif %}
+</dl>
+
+<h2>Start now</h2>
+{% if run_problems %}
+<section class="notice">
+<p>Starting a job is not available here:</p>
+<ul>{% for p in run_problems %}<li>{{ p }}</li>{% endfor %}</ul>
+<p class="small">On Azure, Terraform Web sets {% for v in env_vars %}<code>{{ v }}</code>{% if not loop.last %} and {% endif %}{% endfor %}
+to the two jobs, and grants this app's identity Container Apps Jobs Operator on them.</p>
+</section>
+{% else %}
+<form method="post" action="/run/cycle" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Start a cycle now</button>
+</form>
+<form method="post" action="/run/inbox" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Read the inbox now</button>
+</form>
+<p class="small">Each button starts its job as it is configured, at most once in
+{{ interval_minutes }} minutes. A requested cycle runs if its job starts within
+{{ request_minutes }} minutes. Nothing you type here reaches a job.</p>
+{% endif %}
+
+<h2>Schedule</h2>
+<p class="small">The cycle job runs a check once a day. The schedule decides whether that
+check runs a cycle.</p>
+{% if stored %}
+<form method="post" action="/run/schedule">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <fieldset>
+    <legend>How often a cycle runs</legend>
+    {% for value, label, meaning in choices %}
+    <label class="choice"><input type="radio" name="schedule" value="{{ value }}" {% if stored.schedule == value %}checked{% endif %}>
+      {{ label }} <span class="small">({{ meaning }})</span></label>
+    {% endfor %}
+  </fieldset>
+  <p><button type="submit">Save schedule</button></p>
+</form>
+{% endif %}
+{% endif %}
+{% endblock %}

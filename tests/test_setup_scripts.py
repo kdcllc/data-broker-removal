@@ -277,6 +277,7 @@ def test_azure_unconditioned_rbac_administrator_is_replaced(box):
         "Key_Vault_Secrets_User",
         "Key_Vault_Secrets_Officer",  # the web UI's identity, on the mail vault only
         "Cognitive_Services_OpenAI_User",
+        "Container_Apps_Jobs_Operator",  # the web UI's identity, on the two jobs only
     ):
         assert f"role-{role}" in condition, role
     assert "--condition-version 2.0" in condition
