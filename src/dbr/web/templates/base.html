@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{% block title %}dbr{% endblock %} · data-broker removal</title>
+<link rel="stylesheet" href="/static/dbr.css">
+</head>
+<body>
+<header class="bar">
+  <span class="brand">Data-broker removal</span>
+  <nav>
+    <a href="/" {% if nav == "/" %}aria-current="page"{% endif %}>Overview</a>
+    <a href="/family" {% if nav.startswith("/family") %}aria-current="page"{% endif %}>Family</a>
+    <a href="/brokers" {% if nav == "/brokers" %}aria-current="page"{% endif %}>Brokers</a>
+    <a href="/inbox" {% if nav == "/inbox" %}aria-current="page"{% endif %}>Inbox</a>
+    <a href="/history" {% if nav == "/history" %}aria-current="page"{% endif %}>History</a>
+  </nav>
+  <span class="who">
+    {% if sending_enabled %}<span class="badge on">sending ON</span>{% else %}<span class="badge off">sending off</span>{% endif %}
+    {% if display_name %}<span class="name">{{ display_name }}</span>{% endif %}
+  </span>
+</header>
+<main>
+{% if ctx is defined and ctx.household_error %}<p class="notice">{{ ctx.household_error }}</p>{% endif %}
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

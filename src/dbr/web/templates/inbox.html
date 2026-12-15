@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Inbox{% endblock %}
+{% block content %}
+<h1>Inbox</h1>
+<p>Broker replies in the household's alias mailbox, counted per broker (each mail once,
+at its latest reading). Nothing from the mail text is shown or kept.</p>
+{% if rows %}
+<div class="scroll">
+<table>
+  <caption>Replies by kind</caption>
+  <thead><tr><th scope="col">Broker</th>{% for k in kinds %}<th scope="col" class="num">{{ status_label(k) }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for broker_id, c in rows %}
+  <tr><th scope="row">{% if broker_id %}{{ names.get(broker_id, broker_id) }}{% else %}Other senders{% endif %}</th>
+  {% for k in kinds %}<td class="num">{{ c.kinds.get(k, 0) }}</td>{% endfor %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+<table>
+  <caption>Confirmation links by status</caption>
+  <thead><tr><th scope="col">Broker</th>{% for s in links %}<th scope="col" class="num">{{ s.replace("_", " ") }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for broker_id, c in rows %}
+  <tr><th scope="row">{% if broker_id %}{{ names.get(broker_id, broker_id) }}{% else %}Other senders{% endif %}</th>
+  {% for s in links %}<td class="num">{{ c.links.get(s, 0) }}</td>{% endfor %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% elif ctx.household %}
+<p>No replies read yet.</p>
+{% endif %}
+{% endblock %}

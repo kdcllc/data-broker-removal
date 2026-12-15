@@ -25,4 +25,4 @@ upstream_domains: []
 
 One environment, `prod`. There is no dev environment.
 
-The job's user-assigned identity. Its roles are granted by the stacks that own each target (registry pull, Key Vault secrets), so this stack needs no upstream reads.
+Two user-assigned identities: the job's (`id-kdcllc-dbr-prod`) and the web UI's (`id-kdcllc-dbr-web-prod`). Their roles are granted by the stacks that own each target (registry pull, Key Vault secrets), so this stack needs no upstream reads. The web UI's identity gets only AcrPull on the registry and Key Vault Secrets User on each of its own three secrets, never the vault-wide role the job holds.

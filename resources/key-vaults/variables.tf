@@ -23,3 +23,19 @@ variable "tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "web_secret_names" {
+  description = "The web UI's Key Vault secrets; keep equal to the web stack's *_kv_name variables"
+  type        = list(string)
+  default     = ["dbr-web-secret", "dbr-web-allowed-principal-ids", "dbr-web-auth-client-secret"]
+}
+
+variable "web_secrets_ready" {
+  description = <<-EOT
+    Grant the web UI's identity Key Vault Secrets User on each of web_secret_names.
+    Set to true only after the owner has added those secrets: a role assignment at a
+    secret's scope fails while the secret does not exist.
+  EOT
+  type        = bool
+  default     = false
+}

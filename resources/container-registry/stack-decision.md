@@ -27,4 +27,4 @@ upstream_domains:
 
 One environment, `prod`. There is no dev environment.
 
-Basic registry with the admin user off. The job identity gets AcrPull; the principal running Terraform gets AcrPush so the image workflow can push.
+Basic registry with the admin user off. The job identity and the web UI's identity (`id-kdcllc-dbr-web-prod`) each get AcrPull; the principal running Terraform gets AcrPush so the image workflow can push.

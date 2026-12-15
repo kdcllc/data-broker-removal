@@ -13,6 +13,12 @@ variable "environment" {
   type        = string
 }
 
+variable "name_segment" {
+  description = "Optional segment that tells identities of one workload apart, e.g. web"
+  type        = string
+  default     = ""
+}
+
 variable "location" {
   description = "The Azure region where the resource will be created"
   type        = string

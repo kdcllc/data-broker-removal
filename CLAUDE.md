@@ -17,8 +17,10 @@ dependencies with `uv add` / `uv remove` and commit the updated `uv.lock`; CI ru
 Terraform lives in `modules/` (library modules) and `resources/<domain>/` (one stack
 per domain, `envs/prod.tfvars`, `stack-decision.md`). Follow the kdcllc-azure
 `terraform-azure` conventions: `providers.tf` only, cross-stack reads through `data`
-blocks only, never apply or destroy from an agent session. The job's
-`DBR_SENDING_ENABLED` stays `"false"`. See `docs/DEPLOY.md`.
+blocks only, never apply or destroy from an agent session. The job's (and the web
+app's) `DBR_SENDING_ENABLED` stays `"false"`. The web UI lives in its own stack,
+`resources/web`, and its container app is created internal and made external only after
+built-in sign-in is in place. See `docs/DEPLOY.md`.
 
 ## Non-negotiables
 
@@ -42,6 +44,9 @@ blocks only, never apply or destroy from an agent session. The job's
 - **No live network calls in tests.** Use the fixture searcher, recording transport and a
   canned MAF chat client.
 - **No manual steps in the workflow.** Unsure matches are rechecked next cycle, not asked.
+- **The web UI never sends, searches, opens links or changes the send gate;** it is
+  owner-only behind Entra sign-in, or loopback-only locally (`dbr web --local`). Its only
+  write is the household file, atomically, with a backup in the data directory.
 - **No unverified broker flows.** No real broker flow is added without being captured and
   verified against that broker's live site; no CAPTCHA solving, one page per person per
   broker per cycle.

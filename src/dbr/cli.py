@@ -6,6 +6,7 @@
     dbr run --household ... --searcher browser              # headless Chromium
     dbr inbox --household ...                               # read broker replies (IMAP)
     dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
+    dbr web --local                                         # the owner's web UI, loopback only
 
 Output shows ids and counts, never names or contact details.
 """
@@ -74,6 +75,20 @@ def _parser() -> argparse.ArgumentParser:
         "--mailbox-dir",
         type=Path,
         help="read saved *.eml files from this directory instead of IMAP",
+    )
+    web = sub.add_parser(
+        "web", help="the owner's web UI (needs the web extra: uv sync --extra web)"
+    )
+    web.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="address to bind (default 127.0.0.1; the container app passes 0.0.0.0)",
+    )
+    web.add_argument("--port", type=int, default=8000, help="port (default 8000)")
+    web.add_argument(
+        "--local",
+        action="store_true",
+        help="no sign-in, loopback only (127.0.0.1, ::1 or localhost)",
     )
     return p
 
@@ -309,6 +324,47 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _web(args: argparse.Namespace, settings: Settings) -> int:
+    """Serve the web UI. It never sends, searches, opens links or changes the gate."""
+    from dbr.web.settings import WebSettings, WebSettingsError
+
+    host = args.host
+    if not 0 < args.port < 65536:
+        print("dbr: --port must be a port number", file=sys.stderr)
+        return 2
+    try:
+        web = WebSettings.from_env(local=args.local)
+        web.check_host(host)
+    except WebSettingsError as exc:
+        print(f"dbr: web: {exc}", file=sys.stderr)
+        return 2
+    try:
+        import uvicorn
+
+        from dbr.web.app import create_app
+    except ImportError as exc:
+        print(
+            f"dbr: web UI unavailable ({exc.name or 'missing package'}). "
+            "Install with: uv sync --extra web",
+            file=sys.stderr,
+        )
+        return 2
+    print(
+        f"dbr web: {web.auth} mode on {host}:{args.port}; sending: "
+        + ("ON" if settings.sending_enabled else "off")
+    )
+    uvicorn.run(
+        create_app(settings, web),
+        host=host,
+        port=args.port,
+        access_log=False,  # no paths, queries or client addresses in the log
+        server_header=False,
+        proxy_headers=False,
+        log_level="warning",
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -321,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
         return _check(args, settings)
     if args.command == "inbox":
         return asyncio.run(_inbox(args, settings))
+    if args.command == "web":
+        return _web(args, settings)
     return asyncio.run(_run(args, settings))
 
 

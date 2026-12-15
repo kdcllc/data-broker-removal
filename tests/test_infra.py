@@ -1,6 +1,7 @@
 """Guards on the Azure infrastructure. The repo is public and sending stays off."""
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -11,7 +12,7 @@ MODULES = sorted(p for p in (ROOT / "modules").iterdir() if p.is_dir())
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
-def test_six_domain_stacks():
+def test_seven_domain_stacks():
     assert [p.name for p in STACKS] == [
         "container-apps",
         "container-registry",
@@ -19,6 +20,7 @@ def test_six_domain_stacks():
         "key-vaults",
         "observability",
         "storage",
+        "web",
     ]
 
 
@@ -70,3 +72,211 @@ def test_pull_requests_never_apply():
         text = wf.read_text()
         assert "terraform_action: ${{ inputs.terraform_action || 'plan' }}" in text, wf.name
         assert "AZURE_DEPLOY_ENABLED" in text, wf.name
+
+
+def _block(text: str, header: str) -> str:
+    """The body of a top-level HCL block, by its header line."""
+    start = text.index(header)
+    depth = 0
+    for i, ch in enumerate(text[start:], start):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    raise AssertionError(header)
+
+
+def test_every_sending_setting_in_infrastructure_is_false():
+    for f in (ROOT / "resources").rglob("*.tf"):
+        for value in re.findall(r"DBR_SENDING_ENABLED\s*=\s*(\S+)", f.read_text()):
+            assert value == '"false"', f
+
+
+WEB = ROOT / "resources" / "web"
+WEB_SECRETS = ("dbr-web-secret", "dbr-web-allowed-principal-ids", "dbr-web-auth-client-secret")
+
+
+def _tf(stack: Path) -> str:
+    return "".join(p.read_text() for p in sorted(stack.glob("*.tf")))
+
+
+def test_the_job_stack_holds_no_web_resources():
+    stack = ROOT / "resources" / "container-apps"
+    text = _tf(stack).lower()
+    assert "web" not in text and "azapi" not in text and "container_app_auth" not in text
+    assert "web" not in (stack / "envs" / "prod.tfvars").read_text().lower()
+    decision = (stack / "stack-decision.md").read_text()
+    assert "container_app_auth" not in decision and "azapi" not in decision.lower()
+    flow = (ROOT / ".github" / "workflows" / "terraform-container-apps.yaml").read_text()
+    assert "WEB_AUTH_CLIENT_ID" not in flow and "environment_tf_vars" not in flow
+
+
+def test_web_stack_runs_the_ui_owner_only_scale_to_zero_and_sends_nothing():
+    main = (WEB / "main.tf").read_text()
+    web = _block(main, 'module "web_app"')
+    assert '"../../modules/container_app"' in web
+    assert re.search(r'args\s*=\s*\["web", "--host", "0\.0\.0\.0"\]', web)
+    assert re.search(r'DBR_SENDING_ENABLED\s*=\s*"false"', web)
+    assert re.search(r'DBR_WEB_AUTH\s*=\s*"entra"', web)
+    assert re.search(r"min_replicas\s*=\s*0\b", web)
+    assert re.search(r"max_replicas\s*=\s*1\b", web)
+    assert re.search(r"target_port\s*=\s*8000\b", web)
+    assert "external_enabled" not in web  # the module creates it internal
+    assert "data.azurerm_user_assigned_identity.web.id" in web  # its own identity
+    assert "data.azurerm_container_app_environment.this.id" in web
+    assert "data.azurerm_container_app_environment_storage.data.name" in web
+    assert "DBR_WEB_SECRET" in web and "DBR_WEB_ALLOWED_PRINCIPAL_IDS" in web
+    assert "vault_uri}secrets/" in web  # Key Vault references, never values
+    auth = _block(main, 'module "web_auth"')
+    assert "module.web_app.id" in auth and "var.web_auth_client_id" in auth
+    data = (WEB / "data.tf").read_text()
+    assert "terraform_remote_state" not in _tf(WEB)
+    for block in (
+        'data "azurerm_user_assigned_identity" "web"',
+        'data "azurerm_container_app_environment" "this"',
+        'data "azurerm_container_app_environment_storage" "data"',
+        'data "azurerm_container_registry" "this"',
+        'data "azurerm_key_vault" "this"',
+    ):
+        assert block in data, block
+    assert 'name                = "id-${var.organization_name}-${var.resource}-web-' in data
+    assert 'data "azurerm_storage_account"' not in data  # no account key in this state
+    assert "tfstate.dbr.web.prod" in (WEB / "stack-decision.md").read_text()
+
+
+def test_web_app_module_starts_internal_and_https_only():
+    module = (ROOT / "modules" / "container_app" / "main.tf").read_text()
+    ingress = _block(module, "ingress {")
+    assert re.search(r"external_enabled\s*=\s*false\b", ingress)
+    assert re.search(r"allow_insecure_connections\s*=\s*false\b", ingress)
+    lifecycle = _block(module, "lifecycle {")
+    assert re.search(r"ignore_changes\s*=\s*\[ingress\[0\]\.external_enabled\]", lifecycle)
+    variables = (ROOT / "modules" / "container_app" / "variables.tf").read_text()
+    assert 'variable "external_enabled"' not in variables
+    assert re.search(r'variable "min_replicas".*?default\s*=\s*0\b', variables, re.S)
+    assert "key_vault_secret_id" in module and re.search(r"\bvalue\s*=\s*secret", module) is None
+
+
+def test_ingress_turns_external_only_after_sign_in_and_back_before_it_goes():
+    main = (ROOT / "modules" / "container_app_auth" / "main.tf").read_text()
+    auth = _block(main, 'resource "azapi_resource" "this"')
+    assert "Microsoft.App/containerApps/authConfigs@" in auth
+    assert "azapi_update_resource" not in main  # never reads and rewrites the whole app
+    switch = _block(main, 'resource "azapi_resource_action" "external_ingress"')
+    assert '"Microsoft.App/containerApps@2024-03-01"' in switch
+    assert "resource_id = var.container_app_id" in switch
+    assert re.search(r'method\s*=\s*"PATCH"', switch)
+    assert re.search(r'when\s*=\s*"apply"', switch)
+    assert re.search(r"external\s*=\s*true", switch)
+    assert re.search(r"depends_on\s*=\s*\[azapi_resource\.this\]", switch)
+    close = _block(main, 'resource "azapi_resource_action" "internal_before_sign_in_goes"')
+    assert re.search(r'when\s*=\s*"destroy"', close)
+    assert re.search(r'method\s*=\s*"PATCH"', close)
+    assert re.search(r"external\s*=\s*false", close)
+    assert re.search(r"depends_on\s*=\s*\[azapi_resource\.this\]", close)
+    assert main.index('resource "azapi_resource" "this"') < main.index(
+        'resource "azapi_resource_action" "external_ingress"'
+    )
+    for doc in (ROOT / "docs" / "DEPLOY.md", WEB / "stack-decision.md"):
+        assert "azapi_update_resource" not in doc.read_text(), doc.name
+
+
+def test_web_sign_in_never_allows_anonymous_access():
+    auth = ROOT / "modules" / "container_app_auth"
+    main = (auth / "main.tf").read_text()
+    assert re.search(r"enabled\s*=\s*true", _block(main, "platform = {"))
+    assert re.search(r"requireHttps\s*=\s*true", main)
+    assert "excludedPaths" not in main and "AllowAnonymous" not in main
+    variables = (auth / "variables.tf").read_text()
+    assert '["RedirectToLoginPage", "Return401"]' in variables
+    for providers in (auth / "providers.tf", WEB / "providers.tf"):
+        text = providers.read_text()
+        assert re.search(r'source\s*=\s*"Azure/azapi"', text)
+        assert re.search(r'version\s*=\s*">= 2\.0\.0, < 3\.0\.0"', text)
+
+
+def test_web_ids_are_variables_with_no_default_passed_only_to_the_web_stack():
+    variables = (WEB / "variables.tf").read_text()
+    client = _block(variables, 'variable "web_auth_client_id"')
+    assert not re.search(r"^\s*default\s*=", client, re.M)
+    assert "web_auth_client_id" not in (WEB / "envs" / "prod.tfvars").read_text()
+    base = (ROOT / ".github" / "workflows" / "tf-deploy-base.yaml").read_text()
+    assert "WEB_AUTH_CLIENT_ID" not in base and "web_auth_client_id" not in base
+    assert "environment_tf_vars:" in base
+    flows = (ROOT / ".github" / "workflows").glob("terraform-*.yaml")
+    users = [f.name for f in flows if "WEB_AUTH_CLIENT_ID" in f.read_text()]
+    assert users == ["terraform-web.yaml"]
+
+
+def test_web_workflow_follows_the_per_domain_pattern():
+    flow = (ROOT / ".github" / "workflows" / "terraform-web.yaml").read_text()
+    assert "uses: ./.github/workflows/tf-deploy-base.yaml" in flow
+    assert "working_directory: resources/web" in flow
+    assert "backend_state_key: tfstate.dbr.web.${{ inputs.environment || 'prod' }}" in flow
+    assert "environment_tf_vars: web_auth_client_id=WEB_AUTH_CLIENT_ID" in flow
+    for path in (
+        "'resources/web/**'",
+        "'modules/container_app/**'",
+        "'modules/container_app_auth/**'",
+        "'modules/resource_group/**'",
+    ):
+        assert path in flow, path
+    used = set(
+        re.findall(r'source\s*=\s*"\.\./\.\./(modules/[a-z_]+)"', (WEB / "main.tf").read_text())
+    )
+    assert used and all(f"'{m}/**'" in flow for m in used), used
+    assert "confirm_destroy: ${{ inputs.confirm_destroy || false }}" in flow
+
+
+def test_web_identity_has_only_pull_and_its_three_secrets():
+    identity = (ROOT / "resources" / "identity" / "main.tf").read_text()
+    web_id = _block(identity, 'module "web_identity"')
+    assert re.search(r'name_segment\s*=\s*"web"', web_id)
+    module = (ROOT / "modules" / "user_assigned_identity" / "main.tf").read_text()
+    assert "var.name_segment" in module
+    registry = (ROOT / "resources" / "container-registry" / "main.tf").read_text()
+    pull = _block(registry, 'module "web_pulls_images"')
+    assert '"AcrPull"' in pull and "data.azurerm_user_assigned_identity.web" in pull
+    assert "module.container_registry.id" in pull
+    vault = (ROOT / "resources" / "key-vaults" / "main.tf").read_text()
+    secrets = _block(vault, 'module "web_reads_its_secrets"')
+    assert '"../../modules/role_assignments"' in secrets
+    assert '"Key Vault Secrets User"' in secrets
+    assert 'name => "${module.key_vault.id}/secrets/${name}"' in secrets
+    assert "data.azurerm_user_assigned_identity.web" in secrets
+    assert re.search(
+        r"for name in var\.web_secret_names :.*\n\s*if var\.web_secrets_ready", secrets
+    )
+    assert "for_each" in (ROOT / "modules" / "role_assignments" / "main.tf").read_text()
+    # The web identity gets no vault-wide role; the job's stays as it was.
+    roles = re.findall(r'module "(\w+)"', vault)
+    assert roles == ["resource_group", "key_vault", "job_reads_secrets", "web_reads_its_secrets"]
+    # Both stacks name the same three secrets.
+    for stack in ("key-vaults", "web"):
+        text = (ROOT / "resources" / stack / "variables.tf").read_text()
+        for name in WEB_SECRETS:
+            assert f'"{name}"' in text, (stack, name)
+
+
+def test_image_includes_the_web_extra():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert dockerfile.count("--extra web") == 2
+    assert "EXPOSE 8000" in dockerfile
+
+
+def test_environment_tf_vars_loop_does_not_glob():
+    base = (ROOT / ".github" / "workflows" / "tf-deploy-base.yaml").read_text()
+    loop = base.index("for pair in ${ENVIRONMENT_TF_VARS}")
+    off = base.rfind("set -f", 0, loop)
+    assert off != -1 and "done" not in base[off:loop]
+    done = base.index("done", loop)
+    assert "set +f" in base[done : done + 40]
+
+
+def test_deploy_doc_applies_identity_first_and_locks_out_with_a_placeholder():
+    doc = (ROOT / "docs" / "DEPLOY.md").read_text()
+    assert "set it to an empty value" not in doc
+    assert "`none`" in doc
+    assert re.search(r"existing deployment.{0,200}Terraform Identity", doc, re.S)
