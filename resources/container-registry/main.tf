@@ -31,6 +31,15 @@ module "job_pulls_images" {
   principal_id         = data.azurerm_user_assigned_identity.this.principal_id
 }
 
+# The web UI pulls the same image with its own identity.
+module "web_pulls_images" {
+  source = "../../modules/role_assignment"
+
+  scope                = module.container_registry.id
+  role_definition_name = "AcrPull"
+  principal_id         = data.azurerm_user_assigned_identity.web.principal_id
+}
+
 # The pipeline identity that runs Terraform also pushes the image, so it gets
 # AcrPush here. Its object ID comes from the login, never from tfvars.
 module "pipeline_pushes_images" {

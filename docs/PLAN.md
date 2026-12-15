@@ -35,6 +35,16 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 | Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Built: IMAP read-only; sender authenticated only from the topmost, raw, plain Authentication-Results of our own server (`DBR_IMAP_AUTHSERV_ID`, provider must strip incoming ones), unproven senders recorded unverified; rules plus optional model; a link opened only when the mail answers one of our requests, holds exactly one link on the broker's site, asks to confirm, and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone), plain GET (no browser, 30 s in all), redirects followed by hand on the broker's domain only, behind the send gate; a mail that never fetches is skipped after three runs |
 | Repair | When a site flow breaks, propose and test a fixed flow against saved pages | Planned |
 
+## Web UI
+
+| Piece | Choice | State |
+|-------|--------|-------|
+| Owner's web UI (`dbr web`) | FastAPI and Jinja2, server-rendered, plain forms, no JavaScript; a scale-to-zero container app in the job's environment, from its own `web` stack with its own identity (AcrPull and its three Key Vault secrets only), created internal and switched to external only after Container Apps built-in sign-in (Entra ID) is in place, plus the app's own allow-list of owner object IDs; cross-site form posts refused; locally loopback-only with no sign-in, answering only loopback Host names | Built: overview (send gate shown read-only, counts per member), family (add, edit, remove members, never the last one; atomic write, re-checked before writing, with private backups kept up to 30 days), brokers (person by broker status), inbox (counts only), history (evidence log, ids only). It never sends, searches, opens links or changes the gate |
+
+Per-letter approval (a queue where the owner approves each request before it goes) was
+considered and left out: the owner decided on no manual steps, and the send gate is the
+one control. It can be offered later as an option if the owner asks for it.
+
 ## Hurdles, with no manual steps
 
 | Hurdle | Approach |
@@ -56,8 +66,8 @@ Each phase goes through the agent-kit `/feature` workflow.
 1. **Agent core (this PR).** Models with `household_id`, per-member profiles with consent,
    scout/match/request/outbox agents, MAF workflow with checkpoints, evidence log, CLI,
    tests and CI with secret scanning.
-2. **Workers on Azure.** Container Apps infrastructure first: six Terraform domain
-   stacks, the `dbr` image and per-stack plan/apply workflows (see `DEPLOY.md`); the
+2. **Workers on Azure.** Container Apps infrastructure first: Terraform domain
+   stacks (seven with the web UI's), the `dbr` image and per-stack plan/apply workflows (see `DEPLOY.md`); the
    job runs `dbr check` until the browser worker lands. Then broker catalog import (contact channels from each broker's own
    privacy page or an open dataset), Playwright browser worker, email transport from a
    dedicated alias mailbox, Container Apps jobs and Key Vault (Terraform), monthly

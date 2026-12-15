@@ -39,6 +39,15 @@ on:
         required: false
         type: boolean
         default: false
+      environment_tf_vars:
+        description: >-
+          Terraform variables taken from variables (not secrets) of the GitHub
+          environment, as space-separated terraform_name=GITHUB_VARIABLE pairs, e.g.
+          "some_input=SOME_VARIABLE". Each is passed to plan as
+          TF_VAR_<terraform_name>; a missing variable fails the plan. Empty = none.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   id-token: write
@@ -197,8 +206,32 @@ jobs:
 
       - name: Terraform Plan
         id: plan
+        env:
+          ENVIRONMENT_TF_VARS: ${{ inputs.environment_tf_vars }}
+          # Only the job's GitHub environment variables (never secrets), and only when
+          # a caller asked for some.
+          GITHUB_VARS_JSON: ${{ inputs.environment_tf_vars != '' && toJSON(vars) || '{}' }}
         run: |
           echo "📋 Creating Terraform plan..."
+
+          # Split on spaces only: no glob expansion of the entries.
+          set -f
+          for pair in ${ENVIRONMENT_TF_VARS}; do
+            tf_name="${pair%%=*}"
+            gh_name="${pair#*=}"
+            if [[ ! "${tf_name}" =~ ^[a-z][a-z0-9_]*$ || ! "${gh_name}" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+              echo "::error::environment_tf_vars entries look like terraform_name=GITHUB_VARIABLE (got '${pair}')"
+              exit 1
+            fi
+            value="$(jq -r --arg n "${gh_name}" '.[$n] // empty' <<<"${GITHUB_VARS_JSON}")"
+            if [ -z "${value}" ]; then
+              echo "::error::Set the ${gh_name} variable in the ${{ inputs.environment }} GitHub environment (passed to Terraform as ${tf_name})."
+              exit 1
+            fi
+            export "TF_VAR_${tf_name}=${value}"
+            echo "Passing ${gh_name} as TF_VAR_${tf_name}"
+          done
+          set +f
 
           set +e
           if [ "${{ inputs.terraform_action }}" = "destroy" ]; then

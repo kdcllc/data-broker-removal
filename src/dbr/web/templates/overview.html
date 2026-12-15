@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Overview</h1>
+{% if sending_enabled %}
+<section class="gate on">
+  <h2>Sending is on</h2>
+  <p>Requests go out through the outbox for family members with recorded consent.</p>
+</section>
+{% else %}
+<section class="gate off">
+  <h2>Sending is off: nothing is sent</h2>
+  <p>Every removal request is written and held. No mail is sent, no form is submitted
+  and no confirmation link is opened.</p>
+</section>
+{% endif %}
+<p class="small">This page shows the send gate and cannot change it. It changes only
+after the owner says yes, and then in the deployment setting
+<code>DBR_SENDING_ENABLED</code> of the job (and of this app, kept the same).</p>
+
+<dl class="facts">
+  <dt>Last cycle (UTC)</dt><dd>{{ status.last_cycle_at if status and status.last_cycle_at else "none yet" }}</dd>
+  <dt>Last inbox run (UTC)</dt><dd>{{ status.last_inbox_at if status and status.last_inbox_at else "none yet" }}</dd>
+  {% if ctx.household %}<dt>Household</dt><dd>{{ ctx.household.id }}</dd>{% endif %}
+</dl>
+{% if status and status.unreadable_lines %}<p class="notice">{{ status.unreadable_lines }} evidence line(s) could not be read and were left out.</p>{% endif %}
+
+{% if rows %}
+<table>
+  <caption>Per family member</caption>
+  <thead><tr>
+    <th scope="col">Member</th><th scope="col">Consent</th>
+    <th scope="col" class="num">Listings found</th><th scope="col" class="num">Requests written</th>
+    <th scope="col" class="num">Sent</th><th scope="col" class="num">Confirmed removed</th>
+    <th scope="col" class="num">Waiting</th><th scope="col" class="num">Blocked / skipped</th>
+  </tr></thead>
+  <tbody>
+  {% for row in rows %}{% set c = row.counts %}
+  <tr>
+    <th scope="row">{{ row.member.full_name }}</th>
+    <td>{% if row.member.may_act %}{{ row.member.consent }}{% else %}<span class="badge off">none: skipped</span>{% endif %}</td>
+    <td class="num">{{ c.listings_found if c else 0 }}</td>
+    <td class="num">{{ c.requests_written if c else 0 }}</td>
+    <td class="num">{{ c.sent if c else 0 }}</td>
+    <td class="num">{{ c.confirmed if c else 0 }}</td>
+    <td class="num">{{ c.waiting if c else 0 }}</td>
+    <td class="num">{{ c.blocked_skipped if c else 0 }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="small">Waiting: requests written and not yet confirmed or rejected (held,
+sent, or asking for more). Blocked / skipped: broker searches that were blocked, have no
+search flow yet or failed, and requests with no channel. Confirmed counts only replies
+from an authenticated broker sender.</p>
+{% elif ctx.household %}
+<p>No family members yet. <a href="/family/new">Add one</a>.</p>
+{% endif %}
+{% endblock %}

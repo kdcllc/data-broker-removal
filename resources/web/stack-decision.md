@@ -1,0 +1,73 @@
+---
+domain: web
+resource: dbr
+environments:
+  - prod
+region: eastus
+location: eastus
+subscription_id: "from the AZURE_SUBSCRIPTION_ID secret of the prod GitHub environment; never committed"
+region_in_path: false
+region_in_name: false
+region_in_key: false
+resource_group_layout: per-type
+resource_group_name: rg-kdcllc-dbr-web-prod
+working_directory: resources/web
+tfvars:
+  prod: envs/prod.tfvars
+state_keys:
+  prod: tfstate.dbr.web.prod
+module_sources:
+  - ../../modules/resource_group
+  - ../../modules/container_app
+  - ../../modules/container_app_auth
+providers:
+  - hashicorp/azurerm >= 5.0.0, < 6.0.0
+  - Azure/azapi >= 2.0.0, < 3.0.0 (sign-in and the ingress switch only)
+upstream_domains:
+  - identity
+  - key-vaults
+  - container-registry
+  - container-apps
+---
+# Stack decision record: web
+
+One environment, `prod`. There is no dev environment.
+
+The owner's web UI, `ca-kdcllc-dbr-web-prod`, in its own stack and state so the job's
+`container-apps` stack stays unchanged. It joins the job's Container Apps environment
+(`cae-kdcllc-dbr-prod`) and mounts the same `dbr-data` share, both read with `data`
+blocks, and runs the same image as `dbr web --host 0.0.0.0` with `DBR_WEB_AUTH=entra`
+and `DBR_SENDING_ENABLED=false`: HTTPS ingress only (plain HTTP is redirected), target
+port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
+
+- **Never public without sign-in.** `modules/container_app` always creates the app with
+  internal ingress and ignores later changes to `external_enabled`.
+  `modules/container_app_auth` then creates the authConfig (azapi
+  `Microsoft.App/containerApps/authConfigs@2024-03-01`) and only after it, through
+  `depends_on`, an `azapi_resource_action` (`method = "PATCH"`, `when = "apply"`)
+  sets `properties.configuration.ingress.external = true`, sending only that property
+  rather than reading and rewriting the whole app. On destroy the reverse holds: an
+  `azapi_resource_action` with `when = "destroy"` patches ingress back to internal
+  before the authConfig is deleted. azurerm 5.x has no resource for Container Apps
+  built-in authentication, hence azapi, bounded to 2.x.
+- **Sign-in settings.** Platform on, Entra ID provider,
+  `unauthenticatedClientAction = RedirectToLoginPage` (the API's form of "require
+  authentication"), HTTPS required; anonymous access and excluded paths are never set.
+- **Its own identity.** `id-kdcllc-dbr-web-prod` (identity stack) holds only AcrPull on
+  the registry (container-registry stack) and Key Vault Secrets User on each of its
+  three secrets, scoped `<vault id>/secrets/<name>` (key-vaults stack). It holds no
+  vault-wide role and none of the job's.
+- **Secrets.** `DBR_WEB_SECRET`, `DBR_WEB_ALLOWED_PRINCIPAL_IDS` and the sign-in client
+  secret are Container Apps secrets that reference version-less Key Vault secrets
+  (`dbr-web-secret`, `dbr-web-allowed-principal-ids`, `dbr-web-auth-client-secret`).
+  No value is in Terraform state, tfvars or the repo. **The three secrets must exist,
+  and the key-vaults stack must have granted them (`web_secrets_ready = true`), before
+  this stack is applied**; otherwise the app cannot read them and its creation fails.
+- **IDs.** The tenant comes from `data.azurerm_client_config` (the pipeline's own
+  sign-in). The app registration's client ID is `var.web_auth_client_id`, with no
+  default, passed only by `terraform-web.yaml` (`environment_tf_vars:
+  web_auth_client_id=WEB_AUTH_CLIENT_ID`) from the `prod` GitHub environment. Owner
+  object IDs live only in the Key Vault secret.
+- **Apply order.** identity, observability; key-vaults, container-registry, storage;
+  image; container-apps; the owner's secrets and `web_secrets_ready = true` in
+  key-vaults (applied again); then web.

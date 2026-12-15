@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Family{% endblock %}
+{% block content %}
+<h1>Family</h1>
+{% if saved %}<p class="ok">Saved. The previous household file was kept as a backup in the data directory.</p>{% endif %}
+{% if ctx.household %}
+<p>Each family member is a separate profile with a recorded consent. <strong>none</strong>
+means the agents skip that person. The next cycle uses these details.</p>
+<table>
+  <thead><tr><th scope="col">Member</th><th scope="col">Id</th><th scope="col">Consent</th><th scope="col">Places</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
+  <tbody>
+  {% for token, m in members %}
+  <tr>
+    <th scope="row">{{ m.full_name }}</th>
+    <td><code>{{ m.id }}</code></td>
+    <td>{% if m.may_act %}{{ m.consent }}{% else %}<span class="badge off">none: skipped</span>{% endif %}</td>
+    <td>{% for a in m.addresses %}{{ a.city }}, {{ a.state }}{% if not loop.last %}; {% endif %}{% endfor %}</td>
+    <td class="actions"><a href="/family/{{ token }}/edit">Edit</a> <a href="/family/{{ token }}/remove">Remove</a></td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5">No family members yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p><a class="button" href="/family/new">Add a family member</a></p>
+<p class="small">Saving rewrites the household file (comments in it are not kept).
+The household id, state of residence and reply mailbox are changed in the file itself.</p>
+{% endif %}
+{% endblock %}

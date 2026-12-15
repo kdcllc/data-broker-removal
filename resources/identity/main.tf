@@ -19,3 +19,18 @@ module "user_assigned_identity" {
   resource_group_name = module.resource_group.resource_group.name
   tags                = var.tags
 }
+
+# The owner's web UI has its own identity: it may pull the image and read its own
+# three Key Vault secrets, nothing the job can (granted by the registry and vault
+# stacks, which own those targets).
+module "web_identity" {
+  source = "../../modules/user_assigned_identity"
+
+  organization_name   = var.organization_name
+  resource            = var.resource
+  environment         = var.environment
+  location            = var.location
+  resource_group_name = module.resource_group.resource_group.name
+  name_segment        = "web"
+  tags                = var.tags
+}

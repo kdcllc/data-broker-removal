@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}{% if token %}Edit member{% else %}Add member{% endif %}{% endblock %}
+{% block content %}
+<h1>{% if token %}Edit family member{% else %}Add a family member{% endif %}</h1>
+{% if form.errors %}
+<div class="errors" role="alert"><p>Nothing was saved:</p>
+<ul>{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+<form method="post" action="{% if token %}/family/{{ token }}/edit{% else %}/family/new{% endif %}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <label>Id <span class="small">(lowercase letters, digits and dashes; not a name, for example parent-1)</span>
+    {% if token %}<input name="id" value="{{ form.id }}" disabled>{% else %}<input name="id" value="{{ form.id }}" required pattern="[a-z0-9][a-z0-9\-]{0,62}" autocomplete="off">{% endif %}
+  </label>
+  <label>Full name <input name="full_name" value="{{ form.full_name }}" required autocomplete="off"></label>
+  <label>Other names <span class="small">(one per line)</span><textarea name="other_names" rows="2">{{ form.other_names }}</textarea></label>
+  <label>Birth year <input name="birth_year" value="{{ form.birth_year }}" inputmode="numeric" autocomplete="off"></label>
+  <label>Cities <span class="small">(one per line, as City, ST, with a US state, DC or territory code)</span><textarea name="addresses" rows="3">{{ form.addresses }}</textarea></label>
+  <p class="small">Only city and state are shown and edited here. A street or postal code
+  already in the household file is kept for a line whose city and state stay the same;
+  change or remove that line and they are dropped. Two addresses in the same city and
+  state show as one line each but keep only one street. To change streets, edit the
+  household file itself.</p>
+  <label>Phones <span class="small">(one per line)</span><textarea name="phones" rows="2">{{ form.phones }}</textarea></label>
+  <label>Emails <span class="small">(one per line)</span><textarea name="emails" rows="2">{{ form.emails }}</textarea></label>
+  <label>Relatives <span class="small">(names, one per line)</span><textarea name="relatives" rows="2">{{ form.relatives }}</textarea></label>
+  <label>Consent
+    <select name="consent">
+    {% for c in consents %}<option value="{{ c }}" {% if c == form.consent %}selected{% endif %}>{{ c }}</option>{% endfor %}
+    </select>
+  </label>
+  <p class="small">self: you, the owner. agreed: an adult family member who agreed.
+  guardian: a minor you act for. none: not asked yet, so the agents skip this person.</p>
+  <p><button type="submit">Save</button> <a href="/family">Cancel</a></p>
+</form>
+{% endblock %}

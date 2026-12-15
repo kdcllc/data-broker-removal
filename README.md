@@ -151,6 +151,48 @@ uv run dbr inbox --household examples/household.example.yaml \
 It prints counts by kind and link status, unverified "removed" replies on their own
 line, whether sender checks are on, and `sending: off|ON`, never addresses or names. In Azure the mail settings are Container Apps secrets backed by Key Vault.
 
+## Web UI
+
+A small web page to see and steer the agent for your family. It reads the same data
+directory and household file as the job:
+
+- **Overview**: whether sending is on (shown, never changed here), the last cycle and
+  inbox run, and per family member the listings found, requests written, sent,
+  confirmed removed, waiting and blocked or skipped.
+- **Family**: each member with their consent; add, edit or remove a member. The
+  household file is checked with the same rules as `dbr check`, written atomically, and
+  the previous version is kept in `<data dir>/backups/` for up to 30 days. The last
+  member cannot be removed.
+- **Brokers**: each member's latest status at each broker, and which brokers have a
+  search flow.
+- **Inbox**: per broker, counts of reply kinds and link statuses. Nothing from mail text.
+- **History**: the evidence log, newest first, ids and statuses only.
+
+The UI never sends, searches a broker, opens a link or changes the send gate. URLs use
+opaque ids, never names; every form is CSRF-protected; pages carry a strict
+Content-Security-Policy and `Cache-Control: no-store`; nothing personal is logged.
+
+On your own computer, with no sign-in, bound to loopback only:
+
+```bash
+uv sync --extra web
+uv run dbr web --local          # http://127.0.0.1:8000
+```
+
+`dbr web` always binds 127.0.0.1 unless `--host` says otherwise. Locally it answers
+only requests addressed to 127.0.0.1, localhost or [::1] (so a look-alike host name
+cannot reach it from another web page) and refuses form posts from other sites. Removing
+the last family member is refused: a household needs at least one. Previous versions of
+the household file are kept in `<data dir>/backups/` (private to you) for up to 30
+days, at most the newest 20.
+
+On Azure it runs as a scale-to-zero container app behind Entra ID sign-in, for the
+signed-in owner only (`DBR_WEB_ALLOWED_PRINCIPAL_IDS`), from its own Terraform stack
+(`resources/web`) with its own identity. It is created internal and opened to the
+internet only after sign-in is in place, and in that mode `dbr web` refuses to start
+outside Azure Container Apps. Setup: see the "Web UI" section of
+[docs/DEPLOY.md](docs/DEPLOY.md).
+
 ## Status
 
 | Piece | State |
@@ -161,6 +203,7 @@ line, whether sender checks are on, and `sending: off|ON`, never addresses or na
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
 | Azure Container Apps infrastructure (Terraform, image, pipelines) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
+| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate |
 | Sending requests | Off until the owner says yes |
 
 ## Safety

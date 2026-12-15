@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Remove member{% endblock %}
+{% block content %}
+<h1>Remove {{ member.full_name }}?</h1>
+{% if error %}<p class="notice" role="alert">{{ error }}</p>{% endif %}
+{% if last %}
+<p>{{ member.full_name }} is the only member of the household, so they cannot be
+removed. <a href="/family/new">Add a family member</a> first.</p>
+<p><a href="/family">Back to the family</a></p>
+{% else %}
+<p>Their profile leaves the household file, so the agents stop working for them. The
+evidence log is not changed. Previous versions of the household file are kept in the
+data directory's backups for up to 30 days (at most the newest 20).</p>
+<form method="post" action="/family/{{ token }}/remove">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <p><button type="submit" class="danger">Remove</button> <a href="/family">Cancel</a></p>
+</form>
+{% endif %}
+{% endblock %}

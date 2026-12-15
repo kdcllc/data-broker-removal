@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}History{% endblock %}
+{% block content %}
+<h1>History</h1>
+<p>The evidence log, newest first: ids and statuses only (UTC times).</p>
+{% if rows %}
+<div class="scroll">
+<table>
+  <thead><tr><th scope="col">When</th><th scope="col">Step</th><th scope="col">Member</th><th scope="col">Broker</th><th scope="col">Details</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr>
+    <td><code>{{ r.at }}</code></td><td>{{ r.step }}</td>
+    <td>{{ r.person_id or "" }}</td><td>{{ r.broker_id or "" }}</td>
+    <td class="small">{% for k, v in r.items() if k not in ("at", "step", "person_id", "broker_id") %}{{ k }} <code>{{ v }}</code>{% if not loop.last %} · {% endif %}{% endfor %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<nav class="pages" aria-label="Pages">
+  {% if page > 1 %}<a href="/history?page={{ page - 1 }}">Newer</a>{% endif %}
+  <span>Page {{ page }} of {{ pages }}</span>
+  {% if page < pages %}<a href="/history?page={{ page + 1 }}">Older</a>{% endif %}
+</nav>
+{% elif ctx.household %}
+<p>Nothing logged yet.</p>
+{% endif %}
+{% endblock %}
