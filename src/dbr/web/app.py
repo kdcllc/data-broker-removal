@@ -15,9 +15,11 @@ sending or reading a message. A password is never shown back, logged or kept on 
 
 The Sending page sets only the household's key of the two-key send gate
 (``dbr.gate.SendGate``): on, after the owner ticks that they read the letter previews
-shown above the button (and only for the previews they read: a changed preview refuses
-the post); off, at any time. Nothing is sent until the Azure switch is on as well, and
-even then only by the jobs, through the outbox. Changing the letter wording or the
+shown above the button (and only for the letters they read: changed letters refuse the
+post, checked again under the settings lock, and the letters' fingerprint is stored so
+the jobs hold sending if the letters change later); off, at any time. Nothing is sent
+until the Azure switch is on as well, and even then only by the jobs, through the
+outbox. Changing the letter wording or the
 brokers turned off turns the household's key off again, so the owner reads the new
 letters before any of them can go.
 
@@ -52,7 +54,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
-from dbr.gate import SendGate, load_gate, send_gate
+from dbr.gate import SendGate, fingerprint_for, load_gate, send_gate
 from dbr.household_settings import (
     BROKER_FIELDS,
     CHECK_INTERVAL,
@@ -85,6 +87,7 @@ from dbr.mail.vault import (
     store_for,
 )
 from dbr.models import Broker, Consent, Household
+from dbr.preview import build_preview, example_person, sample_letter
 from dbr.profiles import ProfileError, load_household, save_household
 from dbr.search.flows import load_flows
 from dbr.web.family import (
@@ -98,7 +101,6 @@ from dbr.web.family import (
     remove_member,
 )
 from dbr.web.mailbox import GMAIL, HINTS, MailboxForm, parse_mailbox
-from dbr.web.preview import build_preview, example_person, sample_letter
 from dbr.web.security import Csrf, Guard, PersonIds
 from dbr.web.settings import AuthMode, WebSettings
 from dbr.web.status import LINK_STATUSES, REPLY_KINDS, build_status, history_rows, read_evidence
@@ -221,6 +223,9 @@ def create_app(
     if secret_store is None:
         secret_store, store_problem = _mail_store(settings)
     now = clock or (lambda: datetime.now(UTC))
+    # The same catalog the jobs read (DBR_CATALOG_FILE, else the bundled one), so the
+    # previews and the letters' fingerprint match a cycle's letters.
+    catalog = catalog or settings.catalog_file
     # One replica (max_replicas 1), so this lock makes the rate limit's read and write
     # one step: a double click cannot write two requests.
     request_lock = asyncio.Lock()
@@ -276,7 +281,7 @@ def create_app(
         """Both keys of the send gate, as the jobs would read them now."""
         if ctx.household is None:
             return send_gate(settings.sending_enabled, None, "no household file")
-        return load_gate(settings.sending_enabled, settings.data_dir, ctx.household.id)[0]
+        return load_gate(settings.sending_enabled, settings.data_dir, ctx.household, ctx.brokers)[0]
 
     def render(
         request: Request, template: str, data: dict[str, Any], status_code: int = 200
@@ -855,9 +860,7 @@ def create_app(
         return hashlib.sha256(principal(request).encode()).hexdigest()[:12]
 
     def wording_of(stored: HouseholdSettings | None) -> LetterWording:
-        if stored is None:
-            return LetterWording()
-        return LetterWording(stored.letter_intro, stored.letter_closing)
+        return stored.wording if stored is not None else LetterWording()
 
     def sending_page(
         request: Request, status: int = 200, *, errors: list[str] | None = None, **extra: Any
@@ -889,14 +892,35 @@ def create_app(
         changed = request.query_params.get("changed")
         return sending_page(request, changed=changed if changed in ("on", "off") else None)
 
-    async def set_household_key(household_id: str, on: bool, by: str | None, at: datetime) -> None:
+    class LettersChanged(Exception):
+        """The letters under the lock are not the ones the owner read."""
+
+    async def set_household_key(
+        household_id: str, on: bool, by: str | None, at: datetime, read: str | None = None
+    ) -> None:
+        """Set the household's key. Turning it on needs ``read``, the version of the
+        letters the owner read: it is checked again under the settings lock, against
+        letters built from the household file, the catalog and these settings as they
+        are then, and stored as ``sending_fingerprint``. Raises LettersChanged."""
+
         def change(current: HouseholdSettings) -> HouseholdSettings:
+            fingerprint = None
+            if on:
+                if current.notes:
+                    raise LettersChanged
+                fresh = context()
+                if fresh.household is None or fresh.household.id != household_id:
+                    raise LettersChanged
+                fingerprint = fingerprint_for(fresh.household, fresh.brokers, current)
+                if fingerprint != read:
+                    raise LettersChanged
             # Only the household's key; everything else is kept as it is.
             return current.model_copy(
                 update={
                     "sending_requested": on,
                     "sending_requested_at": at if on else None,
                     "sending_requested_by": by if on else None,
+                    "sending_fingerprint": fingerprint,
                 }
             )
 
@@ -948,7 +972,19 @@ def create_app(
                 ],
             )
         try:
-            await set_household_key(ctx.household.id, True, who_turned_on(request), now())
+            await set_household_key(
+                ctx.household.id, True, who_turned_on(request), now(), current.version
+            )
+        except LettersChanged:
+            # A save of the family, brokers or wording landed after the check above.
+            return sending_page(
+                request,
+                409,
+                errors=[
+                    "The letters changed since this page was loaded. Read the previews "
+                    "below again. Nothing changed."
+                ],
+            )
         except (SettingsError, OSError) as exc:
             reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
             return sending_page(
@@ -990,6 +1026,7 @@ def create_app(
             "sending_requested": False,
             "sending_requested_at": None,
             "sending_requested_by": None,
+            "sending_fingerprint": None,
         }
 
     # --- settings: brokers --------------------------------------------------------------

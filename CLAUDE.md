@@ -33,8 +33,12 @@ built-in sign-in is in place. See `docs/DEPLOY.md`.
 - **Nothing leaves except through `dbr.outbox`.** The send gate is off by default and
   has two keys, combined only in `dbr.gate`: the Azure switch (`DBR_SENDING_ENABLED`,
   `"false"` in Terraform, raised only by the owner with a reviewed apply) and the
-  household's switch (`sending_requested` in its settings file). Every outward path
-  (the outbox, confirmation links) takes `SendGate.on`; either key alone sends nothing.
+  household's switch (`sending_requested` in its settings file), which counts only while
+  the letters' fingerprint now equals the `sending_fingerprint` stored when the owner
+  turned it on (`dbr.preview`; a family, state, catalog, broker or wording change holds
+  sending). Every outward path (the outbox, confirmation links) asks a `dbr.gate`
+  gate before each action (`LiveGate`, re-read during a run); either key alone sends
+  nothing.
 - **Never cite a law the person lacks or claim a residency they don't have.** Use
   `dbr.legal.legal_basis`; NC and other no-law states get a voluntary request.
 - **Mail is read-only and links stay on the broker's domain.** The inbox never marks,
@@ -58,11 +62,12 @@ built-in sign-in is in place. See `docs/DEPLOY.md`.
   mailbox settings, to the mail Key Vault only, after a check that logs in and leaves.
   Its Sending page sets only the household's half of the send gate: on only after the
   owner ticks that they read the letter previews (built from files only: no site
-  visited, nothing sent; a changed preview refuses the post), off at any time; changing
-  brokers or wording turns it off again. A letter's legal core (opener, listing block,
-  confirm line, signer) is fixed in `dbr.letters`; the owner's words go only around it
-  and are checked there (no links, addresses, header-like lines, braces or legal
-  claims). Its Run
+  visited, nothing sent; changed letters refuse the post, checked again under the
+  settings lock), off at any time; changing brokers or wording turns it off again. A
+  letter's legal core (opener, listing block, confirm line, signer) is fixed in
+  `dbr.letters`; the owner's words go only around it, only in letters the owner signs
+  (their own and a minor's), and are checked there by an allowlist (no links,
+  addresses, header-like or listing-like lines, or legal claims). Its Run
   page's two buttons only write a request time (`run_requested_at`,
   `inbox_requested_at`; nothing typed), at most once in ten minutes each; the main
   job's `dbr scheduled`, every 15 minutes, honours it. The web identity holds no Azure

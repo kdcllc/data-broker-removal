@@ -271,7 +271,9 @@ def test_cli_inbox_with_sending_on_opens_the_link_without_a_browser(tmp_path, ca
 
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
     _sent_request(tmp_path)
-    household_switch_on(tmp_path)  # both keys: the Azure switch above and the household's
+    household_switch_on(
+        tmp_path, catalog=FIXTURES / "search_catalog.yaml"
+    )  # both keys: the Azure switch above and the household's
     code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")])
     out = capsys.readouterr().out
     assert code == 0
@@ -382,3 +384,10 @@ def test_cli_run_gives_the_outbox_smtp_but_sends_nothing_with_sending_off(
     assert main(args) == 0
     assert built and built[0] is not None
     assert "sending off" in capsys.readouterr().out
+
+
+def test_the_catalog_setting_is_the_default_catalog(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("DBR_CATALOG_FILE", str(FIXTURES / "catalog.yaml"))
+    args = ["check", "--household", str(EXAMPLE), "--data-dir", str(tmp_path)]
+    assert main(args) == 0
+    assert "catalog: 3 brokers" in capsys.readouterr().out

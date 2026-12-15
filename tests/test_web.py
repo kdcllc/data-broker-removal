@@ -268,7 +268,7 @@ def test_overview_says_when_sending_is_on(data_dir):
     page = c.get("/").text
     assert "Sending is on" not in page
     assert "Sending: off (your switch off)" in page
-    household_switch_on(data_dir)
+    household_switch_on(data_dir, catalog=FIXTURES / "search_catalog.yaml")
     assert "Sending is on" in c.get("/").text
 
 

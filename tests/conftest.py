@@ -24,14 +24,25 @@ def brokers() -> list[Broker]:
     return load_catalog(FIXTURES / "catalog.yaml")
 
 
-def household_switch_on(data_dir: Path, household_id: str = "example-family") -> None:
+def household_switch_on(
+    data_dir: Path,
+    household_id: str = "example-family",
+    *,
+    catalog: Path | None = None,
+    household_file: Path = EXAMPLE,
+) -> None:
     """Turn the household's key of the send gate on in its settings file (the Azure key is
-    DBR_SENDING_ENABLED). Both keys must be on for anything to go out."""
+    DBR_SENDING_ENABLED), for the letters of ``household_file`` and ``catalog`` (None:
+    the bundled catalog), as the Sending page does. Both keys must be on, and the letters
+    unchanged since, for anything to go out."""
     from datetime import UTC, datetime
 
+    from dbr.gate import fingerprint_for
     from dbr.household_settings import update_settings
 
     at = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+    household = load_household(household_file)
+    brokers = load_catalog(catalog)
     update_settings(
         data_dir,
         household_id,
@@ -40,6 +51,7 @@ def household_switch_on(data_dir: Path, household_id: str = "example-family") ->
                 "sending_requested": True,
                 "sending_requested_at": at,
                 "sending_requested_by": "owner",
+                "sending_fingerprint": fingerprint_for(household, brokers, s),
             }
         ),
         now=at,

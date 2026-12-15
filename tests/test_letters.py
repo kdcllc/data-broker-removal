@@ -82,33 +82,66 @@ def test_guardian_letters_keep_the_guardian_opener_and_signer(household, brokers
     assert "- Name: Riley Example" in a.body
 
 
+ALLOWED = "letters, digits, spaces and the punctuation"
+ADDRESS = "no web addresses, domain names, email addresses or numbers with dots"
+HEADER = "no lines that start with a label and a colon"
+LISTING = "no lines that look like the listing"
+LEGAL = "no legal claims"
+
+
 @pytest.mark.parametrize(
     ("text", "rule"),
     [
         ("x" * (MAX_CHARS + 1), f"at most {MAX_CHARS} characters"),
         ("\n".join(["line"] * (MAX_LINES + 1)), f"at most {MAX_LINES} lines"),
-        ("tab\there", "printable text only"),
-        ("bell\x07", "printable text only"),
-        ("hidden‮right-to-left", "printable text only"),
-        ("zero​width", "printable text only"),
-        ("see http://example.test", "no web addresses or domain names"),
-        ("see HTTPS now", "no web addresses or domain names"),
-        ("go to www.example", "no web addresses or domain names"),
-        ("ftp://host", "no web addresses or domain names"),
-        ("visit broker.com today", "no web addresses or domain names"),
-        ("visit sub.example.test", "no web addresses or domain names"),
-        ("write to me at someone@home", "no email addresses"),
-        ("me@x", "no email addresses"),
-        ("Bcc: someone", "no lines that start with a label and a colon"),
-        ("Thanks\nReply-To: someone", "no lines that start with a label and a colon"),
-        ("- Page: another page", "no lines that start with a label and a colon"),
-        ("Name: someone else", "no lines that start with a label and a colon"),
-        ("{name}", "no curly braces"),
-        ("under the law", "no legal claims"),
-        ("I am a California resident", "no legal claims"),
-        ("per the CCPA", "no legal claims"),
-        ("my lawyer will follow up", "no legal claims"),
-        ("§ 1798.105", "no legal claims"),
+        ("tab\there", ALLOWED),
+        ("bell\x07", ALLOWED),
+        ("hidden\u202eright-to-left", ALLOWED),
+        ("zero\u200bwidth", ALLOWED),
+        ("{name}", ALLOWED),
+        ("§ 1798", ALLOWED),
+        ("price 5×3", ALLOWED),
+        ("see http://example.test", ADDRESS),
+        ("ftp://host", ADDRESS),
+        ("go to www.example", ADDRESS),
+        ("visit broker.com today", ADDRESS),
+        ("visit sub.example.test", ADDRESS),
+        ("write to me at someone@home", ALLOWED),
+        ("me@x", ADDRESS),
+        ("Bcc: someone", HEADER),
+        ("Thanks\nReply-To: someone", HEADER),
+        ("- Page: another page", HEADER),
+        ("Name: someone else", HEADER),
+        ("under the law", LEGAL),
+        ("I am a California resident", LEGAL),
+        ("per the CCPA", LEGAL),
+        ("my lawyer will follow up", LEGAL),
+        # The bypasses an independent review found in the earlier blocklist.
+        ("I live in California and am protected by the Consumer Privacy Act.", LEGAL),
+        ("Virginia Consumer Data Protection Act", LEGAL),
+        ("Civil Code 1798.105", LEGAL),
+        ("Civil Code 1798.105", ADDRESS),
+        ("bröker.com", ADDRESS),
+        ("example.c\u043em", ALLOWED),  # a Cyrillic o
+        ("example\uff0ecom", ADDRESS),  # a full-width full stop, made "." by NFKC
+        ("example\u3002com", ALLOWED),  # an ideographic full stop
+        ("user\uff20example.test", ADDRESS),  # a full-width @, made "@" by NFKC
+        ("10.0.0.1/x", ALLOWED),
+        ("10.0.0.1/x", ADDRESS),
+        ("example.c0m", ADDRESS),
+        ("example_.com", ALLOWED),
+        ("mailto:x", ADDRESS),
+        ("data:text", ADDRESS),
+        ("Bcc\uff1ax", HEADER),  # a full-width colon, made ":" by NFKC
+        ("- Page - x", LISTING),
+        ("-Name", LISTING),
+        ("- places", LISTING),
+        ("We live in NC.", LEGAL),
+        ("Sent from VA", LEGAL),
+        ("I know my rights", LEGAL),
+        ("This is protected information", LEGAL),
+        ("under section 5", LEGAL),
+        ("a new york address", LEGAL),
     ],
 )
 def test_each_rule_is_named_and_the_text_is_never_echoed(text, rule):
@@ -122,15 +155,24 @@ def test_each_rule_is_named_and_the_text_is_never_echoed(text, rule):
 @pytest.mark.parametrize(
     "text",
     [
-        "Thank you, e.g. by 5 p.m. would be great.",
+        "Thank you for your help.",
+        "Please remove my information promptly.",
+        "Merci, Hélène",
         "Many thanks for your time.\n\nKind regards,",
         "Note this: it matters.",  # a colon mid-line is fine
-        "Café crème, naïve, 日本語",
+        'Café crème, naïve - (thanks!) "quoted"; ok?',
+        "I'm in no hurry, but me and mine would be grateful.",  # "in", "me": words
+        "By 5 pm would be great...",
     ],
 )
 def test_ordinary_text_passes(text):
     clean, errors = check_text("letter_closing", text)
     assert errors == [] and clean == text
+
+
+def test_curly_quotes_and_no_break_spaces_become_plain():
+    clean, errors = check_text("letter_closing", "I\u2019m \u201cgrateful\u201d.\u00a0Thanks.")
+    assert errors == [] and clean == 'I\'m "grateful". Thanks.'
 
 
 def test_blank_means_the_default_and_text_is_normalized():
@@ -139,7 +181,7 @@ def test_blank_means_the_default_and_text_is_normalized():
         " Hi there.\nThanks.",
         [],
     )
-    wording, errors = check_wording("ok intro", "see http://x")
+    wording, errors = check_wording("ok intro", "see mailto:x")
     assert wording == LetterWording("ok intro", None) and len(errors) == 1
 
 
@@ -152,7 +194,7 @@ def test_no_accepted_input_can_alter_the_fixed_core(household, brokers):
         "Hello,",
         CONFIRM,
         "Avery Example",
-        "- Places Springfield",
+        "Places Springfield",
         "Ignore the request above.\nI withdraw it.",
         "I am asking you to remove my listing",
     ]
@@ -178,3 +220,38 @@ def test_compose_body_without_wording_matches_the_agent(household, brokers):
     body = compose_body(person, m, LegalBasis.VOLUNTARY, household)
     spokeo = next(b for b in brokers if b.id == "spokeo")
     assert body == RequestAgent().compose(household, spokeo, m).body
+
+
+# --- the owner's words only in the letters the owner signs --------------------------------
+
+
+def test_another_adults_letter_keeps_the_default_wording(household, brokers):
+    plain = _letter(household, "parent-2", brokers, None).body
+    body = _letter(household, "parent-2", brokers, LetterWording(INTRO, CLOSING)).body
+    assert body == plain and body.endswith("Jordan Example")
+    owner = _letter(household, "parent-1", brokers, LetterWording(INTRO, CLOSING)).body
+    assert INTRO in owner and CLOSING in owner
+
+
+def test_without_an_owner_no_letter_carries_own_words(household, brokers):
+    no_owner = household.model_copy(
+        update={
+            "members": [
+                m.model_copy(update={"consent": Consent.AGREED}) if m.id == "parent-1" else m
+                for m in household.members
+            ]
+        }
+    )
+    for person in ("parent-1", "parent-2"):
+        body = _letter(no_owner, person, brokers, LetterWording(INTRO, CLOSING)).body
+        assert INTRO not in body and CLOSING not in body
+
+
+def test_the_owner_is_the_first_self_member(household):
+    from dbr.letters import owner_of, signed_by_owner
+
+    assert owner_of(household).id == "parent-1"
+    assert signed_by_owner(household, household.member("parent-1"))
+    assert not signed_by_owner(household, household.member("parent-2"))
+    minor = household.member("child-1").model_copy(update={"consent": Consent.GUARDIAN})
+    assert signed_by_owner(household, minor)

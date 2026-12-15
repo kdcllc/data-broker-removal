@@ -153,6 +153,14 @@ and choose **Re-run all jobs**. A re-run, like a run you start by hand, always m
 the apps, even to an older commit. Approve it in `prod` as usual. Each run's log lists
 a "Moved ..." line for each app or job it moved.
 
+**Before rolling back to an image older than the two-key send gate** (the commit that
+added the household's switch on the Sending page), make sure the Azure switch
+(`DBR_SENDING_ENABLED`) is `"false"`, with the reviewed Terraform apply described in
+[The send gate](#the-send-gate) if you had turned it on. An older image ignores the
+household's switch and its letter check, so with the Azure switch on it would send on
+that switch alone. While the Azure switch stays `"false"`, as it does in this
+repository, a rollback sends nothing.
+
 ## Your household file
 
 Write `household.yaml` from `examples/household.example.yaml` on your own computer,
@@ -431,6 +439,24 @@ off)` or `Sending: on`. Your switch also reads off while the settings file canno
 read or holds a choice that is not valid, and it is turned off again whenever you change
 the brokers or the letter wording, so the letters you approved are the ones that go.
 
+Turning your switch on stores a fingerprint of the letters you read
+(`sending_fingerprint`: a hash of every letter, from the household file, the catalog,
+your broker choices and wording; never the letters themselves). The page checks it again
+under the settings lock, so a save that lands between loading the page and pressing the
+button refuses the turn-on. Every run compares it with the letters it would write now:
+after a family edit, a change of the household's state, or a new catalog, sending is held
+with `Sending: off (letters changed since you turned sending on; read the new previews)`
+until you read the Sending page again and turn your switch on.
+
+A running cycle or inbox read checks the gate again before each request and each
+confirmation link (re-reading the settings file and `DBR_SENDING_ENABLED`, at most a few
+seconds old), so turning your switch off holds the rest of a cycle that is already
+running.
+
+The web app and the jobs read the broker catalog from the same setting,
+`DBR_CATALOG_FILE` (unset: the catalog bundled in the image), so the previews and the
+fingerprint are made from the catalog a cycle uses.
+
 **Turning the Azure switch on later** is the owner's decision, made once the letter
 previews, the catalog's contact channels and the verified search flows are what you
 want. It is a change to this repository's Terraform (`DBR_SENDING_ENABLED = "true"` in
@@ -439,7 +465,8 @@ want. It is a change to this repository's Terraform (`DBR_SENDING_ENABLED = "tru
 Container Apps** and **Terraform Web** run from GitHub, each waiting for your approval
 in the `prod` environment. No agent session applies it. Until then, turning your switch
 on has no effect, and the Sending page says so. To stop sending at once, turn your
-switch off on the Sending page: the next run reads it.
+switch off on the Sending page: a running cycle reads it before its next request, and
+every later run reads it too.
 
 ### On an existing deployment: adding the sending switch, brokers and letters
 

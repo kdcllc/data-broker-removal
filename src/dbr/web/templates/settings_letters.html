@@ -18,6 +18,10 @@ is not editable: the opening that says what the request rests on (a privacy law 
 where the person has one, otherwise a voluntary request; for a minor, from their parent
 or guardian), the listing (page, name, places), "Please confirm by reply once it is
 done." and the signature. Leave a box empty for no words of your own.</p>
+<p class="small">Your words go only in the letters you sign: your own, and those you
+send for a minor as their parent or guardian. Another adult's letter is signed with
+their name, so it keeps the default wording: your words are never put in their
+mouth.</p>
 <form method="post" action="/settings/letters">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="version" value="{{ version }}">
@@ -28,9 +32,12 @@ done." and the signature. Leave a box empty for no words of your own.</p>
     <textarea name="letter_closing" rows="4" maxlength="{{ max_chars * 2 }}">{{ closing }}</textarea>
   </label>
   <p class="small">Each: plain text, at most {{ max_chars }} characters and {{ max_lines }}
-  lines. Not allowed: web addresses or domain names, email addresses, lines that start
-  with a label and a colon, curly braces, and legal claims (laws, residency, lawyers,
-  courts).</p>
+  lines: letters (accented Latin letters too), digits, spaces and the punctuation
+  . , ; : ' " ! ? ( ) - only. Not allowed: a dot or @ between two letters or digits
+  (web addresses, domain names, email addresses, numbers like 1.5), lines that start
+  with a label and a colon or look like the listing (- Page, - Name, - Places), and legal
+  claims (laws, acts, codes, sections, rights, residency, state names and their two-letter
+  codes in capitals, lawyers, courts).</p>
   <p><button type="submit" name="action" value="preview">Preview</button>
   <button type="submit" name="action" value="save">Save wording</button></p>
 </form>

@@ -237,9 +237,13 @@ directory and household file as the job:
   ends), so the listing line shows a marked "example listing"; the page adds how many
   listings the latest cycle marked for removal at each broker. Making the preview
   visits no site and sends nothing. **Turn my switch on** needs the box "I have read the
-  letter previews above" ticked, is refused if the previews changed since the page was
-  loaded, and records when and who (`owner` locally, otherwise a hash of the sign-in
-  id). **Turn my switch off** always works. With the Azure switch off the page says
+  letter previews above" ticked, is refused if the letters changed since the page was
+  loaded (checked again under the settings lock), and records when, who (`owner`
+  locally, otherwise a hash of the sign-in id) and a fingerprint of the letters read.
+  After a family edit, a change of state or a new catalog the letters differ from that
+  fingerprint and sending is held ("letters changed since you turned sending on") until
+  you read the previews and turn it on again. **Turn my switch off** always works, and
+  holds a cycle that is already running before its next request. With the Azure switch off the page says
   turning yours on has no effect until the Azure switch is turned on in Terraform.
 - **Settings, Brokers**: a box per catalog broker (name, how a request reaches it,
   known hurdles). The settings file keeps the brokers turned **off**
@@ -247,12 +251,18 @@ directory and household file as the job:
   on the Sending page before any letter can go to it. A broker that is off is not
   searched and gets no letter; a cycle writes one evidence line with the ids it skipped.
 - **Settings, Letters**: your own intro (after "Hello,") and closing (after "Please
-  confirm by reply once it is done.", before the signature), plain text, each at most
-  600 characters and 8 lines, with no web addresses or domain names, email addresses,
-  `Label:` lines, curly braces or legal claims; an error names the rule, never your
-  text. The opener with the legal basis (or the guardian opener for a minor), the
-  listing (page, name, places), the confirm sentence and the signer stay fixed.
-  **Preview** shows an example letter without saving.
+  confirm by reply once it is done.", before the signature), each at most 600
+  characters and 8 lines. Only letters (accented Latin letters too), digits, spaces and
+  `. , ; : ' " ! ? ( ) -` are allowed (after NFKC normalisation; curly quotes become
+  plain ones), with no dot or `@` between two letters or digits (web addresses, domains,
+  email addresses, numbers like 1.5), no `Label:` lines or lines imitating the listing,
+  and no legal claims (law words such as act, code, section, rights; US state names, and
+  their two-letter codes in capitals); an error names the rule, never your text. Your
+  words go only in the letters you sign: your own (the household's first `self`
+  member) and those for a minor; another adult's letter keeps the default wording. The
+  opener with the legal basis (or the guardian opener for a minor), the listing (page,
+  name, places), the confirm sentence and the signer stay fixed. **Preview** shows an
+  example letter without saving.
 
 Changing the brokers or the letter wording turns your sending switch off again, so you
 read the new previews before any of them can go. The settings file holds no personal

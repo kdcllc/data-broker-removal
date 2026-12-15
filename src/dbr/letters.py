@@ -10,19 +10,32 @@ listing block (page, name, places), the fixed "Please confirm by reply once it i
 done." and the signer all come from code. The owner's intro goes after "Hello," and
 before the opener; the closing after the fixed sentence and before the signer.
 
+The owner's words go only in letters the owner signs: their own (the household's owner is
+its first member with consent ``self``, who also signs for a minor) and those for a
+minor in their care. Another adult's letter is signed with that adult's name, so it
+keeps the default wording: the owner's words are never put in someone else's mouth.
+
 The rules keep the words to a short, plain note that cannot pass for part of the letter's
-core or reach anyone: no web addresses or domain names (a letter points at the listing
-only, from the listing block), no email addresses (replies go to the household's alias
-mailbox, set by the mail headers), no lines that look like a mail header or a
-``Label: value`` line of the listing block, no template braces, no control characters,
-and no legal claims (``CLAUDE.md``: never cite a law the person lacks or claim a
-residency they do not have; the fixed opener already says what the request rests on).
-A rule that fails is named, never the text: it may hold personal details.
+core or reach anyone. The text is NFKC-normalised first (so full-width or other look-alike
+forms become plain ones, and a no-break space a space), and curly quotes become plain
+ones. Then an allowlist: ASCII letters and digits, the accented Latin letters U+00C0 to
+U+00FF (but not the signs for times and divide), space, newline and the punctuation
+``. , ; : ' " ! ? ( ) -``; nothing else. Within that: no dot or ``@`` between two
+letters or digits (a domain, an email address, an IP address or a version number), no
+``://`` or ``mailto:``/``data:``-style schemes, no line that starts with a label and a
+colon (a mail header, ``Bcc:x``) or that imitates the listing block (``- Page``,
+``- Name``, ``- Places``, in any form), and no legal claims: law words (``act``,
+``code``, ``section``, ``rights`` ...), US state names in any case and the two-letter
+postal codes written in capitals (``CA``, ``VA``), since the fixed opener already says
+what the request rests on (``CLAUDE.md``: never cite a law the person lacks or claim a
+residency they do not have). A rule that fails is named, never the text: it may hold
+personal details.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from dbr.legal import legal_basis
@@ -41,18 +54,43 @@ from dbr.models import (
 MAX_CHARS = 600
 MAX_LINES = 8
 
-_URL = re.compile(r"https?|www\.|://", re.IGNORECASE)
-# A bare domain: a label, a dot and a two-or-more-letter ending ("example.test",
-# "broker.com"). "e.g." and "a.m." pass: their ending is one letter.
-_DOMAIN = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b", re.IGNORECASE)
-# A line that looks like a mail header ("Bcc: ...") or a listing line ("- Page: ...").
-_HEADER = re.compile(r"^\s*(?:[-*]\s*)?[A-Za-z][A-Za-z-]*:(?:\s|$)")
-# Words that would make the owner's text a legal claim. Whole words, any case.
+# Letters a word may hold: ASCII, and the accented Latin letters of U+00C0..U+00FF.
+_LETTER = r"A-Za-z0-9À-ÖØ-öø-ÿ"
+# Every character the owner's words may hold, after NFKC (see the module docstring).
+_ALLOWED = re.compile(rf"[{_LETTER} \n.,;:'\"!?()\-]*")
+# Curly quotes, as phones type them, read as the plain ones.
+_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
+# A dot or "@" between two letters or digits: "example.test", "a@b", "10.0.0.1",
+# "example.c0m", "1798.105".
+_JOINED = re.compile(rf"[{_LETTER}][.@][{_LETTER}]")
+_SCHEME = re.compile(r"://|\b(?:https?|ftp|file|mailto|data|javascript|tel|sms)\s*:", re.I)
+# A line that starts with a label and a colon ("Bcc: x", "Bcc:x", "Reply-To:").
+_HEADER = re.compile(rf"^\s*-?\s*[{_LETTER}][{_LETTER}-]*\s*:", re.MULTILINE)
+# A line that imitates a line of the listing block ("- Page", "- Page - x", "-Name").
+_LISTING = re.compile(r"^\s*-+\s*(?:pages?|names?|places?)\b", re.IGNORECASE | re.MULTILINE)
+_STATES = (
+    "alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|"
+    "georgia|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|"
+    "massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|"
+    r"new\s+hampshire|new\s+jersey|new\s+mexico|new\s+york|north\s+carolina|"
+    r"north\s+dakota|ohio|oklahoma|oregon|pennsylvania|rhode\s+island|south\s+carolina|"
+    r"south\s+dakota|tennessee|texas|utah|vermont|virginia|washington|west\s+virginia|"
+    r"wisconsin|wyoming|district\s+of\s+columbia"
+)
+_POSTAL = (
+    "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|"
+    "NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC"
+)
+# Words that would make the owner's text a legal claim. Whole words, any case...
 _LEGAL = re.compile(
-    r"\b(?:laws?|legal|legally|statutes?|statutory|regulations?|ccpa|cpra|gdpr|"
-    r"residents?|residency|attorneys?|lawyers?|courts?|lawsuits?|sue|litigation)\b|§",
+    r"(?<![" + _LETTER + r"])(?:laws?|legal|legally|statutes?|statutory|regulations?|"
+    r"acts?|codes?|sections?|rights?|protected|protections?|privacy\s+law|"
+    r"consumer\s+privacy|ccpa|cpra|gdpr|residents?|residency|attorneys?|lawyers?|"
+    r"courts?|lawsuits?|sue|litigation|" + _STATES + r")(?![" + _LETTER + r"])",
     re.IGNORECASE,
 )
+# ... and a state's postal code, only written in capitals ("in" and "me" are words).
+_POSTAL_CODE = re.compile(rf"(?<![{_LETTER}])(?:{_POSTAL})(?![{_LETTER}])")
 
 FIELDS = {"letter_intro": "intro", "letter_closing": "closing"}
 
@@ -66,8 +104,11 @@ class LetterWording:
 
 
 def normalize(text: str | None) -> str:
-    """Line ends made ``\\n``, trailing spaces and blank lines at either end removed."""
-    lines = [line.rstrip() for line in (text or "").replace("\r\n", "\n").split("\n")]
+    """NFKC-normalised (full-width and other compatibility forms made plain, a no-break
+    space a space), curly quotes made plain, line ends made ``\n``, trailing spaces and
+    blank lines at either end removed."""
+    text = unicodedata.normalize("NFKC", text or "").translate(_QUOTES)
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
     while lines and not lines[0]:
         lines.pop(0)
     while lines and not lines[-1]:
@@ -87,22 +128,27 @@ def check_text(field: str, text: str | None) -> tuple[str | None, list[str]]:
     lines = clean.split("\n")
     if len(lines) > MAX_LINES:
         errors.append(f"{field}: at most {MAX_LINES} lines")
-    if not all(line.isprintable() for line in lines):
-        # Also refuses tabs, carriage returns left alone and invisible format characters
-        # (bidi controls, zero-width joiners) that could hide text.
-        errors.append(f"{field}: printable text only, no control or invisible characters")
-    if _URL.search(clean) or _DOMAIN.search(clean):
-        errors.append(f"{field}: no web addresses or domain names")
-    if "@" in clean:
-        errors.append(f"{field}: no email addresses")
-    if any(_HEADER.match(line) for line in lines):
-        errors.append(f"{field}: no lines that start with a label and a colon (like a mail header)")
-    if "{" in clean or "}" in clean:
-        errors.append(f"{field}: no curly braces")
-    if _LEGAL.search(clean):
+    if not _ALLOWED.fullmatch(clean):
+        # Also refuses tabs, control characters, invisible format characters (bidi
+        # controls, zero-width joiners), look-alike letters from other scripts, "@",
+        # "/", "_", braces and every other sign.
         errors.append(
-            f"{field}: no legal claims (laws, residency, lawyers or courts); the fixed "
-            "opener already says what the request rests on"
+            f"{field}: letters, digits, spaces and the punctuation . , ; : ' \" ! ? ( ) - "
+            "only (accented Latin letters are fine; no other signs or scripts)"
+        )
+    if _SCHEME.search(clean) or _JOINED.search(clean):
+        errors.append(
+            f"{field}: no web addresses, domain names, email addresses or numbers with "
+            "dots (no dot or @ between two letters or digits)"
+        )
+    if _HEADER.search(clean):
+        errors.append(f"{field}: no lines that start with a label and a colon (like a mail header)")
+    if _LISTING.search(clean):
+        errors.append(f"{field}: no lines that look like the listing (- Page, - Name, - Places)")
+    if _LEGAL.search(clean) or _POSTAL_CODE.search(clean):
+        errors.append(
+            f"{field}: no legal claims (laws, acts, codes, rights, residency, states, "
+            "lawyers or courts); the fixed opener already says what the request rests on"
         )
     return (None if errors else clean), errors
 
@@ -161,13 +207,17 @@ def compose_body(
     wording: LetterWording | None = None,
 ) -> str:
     """The letter. ``wording`` adds the owner's intro and closing, already checked by
-    ``dbr.letters``; they are separate paragraphs, so the fixed lines stay whole."""
+    ``check_text``, only to a letter the owner signs (``signed_by_owner``); they are
+    separate paragraphs, so the fixed lines stay whole."""
     places = ", ".join(sorted({f"{a.city}, {a.state}" for a in person.addresses})) or "n/a"
     if person.consent is Consent.GUARDIAN:
         opener = _GUARDIAN_OPENER.format(name=person.full_name)
         signer = _guardian_signer(household)
     else:
         opener, signer = _OPENERS[basis], person.full_name
+    if not signed_by_owner(household, person):
+        # Another adult signs this letter: the owner's words are not put in their mouth.
+        wording = None
     wording = wording or LetterWording()
     intro = [wording.intro, ""] if wording.intro else []
     closing = [wording.closing, ""] if wording.closing else []
@@ -203,12 +253,28 @@ def basis_for(household: Household, person: PersonProfile) -> LegalBasis:
     return legal_basis(household.residence_state, person)
 
 
-def _guardian_signer(household: Household) -> str:
-    """The household member acting as owner signs for a minor."""
+def owner_of(household: Household) -> PersonProfile | None:
+    """The household's owner: its first member with consent ``self``. The owner signs
+    their own letters and those for a minor; None when no member is ``self``."""
     for m in household.members:
         if m.consent is Consent.SELF:
-            return m.full_name
-    return "Parent or guardian"
+            return m
+    return None
+
+
+def signed_by_owner(household: Household, person: PersonProfile) -> bool:
+    """Whether the owner signs ``person``'s letter (theirs, or a minor's), so the
+    owner's own words go in it. Another adult's letter keeps the default wording."""
+    owner = owner_of(household)
+    if owner is None:
+        return False
+    return person.id == owner.id or person.consent is Consent.GUARDIAN
+
+
+def _guardian_signer(household: Household) -> str:
+    """The household member acting as owner signs for a minor."""
+    owner = owner_of(household)
+    return owner.full_name if owner is not None else "Parent or guardian"
 
 
 def compose_request(

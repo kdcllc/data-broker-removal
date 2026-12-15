@@ -32,7 +32,7 @@ clean every surface is.
 - `--local` binds loopback only; any other mode refuses requests without an allowed signed-in owner.
 - Pages touched by the change load, show the send-gate state correctly, and have labelled form fields and readable error messages.
 - No page starts a job, sends, searches, opens a link or changes the Azure switch; the Run page's buttons only write a request time into the settings file, at most once in ten minutes each, and say it starts within 15 minutes.
-- The Sending page shows both keys and every letter the next cycle would send (escaped, example listing marked), turns the household's switch on only with the preview box ticked and the previews unchanged, and off always; changing brokers or letter wording turns it off again; a letter-wording error names the rule, never the text.
+- The Sending page shows both keys and every letter the next cycle would send (escaped, example listing marked), turns the household's switch on only with the preview box ticked and the letters unchanged (also under the settings lock), and off always; changing brokers or letter wording turns it off again, and any other change to the letters (family, state, catalog) shows `letters changed since you turned sending on`; a letter-wording error names the rule, never the text.
 - The only writes are the household file and the household's settings file (atomic, with a backup in the data directory) and the mailbox settings (to the mail Key Vault only, after a login-only check; the password never shown back); an invalid form changes nothing.
 - History shows ids only.
 

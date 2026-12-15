@@ -208,7 +208,7 @@ def test_turning_on_refuses_while_a_choice_in_the_file_is_not_valid(data_dir):
 
 def test_turning_off_is_always_allowed_and_reads_nothing_but_the_token(data_dir):
     c = _client(data_dir, azure=True)
-    household_switch_on(data_dir)
+    household_switch_on(data_dir, catalog=CATALOG)
     token = _fields(c.get("/sending").text, "/sending/off")["csrf_token"]
     r = c.post("/sending/off", data={"csrf_token": token}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/sending?changed=off"
@@ -222,7 +222,7 @@ def test_the_switch_posts_need_the_csrf_token(data_dir):
     c.get("/sending")
     r = c.post("/sending/on", data={"read_previews": "yes", "version": "x"})
     assert r.status_code == 403
-    household_switch_on(data_dir)
+    household_switch_on(data_dir, catalog=CATALOG)
     assert c.post("/sending/off", data={"x": "1"}).status_code == 403
     assert load_settings(data_dir, HID).sending_requested
 
@@ -296,7 +296,7 @@ def test_a_stale_brokers_form_saves_nothing(data_dir):
 
 
 def test_changing_the_brokers_turns_the_household_switch_off(data_dir):
-    household_switch_on(data_dir)
+    household_switch_on(data_dir, catalog=CATALOG)
     c = _client(data_dir)
     fields = _fields(c.get("/settings/brokers").text, "/settings/brokers")
     # Saving the same choices keeps the switch on.
@@ -363,8 +363,8 @@ def test_wording_errors_name_the_rule_and_never_echo_the_text(data_dir):
     r = c.post("/settings/letters", data=data)
     errors = _errors(r.text)
     assert r.status_code == 400
-    assert "letter_intro: no email addresses" in errors
-    assert "letter_intro: no web addresses or domain names" in errors
+    assert "letter_intro: letters, digits, spaces and the punctuation" in errors
+    assert "letter_intro: no web addresses, domain names, email addresses" in errors
     assert "letter_closing: no lines that start with a label and a colon" in errors
     assert "avery@" not in errors and "https" not in errors and "Bcc" not in errors
     assert load_settings(data_dir, HID).letter_intro is None
@@ -388,7 +388,7 @@ def test_guardian_letters_show_the_guardian_opener(data_dir):
 
 
 def test_changing_the_wording_turns_the_household_switch_off(data_dir):
-    household_switch_on(data_dir)
+    household_switch_on(data_dir, catalog=CATALOG)
     c = _client(data_dir)
     data = {**_letters_form(c), "letter_closing": "Thanks.", "action": "save"}
     r = c.post("/settings/letters", data=data, follow_redirects=False)
@@ -404,3 +404,180 @@ def test_a_stale_letters_form_saves_nothing(data_dir):
     r = c.post("/settings/letters", data={**form, "letter_intro": "Hi.", "action": "save"})
     assert r.status_code == 409
     assert load_settings(data_dir, HID).letter_intro is None
+
+
+# --- the letters at turn-on, checked again under the settings lock ------------------------
+
+
+def test_a_cycle_writing_the_evidence_log_does_not_make_the_page_stale(data_dir):
+    c = _client(data_dir)
+    fields = _fields(c.get("/sending").text, "/sending/on")
+    EvidenceLog(data_dir, HID).write(
+        "match",
+        cycle_id="c9",
+        person_id="parent-1",
+        broker_id="spokeo",
+        listing_key="k",
+        decision="file",
+    )
+    r = c.post("/sending/on", data={**fields, "read_previews": "yes"}, follow_redirects=False)
+    assert r.status_code == 303 and load_settings(data_dir, HID).sending_requested
+
+
+def _save_lands_before_the_lock(monkeypatch, save):
+    """Run ``save`` just before the turn-on's locked write, after its first check."""
+    import dbr.web.app as web_app
+
+    real = web_app.update_settings
+    done = []
+
+    def late(data_dir, household_id, change, **kw):
+        if not done:
+            done.append(1)
+            save()
+        return real(data_dir, household_id, change, **kw)
+
+    monkeypatch.setattr(web_app, "update_settings", late)
+
+
+@pytest.mark.parametrize("what", ["letters", "brokers", "family"])
+def test_a_save_between_the_check_and_the_lock_refuses_the_turn_on(data_dir, monkeypatch, what):
+    c = _client(data_dir)
+    fields = _fields(c.get("/sending").text, "/sending/on")
+
+    def save():
+        if what == "letters":
+            update_settings(data_dir, HID, lambda s: s.model_copy(update={"letter_intro": "Hi."}))
+        elif what == "brokers":
+            update_settings(
+                data_dir, HID, lambda s: s.model_copy(update={"disabled_brokers": ["spokeo"]})
+            )
+        else:
+            path = data_dir / "household.yaml"
+            path.write_text(path.read_text().replace("Jordan Example", "Jordan Q Example"))
+
+    _save_lands_before_the_lock(monkeypatch, save)
+    r = c.post("/sending/on", data={**fields, "read_previews": "yes"})
+    assert r.status_code == 409 and "The letters changed" in _errors(r.text)
+    stored = load_settings(data_dir, HID)
+    assert not stored.sending_requested and stored.sending_fingerprint is None
+
+
+def test_turning_on_stores_the_fingerprint_of_the_letters_read(data_dir):
+    c = _client(data_dir, azure=True)
+    page = c.get("/sending").text
+    version = _fields(page, "/sending/on")["version"]
+    _turn_on(c)
+    stored = load_settings(data_dir, HID)
+    assert stored.sending_fingerprint == version
+    assert "Sending: on" in c.get("/sending").text
+    # Turning it off clears it.
+    token = _fields(c.get("/sending").text, "/sending/off")["csrf_token"]
+    c.post("/sending/off", data={"csrf_token": token})
+    assert load_settings(data_dir, HID).sending_fingerprint is None
+
+
+def test_a_family_edit_after_turn_on_holds_sending_until_turned_on_again(data_dir):
+    c = _client(data_dir, azure=True)
+    _turn_on(c)
+    assert "Sending: on" in c.get("/sending").text
+    path = data_dir / "household.yaml"
+    path.write_text(path.read_text().replace("residence_state: NC", "residence_state: VA"))
+    page = c.get("/sending").text
+    assert "Sending: off (letters changed since you turned sending on; read the new previews)" in (
+        page
+    )
+    assert "on, but held: the letters changed since you turned it on" in page
+    assert 'action="/sending/on"' in page and 'action="/sending/off"' in page
+    _turn_on(c)
+    assert "Sending: on" in c.get("/sending").text
+
+
+def test_turn_on_and_a_letters_save_at_once_never_leave_unread_letters_on(data_dir):
+    """Whichever lands first, the switch never ends on for letters the owner did not read:
+    a save after the turn-on turns it off, a save before it refuses the turn-on."""
+    import threading
+
+    for n in range(6):
+        update_settings(
+            data_dir,
+            HID,
+            lambda s: s.model_copy(
+                update={
+                    "letter_intro": None,
+                    "sending_requested": False,
+                    "sending_fingerprint": None,
+                }
+            ),
+        )
+        a, b = _client(data_dir, azure=True), _client(data_dir, azure=True)
+        on_fields = {**_fields(a.get("/sending").text, "/sending/on"), "read_previews": "yes"}
+        save_fields = {**_letters_form(b), "letter_intro": f"Hello number {n}.", "action": "save"}
+        barrier = threading.Barrier(2)
+        codes = {}
+
+        def turn_on(client=a, fields=on_fields, barrier=barrier, codes=codes):
+            barrier.wait()
+            codes["on"] = client.post("/sending/on", data=fields, follow_redirects=False)
+
+        def save(client=b, fields=save_fields, barrier=barrier, codes=codes):
+            barrier.wait()
+            codes["save"] = client.post("/settings/letters", data=fields, follow_redirects=False)
+
+        threads = [threading.Thread(target=turn_on), threading.Thread(target=save)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert codes["save"].status_code == 303
+        assert codes["on"].status_code in (303, 409)
+        stored = load_settings(data_dir, HID)
+        assert stored.letter_intro == f"Hello number {n}."
+        assert not stored.sending_requested and stored.sending_fingerprint is None
+        assert "Sending: off (your switch off)" in a.get("/sending").text
+
+
+# --- the owner's words only in the letters the owner signs --------------------------------
+
+
+def test_own_words_go_only_in_the_owners_letters(data_dir):
+    c = _client(data_dir)
+    data = {**_letters_form(c), "letter_intro": "I hope you are well.", "action": "save"}
+    c.post("/settings/letters", data=data)
+    letters = _letters(c.get("/sending").text)
+    avery, jordan = letters
+    assert "Avery Example at Spokeo" in avery and "I hope you are well." in avery
+    assert "Jordan Example at Spokeo" in jordan and "I hope you are well." not in jordan
+    page = c.get("/settings/letters").text
+    assert "Your words go only in the letters you sign" in page
+    assert "For Avery Example" in page
+
+
+def test_own_words_go_in_a_minors_letter_the_owner_signs(data_dir):
+    path = data_dir / "household.yaml"
+    path.write_text(path.read_text().replace("consent: none", "consent: guardian"))
+    c = _client(data_dir)
+    data = {**_letters_form(c), "letter_closing": "Many thanks.", "action": "save"}
+    c.post("/settings/letters", data=data)
+    letters = _letters(c.get("/sending").text)
+    riley = next(x for x in letters if "Riley Example at Spokeo" in x)
+    assert "Many thanks.\n\nAvery Example" in riley
+    jordan = next(x for x in letters if "Jordan Example at Spokeo" in x)
+    assert "Many thanks." not in jordan
+
+
+def test_web_and_jobs_read_the_same_catalog_setting(data_dir, monkeypatch):
+    settings = Settings(
+        data_dir=data_dir,
+        household_file=data_dir / "household.yaml",
+        sending_enabled=False,
+        azure_openai_endpoint=None,
+        azure_openai_deployment=None,
+        catalog_file=FIXTURES / "search_catalog.yaml",
+    )
+    app = create_app(settings, ENTRA, flows=FIXTURES / "search_flows.yaml", clock=lambda: NOW)
+    c = TestClient(app, base_url="https://testserver")
+    c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER
+    assert "No letter would go yet" in c.get("/sending").text  # the setting's catalog
+    monkeypatch.setenv("DBR_CATALOG_FILE", str(FIXTURES / "catalog.yaml"))
+    assert Settings.from_env().catalog_file == FIXTURES / "catalog.yaml"

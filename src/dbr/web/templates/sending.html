@@ -19,7 +19,7 @@
   <p>Requests are sent, and broker confirmation links opened, only while both keys are on.</p>
   <dl class="facts">
     <dt>Azure switch</dt><dd>{{ "on" if gate.azure else "off" }}</dd>
-    <dt>Your switch</dt><dd>{% if gate.household %}on{% if requested_at %}, since {{ requested_at }}{% endif %}{% elif gate.household_problem %}off ({{ gate.household_problem }}){% else %}off{% endif %}</dd>
+    <dt>Your switch</dt><dd>{% if gate.household %}on{% if requested_at %}, since {{ requested_at }}{% endif %}{% elif gate.letters_changed %}on, but held: the letters changed since you turned it on (read the previews below and turn it on again){% elif gate.household_problem %}off ({{ gate.household_problem }}){% else %}off{% endif %}</dd>
   </dl>
 </section>
 {% if not gate.azure %}
@@ -56,7 +56,9 @@ example broker:</p>
 {% endif %}
 <p class="small">Change the wording in <a href="/settings/letters">Settings, Letters</a>
 and the brokers in <a href="/settings/brokers">Settings, Brokers</a>. Either change turns
-your switch off again, so you read the new letters first.</p>
+your switch off again, so you read the new letters first. Any other change to the letters
+(the family, the household's state, the broker catalog) holds sending until you read
+the new previews here and turn your switch on again.</p>
 
 <h2>Your switch</h2>
 {% if gate.household %}
@@ -80,7 +82,9 @@ your switch off again, so you read the new letters first.</p>
 {% endif %}
 {% endif %}
 <p class="small">Turning your switch on records when and who (a hash of your sign-in id,
-never the id) in this household's settings file. It starts nothing: the jobs read it at
-their next run. Turning it off is always allowed and takes effect at the next run.</p>
+never the id) and the letters you read in this household's settings file. It starts
+nothing: the jobs read it at their next run. Turning it off is always allowed and holds
+even a running cycle within seconds: the jobs read it again before each request and each
+confirmation link.</p>
 {% endif %}
 {% endblock %}

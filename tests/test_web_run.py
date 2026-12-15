@@ -125,7 +125,7 @@ def test_run_page_is_in_the_nav_and_shows_the_state(data_dir):
 def test_run_page_shows_sending_on_and_leaves_the_switch_to_the_sending_page(data_dir):
     c = _client(data_dir, sending=True)
     assert "Sending: off (your switch off)" in c.get("/run").text
-    household_switch_on(data_dir)
+    household_switch_on(data_dir, catalog=FIXTURES / "search_catalog.yaml")
     page = c.get("/run").text
     assert "Sending is ON" in page and 'href="/sending"' in page
     for form in re.findall(r"<form.*?</form>", page, re.S):

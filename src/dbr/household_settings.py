@@ -19,6 +19,7 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     sending_requested: false         # the household's half of the send gate (default off)
     sending_requested_at: ...        # when the owner turned it on, after the previews
     sending_requested_by: owner      # "owner" (local) or a hash of the signed-in id
+    sending_fingerprint: 0123abcd...   # the letters' fingerprint when it was turned on
     disabled_brokers: [radaris]      # catalog brokers turned off for this household
     letter_intro: ...                # the owner's own words in each letter (dbr.letters)
     letter_closing: ...
@@ -46,6 +47,12 @@ every household, as it would be with no settings file at all; the preview on the
 Sending page lists it before the owner turns sending on. A write over a file with such a
 note also turns the household's sending switch off (``update_settings``), since the
 write makes the default stick.
+
+``sending_fingerprint`` is the fingerprint of the letters (``dbr.preview``) the owner
+read when they turned sending on. The send gate counts the household's switch as on only
+while the letters' fingerprint computed now (from the household file, catalog, broker
+choices and wording) equals it: a family edit, a change of state or a new catalog holds
+sending until the owner reads the new previews and turns it on again.
 
 The web UI starts no job. Its Run page only writes a request (``run_requested_at`` or
 ``inbox_requested_at``); the main job runs ``dbr scheduled`` every 15 minutes, which
@@ -91,7 +98,7 @@ from pydantic import (
     ValidationError,
 )
 
-from dbr.letters import check_text
+from dbr.letters import LetterWording, check_text
 from dbr.locks import LockHeld, exclusive
 from dbr.models import Slug
 from dbr.profiles import write_with_backup
@@ -124,12 +131,19 @@ LOCK_STALE_SECONDS = 60.0
 OWNER_FIELDS = ("schedule",)
 # The household's half of the send gate and the owner's letter and broker choices. Read
 # leniently (see the module docstring).
-SENDING_FIELDS = ("sending_requested", "sending_requested_at", "sending_requested_by")
+SENDING_FIELDS = (
+    "sending_requested",
+    "sending_requested_at",
+    "sending_requested_by",
+    "sending_fingerprint",
+)
 BROKER_FIELDS = ("disabled_brokers",)
 LETTER_FIELDS = ("letter_intro", "letter_closing")
 # Who turned sending on: "owner" (loopback, no sign-in) or 12 hex characters of a hash
 # of the signed-in principal id (never the id itself).
 RequestedBy = Annotated[str, StringConstraints(pattern=r"^(?:owner|[0-9a-f]{12})$")]
+# The letters' fingerprint the owner turned sending on for (``dbr.preview``): 16 hex.
+Fingerprint = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{16}$")]
 BACKUP_PREFIX = "settings-"
 # The request field and the start-time field of each kind of work.
 Work = Literal["cycle", "inbox"]
@@ -191,6 +205,7 @@ class HouseholdSettings(BaseModel):
     sending_requested: bool = False
     sending_requested_at: AwareDatetime | None = None
     sending_requested_by: RequestedBy | None = None
+    sending_fingerprint: Fingerprint | None = None
     disabled_brokers: list[Slug] = Field(default_factory=list)
     letter_intro: str | None = None
     letter_closing: str | None = None
@@ -201,6 +216,11 @@ class HouseholdSettings(BaseModel):
     @property
     def notes(self) -> list[str]:
         return list(self._notes)
+
+    @property
+    def wording(self) -> LetterWording:
+        """The owner's own words for the letters (``dbr.letters``)."""
+        return LetterWording(self.letter_intro, self.letter_closing)
 
     def owner_version(self, fields: Collection[str] = OWNER_FIELDS) -> str:
         """A short hash of the owner's ``fields``, for a form's stale-write check."""
@@ -284,6 +304,7 @@ _LENIENT: dict[str, TypeAdapter[Any]] = {
     "sending_requested": TypeAdapter(bool),
     "sending_requested_at": TypeAdapter(AwareDatetime | None),
     "sending_requested_by": TypeAdapter(RequestedBy | None),
+    "sending_fingerprint": TypeAdapter(Fingerprint | None),
     "disabled_brokers": TypeAdapter(list[Slug]),
     "letter_intro": TypeAdapter(str | None),
     "letter_closing": TypeAdapter(str | None),

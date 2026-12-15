@@ -9,10 +9,12 @@ emailed, submitted or clicked. It has two keys, and it is on only while both are
   (``dbr.household_settings``), which the owner turns on from the web UI's Sending page
   after reading the letter previews, and may turn off there at any time.
 
-``dbr.gate.SendGate`` is the one place the two are combined. Every outward path takes its
-``on``: the outbox, and the inbox's confirmation links (``dbr.agents.inbox.LinkOpener``).
-Even with the gate on an action goes out only through a configured transport for its
-channel.
+``dbr.gate`` is the one place the two are combined. Every outward path asks its gate
+before each action: the outbox, and the inbox's confirmation links
+(``dbr.agents.inbox.LinkOpener``). The CLI passes a ``dbr.gate.LiveGate``, which reads
+the settings file again (at most a few seconds old), so the owner turning their switch
+off holds the rest of a running cycle. Even with the gate on an action goes out only
+through a configured transport for its channel.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from dbr.evidence import EvidenceLog
+from dbr.gate import FixedGate, Gate
 from dbr.models import ActionStatus, Channel, RemovalAction
 
 
@@ -41,20 +44,33 @@ class RecordingTransport:
 
 
 class Outbox:
-    """Dispatches actions. ``sending_enabled`` must be ``SendGate.on``, both keys."""
+    """Dispatches actions. ``gate`` is asked before each action (both keys, read again:
+    ``dbr.gate.LiveGate``); ``sending_enabled`` is a fixed gate, for tests."""
 
     def __init__(
         self,
         *,
-        sending_enabled: bool,
         evidence: EvidenceLog,
+        gate: Gate | None = None,
+        sending_enabled: bool | None = None,
         email: EmailTransport | None = None,
         reply_to: str | None = None,
     ) -> None:
-        self.sending_enabled = sending_enabled
+        if (gate is None) == (sending_enabled is None):
+            raise ValueError("give the outbox a gate or sending_enabled, not both")
+        self.gate: Gate = gate if gate is not None else FixedGate(bool(sending_enabled))
         self.evidence = evidence
         self.email = email
         self.reply_to = reply_to
+        # Whether the gate was on at the last action the outbox looked at (or now, when
+        # there was none): what the cycle report says.
+        self.last_on: bool | None = None
+
+    @property
+    def sending_enabled(self) -> bool:
+        if self.last_on is None:
+            return self.gate.on()
+        return self.last_on
 
     async def dispatch(self, action: RemovalAction) -> RemovalAction:
         result = await self._dispatch(action)
@@ -73,7 +89,9 @@ class Outbox:
     async def _dispatch(self, action: RemovalAction) -> RemovalAction:
         if action.status is not ActionStatus.HELD:
             return action
-        if not self.sending_enabled:
+        # Read again before each action, so a switch turned off mid-cycle holds the rest.
+        self.last_on = self.gate.on()
+        if not self.last_on:
             return action.model_copy(update={"status_reason": "sending is off"})
         if action.channel is Channel.EMAIL:
             if self.email is None or not action.to:

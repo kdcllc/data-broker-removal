@@ -1,4 +1,5 @@
-"""The letter previews on the Sending and Letters pages.
+"""The letters a cycle would write, and their fingerprint: the web UI's previews and the
+send gate's check that the letters did not change since the owner turned sending on.
 
 Built only from the household file, the catalog, the household's settings and the
 evidence log: no site is visited, no search is run and nothing is sent. Letters come
@@ -11,8 +12,15 @@ shows a placeholder clearly marked "example listing" where a found listing's pag
 address would be; from the evidence log the preview adds how many listings the latest
 cycle marked for removal at each broker (ids and counts only).
 
+``Preview.version`` (``letters_fingerprint``) is a hash of the letters alone: every
+composed letter and sample, the people and brokers skipped, from the household file,
+the catalog, the broker choices and the wording. It leaves out the counts from the
+evidence log, which change while a cycle runs. The Sending page turns sending on only
+for the version the owner read, and stores it as ``sending_fingerprint``; the send gate
+(``dbr.gate``) holds sending while the fingerprint computed now differs from it.
+
 The previews hold the family's real names and places. They are shown only to the
-signed-in owner, rendered escaped, and never logged.
+signed-in owner, rendered escaped, and never logged. The fingerprint is a hash only.
 """
 
 from __future__ import annotations
@@ -23,7 +31,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from dbr.letters import LetterWording, channel_for, compose_request
+from dbr.letters import LetterWording, channel_for, compose_request, owner_of
 from dbr.models import Broker, BrokerKind, Channel, Decision, Household, Listing, MatchResult
 
 EXAMPLE_BROKER = Broker(
@@ -63,11 +71,18 @@ class Preview:
 
     @property
     def version(self) -> str:
-        """A hash of everything shown, for the sending form's stale check: the owner turns
-        sending on for the letters they read, not for letters changed since."""
+        """A hash of the letters (see the module docstring), for the sending form's stale
+        check and the send gate: the owner turns sending on for the letters they read,
+        not for letters changed since. The evidence-log counts are left out."""
+
+        def letter(x: Letter) -> dict[str, Any]:
+            d = asdict(x)
+            d.pop("marked")
+            return d
+
         data: dict[str, Any] = {
-            "letters": [asdict(x) for x in self.letters],
-            "samples": [asdict(x) for x in self.samples],
+            "letters": [letter(x) for x in self.letters],
+            "samples": [letter(x) for x in self.samples],
             "people": self.skipped_people,
             "brokers": self.skipped_brokers,
         }
@@ -164,8 +179,19 @@ def sample_letter(household: Household, person_id: str, wording: LetterWording) 
     )
 
 
+def letters_fingerprint(
+    household: Household, brokers: list[Broker], disabled: set[str], wording: LetterWording
+) -> str:
+    """The letters' fingerprint (``Preview.version``) without the evidence log."""
+    return build_preview(household, brokers, disabled, wording).version
+
+
 def example_person(household: Household) -> str | None:
-    """The member the Letters page previews with: the first who may be acted for."""
+    """The member the Letters page previews with: the owner (whose letters carry the
+    owner's words), else the first who may be acted for."""
+    owner = owner_of(household)
+    if owner is not None:
+        return owner.id
     for m in household.members:
         if m.may_act:
             return m.id
