@@ -42,7 +42,7 @@ path `_memory/research/<topic>.md`; add the new id to the brief's `memory:` list
 ## Phase 3 — High-level plan
 
 Collaborative planning with the user (use Plan Mode if available): approach options with
-tradeoffs, chosen direction, affected layers (Models and profiles (src/dbr/models.py) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI (src/dbr/cli.py) → Infrastructure (infra/)).
+tradeoffs, chosen direction, affected layers (Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) → Search and mail (src/dbr/search, src/dbr/mail) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI and web UI (src/dbr/cli.py, src/dbr/web) → Infrastructure (modules/, resources/, Dockerfile, .github/workflows)).
 
 ## Phase 4 — Low-level tasks
 

@@ -19,10 +19,20 @@ clean every surface is.
 
 ## Per-surface criteria
 
-### CLI — the only user-facing surface today
+### CLI
+- `dbr check` against the example household prints ids and counts and contacts no broker.
 - `dbr run` against the example household and fixtures completes and prints a per-member summary with ids, not names.
+- `dbr inbox --mailbox-dir tests/fixtures/mail` reads the saved mail, refuses spoofed, lookalike and injection messages, and opens no link while the send gate is off.
 - Every outbound action shows status `held` while the send gate is off.
 - The evidence log has one line per step, with `household_id`, and no names, addresses, phones or emails.
+- Errors are one-line `dbr: ...` messages without input values or stack traces.
+
+### Web UI (`dbr web`)
+- `--local` binds loopback only; any other mode refuses requests without an allowed signed-in owner.
+- Pages touched by the change load, show the send-gate state correctly, and have labelled form fields and readable error messages.
+- No page sends, searches, opens a link or changes the send gate.
+- The only write is the household file: atomic, with a backup in the data directory; an invalid form changes nothing.
+- History shows ids only.
 
 ## Cross-cutting checks
 

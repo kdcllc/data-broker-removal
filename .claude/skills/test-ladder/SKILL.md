@@ -17,7 +17,7 @@ Rung 1  New tests          →  only tests created or rewritten in this change
 Rung 2  Impacted tests     →  existing tests that exercise the files you changed
             │ pass
             ▼
-Rung 3  Full suites        →  pytest
+Rung 3  Full suites        →  uv run pytest
             ONLY after every planned change in the cycle is applied
 ```
 
@@ -48,7 +48,7 @@ orchestrator's Phase 5 Quality Checks.
 Run only the test files or test ids you just added or substantially rewrote:
 
 ```bash
-pytest tests/test_<name>.py
+uv run pytest tests/test_<name>.py
 ```
 
 If you wrote no new tests (implementation-only change), skip rung 1 and say so, then
@@ -88,10 +88,14 @@ this to the whole suite.
 | Changed path | First impacted tests |
 |--------------|----------------------|
 | `src/dbr/<module>.py` | `tests/test_<module>.py` |
-| `src/dbr/agents/<agent>.py` | `tests/test_<agent>.py` |
-| `src/dbr/workflow.py` | `tests/test_workflow.py` |
+| `src/dbr/agents/<agent>.py` | `tests/test_<agent>.py` (`scout.py`: `tests/test_search.py`, `tests/test_workflow.py`) |
+| `src/dbr/search/`, `src/dbr/catalog/` | `tests/test_search.py` |
+| `src/dbr/mail/<module>.py` | `tests/test_mail_<module>.py`, `tests/test_inbox.py` |
+| `src/dbr/web/` | `tests/test_web.py` |
+| `modules/`, `resources/`, `Dockerfile`, `.github/workflows/` | `tests/test_infra.py` |
+| `examples/`, `tests/fixtures/` | `tests/test_repo_hygiene.py` plus the tests that read the fixture |
 
-Run `pytest tests/test_<name>.py` from the repo root.
+Run `uv run pytest tests/test_<name>.py` from the repo root.
 
 ### Discover extras
 
@@ -103,13 +107,17 @@ rung 2 is empty (brand-new module), treat it as a no-op and say so.
 ## Rung 3 — Full suites (cycle end only)
 
 ```bash
-pytest
+uv run pytest
 ```
 
 ```bash
-pytest                       # full suite
-ruff check . && ruff format --check .   # cycle-end lint
+uv sync --locked --all-extras   # what CI installs; fails on a stale uv.lock
+uv run pytest                   # full suite
+uv run ruff check . && uv run ruff format --check .   # cycle-end lint
+terraform fmt -check -recursive -diff   # only when modules/ or resources/ changed
 ```
+
+For each changed Terraform folder also run `terraform -chdir=<dir> init -backend=false -input=false` and `terraform -chdir=<dir> validate`. Never plan against, apply to or destroy real infrastructure.
 
 Forbidden until rung 3: any bare full-suite invocation or pattern-less test run.
 A `-k <name>`-style selector is a rung 1/2 tool, not a substitute for rung 3.

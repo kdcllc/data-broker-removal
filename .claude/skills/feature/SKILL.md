@@ -25,7 +25,7 @@ to `implementer`/`test-writer`; verification to `evaluator`. Read
 
 Spawn `terminal` for **Bash or PowerShell commands** whose raw output should not
 land here — pass the exact command, shell (`bash` or `pwsh`), and the result needed;
-it returns **only** that result. Never run `pytest` yourself — spawn
+it returns **only** that result. Never run `uv run pytest` yourself — spawn
 `terminal` for rung 3. Rungs 1–2 stay with `implementer`/`test-writer` when output is
 small; they may spawn `terminal` for noisy commands where the harness allows. Exception: `_kit/log-spawn.*` is run
 inline by the orchestrator (single-line output), never via `terminal`.
@@ -40,7 +40,7 @@ Rewrite `_memory/work/goals/[goal]/progress.md` from `templates/progress.md` per
 
 ## Phase 1 — Alignment (no files)
 
-Ask 5–20 MCQs: problem, layer (Models and profiles (src/dbr/models.py) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI (src/dbr/cli.py) → Infrastructure (infra/)), surfaces, auth, errors, interface,
+Ask 5–20 MCQs: problem, layer (Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) → Search and mail (src/dbr/search, src/dbr/mail) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI and web UI (src/dbr/cli.py, src/dbr/web) → Infrastructure (modules/, resources/, Dockerfile, .github/workflows)), surfaces, auth, errors, interface,
 patterns, priority; Phase 6 default **no** (yes when user-facing docs change), Phase 7 default yes. "My
 Understanding" + **wait for explicit confirmation** before Phase 2. Record Phase 6/7, `ladder:` (default `escalate`), `qa:` in
 `goal.md` `phases:`.
@@ -59,7 +59,7 @@ once `_memory/work/goals/<goal>/` exists.
 Create `_memory/work/goals/[goal-name]/` containing:
 - `goal.md` from `templates/goal.md` (Phase 1 Q&A + `phases:` block)
 - One `NN-task-name.md` per task from `templates/task.md`, in dependency order along
-  Models and profiles (src/dbr/models.py) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI (src/dbr/cli.py) → Infrastructure (infra/), then a final test task.
+  Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) → Search and mail (src/dbr/search, src/dbr/mail) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI and web UI (src/dbr/cli.py, src/dbr/web) → Infrastructure (modules/, resources/, Dockerfile, .github/workflows), then a final test task.
 
 Every task file carries the ownership contract (see
 `templates/task.md`), `## Acceptance Criteria` (criterion +
@@ -70,16 +70,20 @@ Decision gate: multiple approaches → present tradeoffs and **wait**.
 
 ### Supporting skills routing
 
-`test-ladder` every implement/test package — rungs 1–2; rung 3 via spawned `terminal` (never `pytest` inline).
+`test-ladder` every implement/test package — rungs 1–2; rung 3 via spawned `terminal` (never `uv run pytest` inline).
 
 | Layer touched | Skills | Rule files to cite |
 |---------------|--------|---------------------|
-| Models and profiles (src/dbr/models.py, profiles.py) | — | `CLAUDE.md` |
-| Agents (src/dbr/agents/) | — | `CLAUDE.md` |
-| Workflow and outbox (src/dbr/workflow.py, outbox.py) | — | `CLAUDE.md` |
-| Infrastructure (infra/) | `kdcllc-azure:terraform-azure` when Terraform is added | `CLAUDE.md` |
+| Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) | — | `CLAUDE.md` |
+| Search and mail (src/dbr/search/, src/dbr/mail/) | — | `CLAUDE.md` |
+| Agents (src/dbr/agents/, llm.py) | `microsoft-agent-framework` | `CLAUDE.md` |
+| Workflow and outbox (src/dbr/workflow.py, outbox.py) | `microsoft-agent-framework` | `CLAUDE.md` |
+| CLI (src/dbr/cli.py) | — | `CLAUDE.md` |
+| Web UI (src/dbr/web/) | `fastapi`, `web-design-guidelines` | `CLAUDE.md` |
+| Infrastructure (modules/, resources/) | `kdcllc-azure:terraform-azure` | `CLAUDE.md`, the stack's `stack-decision.md` |
+| Tests (tests/) | `python-testing-patterns` | `CLAUDE.md` |
 
-Plus `docs/PLAN.md` for any domain task
+Plus `docs/PLAN.md` for any domain task. Where a skill conflicts with `CLAUDE.md` or the pinned versions in `pyproject.toml`, the project wins: dependencies change through `uv add`, not `pip install`.
 
 ## Phase 3 — Goal evaluation (loop until PASS)
 
@@ -110,7 +114,7 @@ For each ready group (`reference/ready-groups.md`; `parallel: false` → one tas
 
 Launch `evaluator` in audit mode with matching rule files: every task's requirements, cross-task integration, regressions; if read-only, gather `terminal` evidence as Phase 4 step 3.
 **APPROVED** → Quality Checks (rung 3: full suite + lint/type) via spawned
-`terminal` with `pytest`. **ISSUES** → fix via executor + re-evaluate
+`terminal` with `uv run pytest`. **ISSUES** → fix via executor + re-evaluate
 (rungs 1–2), re-audit (max 3); re-audits follow `reference/fix-cycles.md` § Provenance.
 
 **Quality Checks failure**: **Read** the log path, re-spawn `terminal` narrower, classify per ORCHESTRATION.md § Quality Checks — never dump the full suite here.
@@ -137,20 +141,19 @@ Read `.claude/skills/align-docs/SKILL.md` and execute. Docs-only — never code;
 
 Read `.claude/skills/ship-pr/SKILL.md`: draft PR, **wait for approval**, push if needed; report URL. Skip on default branch (say so) or user decline.
 
-## Orchestration log (append-only spawn ledger)
+## Orchestration log (append-only)
 
 `_memory/work/goals/[goal]/orchestration-log.md` ONLY via `_kit/log-spawn.sh` (Win:
-`_kit\log-spawn.cmd`; Git for Windows — ORCHESTRATION.md). **Before** spawn: full package at
-`_memory/work/goals/[goal]/spawns/NN-context.md` (NN = next free number), then `_kit/log-spawn.sh spawn --goal [goal] --agent [agent] --phase "…" --model-requested [id] --context [that file] [--writes --why --expect]` (measures `context_chars`).
-**After**: verbatim report at `spawns/NN-report.md`, then `_kit/log-spawn.sh outcome --goal [goal] --spawn NN --report [that file] --verdict "…" --model-reported "…"` (`model_check`,
-`report_chars`, `io_est_tokens`, `work_est_tokens`; `n/a` → flag evaluator). Roles
+`_kit\log-spawn.cmd`; Git for Windows — ORCHESTRATION.md). **Before** spawn: package at
+`_memory/work/goals/[goal]/spawns/NN-context.md` (NN = next free), then `_kit/log-spawn.sh spawn --goal [goal] --agent [agent] --phase "…" --model-requested [id] --context [that file] [--writes --why --expect]` (measures `context_chars`).
+**After**: verbatim report at `spawns/NN-report.md`, then `_kit/log-spawn.sh outcome --goal [goal] --spawn NN --report [that file] --verdict "…" --model-reported "…"` (`model_check`, `report_chars`, `*_est_tokens`; `n/a` → flag evaluator). Roles
 (`evaluator`, `qa-evaluator`, `diagnostician`): re-spawn once on `MISMATCH`; second → escalate.
 Workers: log+continue. `unverified`: log only. Phase/ladder (**rung name**)/guard trips/skips: `_kit/log-spawn.sh note --goal [goal] --text "…"`.
-No placeholder lines ("TBD"). Append-only — rejections/respawns are new entries.
+No placeholder lines ("TBD"). Append-only; rejections/respawns are new entries.
 
 ## Context packages
 
-Every launch (= the `spawns/NN-context.md` file) uses this structure:
+Each launch (`spawns/NN-context.md`) uses:
 
 ```
 You are the [subagent-name] subagent. Read: .claude/agents/[subagent-name].md
@@ -173,7 +176,13 @@ CURRENT_DATETIME: [literal ISO timestamp — never guess dates]
 [the task's `writes` block copied verbatim — the ONLY paths this subagent may create or modify]
 
 ## Model
-requested: [resolved ID from the model map for this agent's tier] · tier: [fast|light|frontier] · rotation: [cycle N or n/a]
+requested: [model-map ID for this agent's tier] · tier: [fast|light|frontier] · rotation: [cycle N or n/a]
+
+## Budget
+[per .claude/skills/dispatch-budget/SKILL.md]
+
+## Context contract
+[cap, path:line refs, ≤ 2 KB return]
 
 ## Rules
 [must-do / must-not-do constraints for this task]
@@ -184,7 +193,7 @@ requested: [resolved ID from the model map for this agent's tier] · tier: [fast
 
 ## Report integrity
 
-Verbatim report at `spawns/NN-report.md` — never edit; log references it. Paraphrase only in summary. Repository safety: ORCHESTRATION.md § Repository safety (backup; post-spawn HEAD/config/fence check).
+Never edit `spawns/NN-report.md`; log references it. Paraphrase only in summary. ORCHESTRATION.md § Repository safety (backup; post-spawn HEAD/config/fence check).
 
 ## Escalation format
 

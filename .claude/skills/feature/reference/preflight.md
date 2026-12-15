@@ -11,6 +11,8 @@ It produces **no score or verdict** and **never replaces** the evaluator.
 - No real personal data, secrets, or Azure IDs in the diff (gitleaks runs in CI).
 - Every new outbound action goes through `dbr.outbox` and its send gate.
 - Every new record carries `household_id`.
+- `uv.lock` is current (`uv lock --check`) when dependencies changed.
+- The web UI still has no route that sends, searches, opens links or changes the send gate.
 
 ## Checks (stack-agnostic)
 

@@ -23,7 +23,7 @@ activities ("implement module X"). Each is verifiable by an evaluator without as
 
 ## 3. Task Decomposition
 
-- Tasks follow the project's layer order (Models and profiles (src/dbr/models.py) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI (src/dbr/cli.py) → Infrastructure (infra/)) and declare dependencies.
+- Tasks follow the project's layer order (Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) → Search and mail (src/dbr/search, src/dbr/mail) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI and web UI (src/dbr/cli.py, src/dbr/web) → Infrastructure (modules/, resources/, Dockerfile, .github/workflows)) and declare dependencies.
 - Each task is completable by a fresh-context subagent from its file alone: exhaustive
   requirements, explicit files-to-read, explicit constraints, a targeted test command.
 - A dedicated test task exists and covers every implementation task's output.

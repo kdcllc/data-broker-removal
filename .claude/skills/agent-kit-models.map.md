@@ -3,7 +3,9 @@
 Model IDs are **configuration, not constants**. This file is the single place they are
 defined; re-run `/agent-kit` (or edit here and re-emit) when providers rotate model names.
 
-Resolved 2026-12-14 for Claude Code (the only targeted harness): aliases `fable`, `opus`, `sonnet`, `haiku` carried over from the owner's fin-app install (verified there on 2026-11-27 against the Claude Code model-configuration alias table); re-check with `claude --version` before the first loop run.
+Resolved 2026-12-15 for Claude Code (the only targeted harness) against the alias table at code.claude.com/docs/en/model-config: on the Anthropic API `opus` is Opus 5.5 (Claude Code 2.1.280 or later), `sonnet` is Sonnet 5.5 (2.1.284 or later) and `haiku` is Haiku 5.5 (2.1.293 or later). Checked with Claude Code 2.1.341. The owner chose `opus` over `fable` for the frontier tier.
+
+Rung-5 arbiter: same-family arbiter (reduced independence).
 
 ## Tier assignments
 
@@ -17,7 +19,7 @@ Resolved 2026-12-14 for Claude Code (the only targeted harness): aliases `fable`
 
 | Tier | Claude Code |
 |------|-------------|
-| `frontier` | fable |
+| `frontier` | opus |
 | `light` | sonnet |
 | `fast` | haiku |
 
@@ -26,11 +28,21 @@ repeats the light ID).
 
 Reasoning-effort pins: evaluators (`evaluator`, `qa-evaluator`) `high`, `diagnostician` `xhigh`, `implementer`/`test-writer`/`evidence-collector` `medium`, `terminal` `low` — Claude Code `effort:` frontmatter. Never quote the YAML `model:` value — a quoted or unresolvable value silently falls back to the parent model.
 
+## Dispatch budgets
+
+| Tier | scaffold | budget_tokens | context_cap (bytes) |
+|------|----------|---------------|---------------------|
+| `frontier` | thin | 40000 | 12000 |
+| `light` | full | 20000 | 10000 |
+| `fast` | full | 4000 | 2000 |
+
+The numbers are provisional defaults derived from logged spawns (method in the agent-kit `reference/freehand.md`). `log-spawn.sh` only warns when a spawn exceeds them; it never blocks. `scaffold` comes from the optional answers key `scaffold: {frontier, light, fast}` (`thin|full`; default thin/full/full).
+
 ## Fallback chains
 
 | Tier | Chain (first available wins) |
 |------|------------------------------|
-| `frontier` | fable → opus → sonnet → (omit pin — harness default) |
+| `frontier` | opus → sonnet → (omit pin — harness default) |
 | `light` | sonnet → haiku → (omit pin — harness default) |
 | `fast` | haiku → sonnet → (omit pin — harness default) |
 
@@ -76,7 +88,7 @@ A model blind to its own class of mistake rarely fixes it on retry. Rotate:
 |-----------|-------------------|
 | 1 | `sonnet` (normal) |
 | 2 | `opus` — same-family rotation (reduced diversity); Claude Code runs Anthropic models only |
-| 3 | `fable` |
+| 3 | `opus` — frontier tier; same model as cycle 2, fresh context |
 
 **Same-family rotation.** When no different-family model at comparable tier is reachable
 on a harness, fix cycle 2 may pin a different same-family model (see the table above) and
@@ -90,8 +102,8 @@ When fix cycles are exhausted (cycle 3, or earlier on early ladder entry), the c
 
 | Ladder step | Model pin |
 |-------------|-----------|
-| Diagnosis-driven implementation attempt (rung 4) | `fable` |
-| Evaluator arbitration mode (rung 5) | `fable` — same-family arbiter (reduced independence) |
+| Diagnosis-driven implementation attempt (rung 4) | `opus` |
+| Evaluator arbitration mode (rung 5) | `opus` — same-family arbiter (reduced independence) |
 
 **Same-family arbiter.** When no different-family frontier model is reachable on a
 harness, `frontier_alt_family` may equal `frontier` with `arbiter_same_family: true`
@@ -110,7 +122,7 @@ differs from `frontier`), emit warns even with the flag.
   rotation and the rung-5 arbiter are same-family (reduced diversity / independence).
 - **Claude Code aliases resolve per provider**: an alias such as `opus` maps to a
   different model on Bedrock, Google Cloud, or Foundry than on the Anthropic API.
-  Pins verified on Claude Code 2.1.325.
+  Pins verified on Claude Code 2.1.341.
 - **Claude Code usage-credit aliases**: headless loop runs must never resolve to
   `best`/`fable` (they bill usage credits without asking); the loop chain is
   `sonnet,haiku` only.
