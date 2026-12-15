@@ -27,14 +27,47 @@ def _port(value: str | None, default: int, name: str) -> int:
     return port
 
 
-def _authserv_id(value: str | None) -> str | None:
+def _authserv_id(value: str | None, name: str = "DBR_IMAP_AUTHSERV_ID") -> str | None:
     text = (value or "").strip().lower().rstrip(".")
     if not text:
         return None
     if not _HOSTLIKE.match(text):
         # The value is not echoed: the message names the variable only.
-        raise ValueError("DBR_IMAP_AUTHSERV_ID must be a host name like mx.example.com")
+        raise ValueError(f"{name} must be a host name like mx.example.com")
     return text
+
+
+def host_name(value: str | None, name: str) -> str | None:
+    """A mail server's host name, lower-cased; None when empty. Letters, digits, dots,
+    dashes and underscores only, so nothing else (a port, a path, a space) slips in."""
+    text = (value or "").strip().lower().rstrip(".")
+    if not text:
+        return None
+    if len(text) > 253 or not _HOSTLIKE.match(text):
+        raise ValueError(f"{name} must be a host name like mail.example.com")
+    return text
+
+
+def port_number(value: str | None, default: int, name: str) -> int:
+    """A TCP port from text (ASCII digits, 1 to 65535); ``default`` when empty."""
+    return _port(value, default, name)
+
+
+def authserv_id(value: str | None, name: str) -> str | None:
+    """An authserv-id (a host name like mx.example.com), lower-cased; None when empty."""
+    return _authserv_id(value, name)
+
+
+def _vault_uri(value: str | None) -> str | None:
+    """The mail Key Vault's address: https and a host name only. Not a secret."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    scheme, sep, rest = text.partition("://")
+    host = rest.rstrip("/")
+    if scheme.lower() != "https" or not sep or not _HOSTLIKE.match(host.lower()):
+        raise ValueError("DBR_MAIL_VAULT_URI must be an https:// Key Vault address")
+    return f"https://{host.lower()}/"
 
 
 @dataclass(frozen=True)
@@ -44,8 +77,9 @@ class Settings:
     sending_enabled: bool
     azure_openai_endpoint: str | None
     azure_openai_deployment: str | None
-    # The household's dedicated alias mailbox. In Azure these are Container Apps secrets
-    # backed by Key Vault. Logins and passwords are kept out of repr() and str().
+    # The household's dedicated alias mailbox. Set here from DBR_SMTP_* and DBR_IMAP_*
+    # (local use), or read at run time from the mail Key Vault (DBR_MAIL_VAULT_URI, see
+    # dbr.mail.vault). Logins and passwords are kept out of repr() and str().
     smtp_host: str | None = None
     smtp_port: int = 587
     smtp_username: str | None = field(default=None, repr=False)
@@ -58,6 +92,9 @@ class Settings:
     # Authentication-Results header. Only that server's verdicts are trusted; without it
     # every broker mail is unverified and no confirmation link is opened.
     imap_authserv_id: str | None = None
+    # The mail Key Vault the web UI saves the mailbox settings to and the jobs read them
+    # from with their managed identity. Not a secret; None outside Azure.
+    mail_vault_uri: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -83,4 +120,5 @@ class Settings:
             imap_username=e.get("DBR_IMAP_USERNAME") or smtp_username,
             imap_password=e.get("DBR_IMAP_PASSWORD") or smtp_password,
             imap_authserv_id=_authserv_id(e.get("DBR_IMAP_AUTHSERV_ID")),
+            mail_vault_uri=_vault_uri(e.get("DBR_MAIL_VAULT_URI")),
         )

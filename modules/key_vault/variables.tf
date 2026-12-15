@@ -13,6 +13,12 @@ variable "environment" {
   type        = string
 }
 
+variable "name_segment" {
+  description = "Optional segment that tells vaults of one workload apart, e.g. mail. Empty for the main vault."
+  type        = string
+  default     = ""
+}
+
 variable "location" {
   description = "The Azure region where the resource will be created"
   type        = string

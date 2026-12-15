@@ -117,7 +117,7 @@ def test_the_job_stack_holds_no_web_resources():
     assert "container_app_auth" not in decision and "azapi" not in decision.lower()
     flow = (ROOT / ".github" / "workflows" / "terraform-container-apps.yaml").read_text()
     assert "WEB_AUTH_CLIENT_ID" not in flow
-    assert "environment_tf_vars: mail_secrets_ready=MAIL_SECRETS_READY" in flow
+    assert "environment_tf_vars" not in flow  # the mail flag is gone; nothing else is passed
 
 
 def test_web_stack_runs_the_ui_owner_only_scale_to_zero_and_sends_nothing():
@@ -136,6 +136,11 @@ def test_web_stack_runs_the_ui_owner_only_scale_to_zero_and_sends_nothing():
     assert "data.azurerm_container_app_environment_storage.data.name" in web
     assert "DBR_WEB_SECRET" in web and "DBR_WEB_ALLOWED_PRINCIPAL_IDS" in web
     assert "vault_uri}secrets/" in web  # Key Vault references, never values
+    # The Mailbox page saves to the mail vault with the app's own identity.
+    assert re.search(r"DBR_MAIL_VAULT_URI\s*=\s*data\.azurerm_key_vault\.mail\.vault_uri", web)
+    assert re.search(
+        r"AZURE_CLIENT_ID\s*=\s*data\.azurerm_user_assigned_identity\.web\.client_id", web
+    )
     auth = _block(main, 'module "web_auth"')
     assert "module.web_app.id" in auth and "var.web_auth_client_id" in auth
     data = (WEB / "data.tf").read_text()
@@ -146,8 +151,10 @@ def test_web_stack_runs_the_ui_owner_only_scale_to_zero_and_sends_nothing():
         'data "azurerm_container_app_environment_storage" "data"',
         'data "azurerm_container_registry" "this"',
         'data "azurerm_key_vault" "this"',
+        'data "azurerm_key_vault" "mail"',
     ):
         assert block in data, block
+    assert '"kv-${var.organization_name}-${var.resource}-mail-${var.environment}"' in data
     assert 'name                = "id-${var.organization_name}-${var.resource}-web-' in data
     assert 'data "azurerm_storage_account"' not in data  # no account key in this state
     assert "tfstate.dbr.web.prod" in (WEB / "stack-decision.md").read_text()
@@ -246,9 +253,20 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
         r"for name in var\.web_secret_names :.*\n\s*if var\.web_secrets_ready", secrets
     )
     assert "for_each" in (ROOT / "modules" / "role_assignments" / "main.tf").read_text()
-    # The web identity gets no vault-wide role; the job's stays as it was.
+    # The web identity gets no role on the main vault as a whole; the job's stays as it
+    # was. Both get one role on the mail vault (see the mail vault test).
     roles = re.findall(r'module "(\w+)"', vault)
-    assert roles == ["resource_group", "key_vault", "job_reads_secrets", "web_reads_its_secrets"]
+    assert roles == [
+        "resource_group",
+        "key_vault",
+        "job_reads_secrets",
+        "web_reads_its_secrets",
+        "mail_key_vault",
+        "web_writes_mail_secrets",
+        "job_reads_mail_secrets",
+    ]
+    for name in ("job_reads_secrets", "web_reads_its_secrets"):
+        assert "mail" not in _block(vault, f'module "{name}"')
     # Both stacks name the same three secrets.
     for stack in ("key-vaults", "web"):
         text = (ROOT / "resources" / stack / "variables.tf").read_text()
@@ -371,74 +389,120 @@ def test_budget_is_25_dollars_notifying_at_80_and_100_percent():
 
 
 def test_secret_ready_flags_default_false_and_are_never_in_tfvars():
-    for stack, name in (
-        ("container-apps", "mail_secrets_ready"),
-        ("key-vaults", "web_secrets_ready"),
-    ):
-        block = _block(
-            (ROOT / "resources" / stack / "variables.tf").read_text(), f'variable "{name}"'
-        )
-        assert re.search(r"type\s*=\s*bool", block)
-        assert re.search(r"default\s*=\s*false\b", block), name
+    block = _block(
+        (ROOT / "resources" / "key-vaults" / "variables.tf").read_text(),
+        'variable "web_secrets_ready"',
+    )
+    assert re.search(r"type\s*=\s*bool", block)
+    assert re.search(r"default\s*=\s*false\b", block)
     for tfvars in (ROOT / "resources").rglob("*.tfvars"):
         text = _code(tfvars)
         assert "secrets_ready" not in text, tfvars
 
 
-def test_inbox_job_exists_only_with_the_flag_and_gets_only_the_imap_secrets():
+def test_the_mail_gate_is_gone_everywhere():
+    files = [
+        *(ROOT / "resources").rglob("*.tf"),
+        *(ROOT / "resources").rglob("*.tfvars"),
+        *(ROOT / "resources").rglob("*.md"),
+        *WORKFLOWS.glob("*.yaml"),
+        *(ROOT / "scripts").glob("*.sh"),
+        ROOT / "docs" / "DEPLOY.md",
+        ROOT / "docs" / "PLAN.md",
+        ROOT / "README.md",
+    ]
+    for f in files:
+        for line in f.read_text().splitlines():
+            if "MAIL_SECRETS_READY" in line or "mail_secrets_ready" in line:
+                # Only the upgrade note may name the old variable, to say it is unused.
+                assert f.name == "DEPLOY.md" and "no longer read" in line, (f, line)
+
+
+def test_both_jobs_always_exist_and_read_the_mail_vault_at_run_time():
     main = (CONTAINER_APPS / "main.tf").read_text()
     inbox = _block(main, 'module "inbox_job"')
-    assert re.search(r"count\s*=\s*var\.mail_secrets_ready \? 1 : 0", inbox)
-    assert re.search(r"key_vault_secrets\s*=\s*local\.imap_secrets\b", inbox)
-    assert re.search(r"secret_env\s*=\s*local\.imap_secret_env\b", inbox)
-    assert "smtp" not in inbox.lower()
-    imap = _block(main, "imap_secret_env = {")
-    assert "SMTP" not in imap and '"PASSWORD"' in imap
+    assert "count" not in inbox and "for_each" not in inbox
+    assert re.search(r'args\s*=\s*\["inbox"\]', inbox)
     cycle = _block(main, 'module "cycle_job"')
-    assert "imap" not in cycle.lower()  # the cycle job never reads the mailbox secrets
-    assert "local.smtp_secrets" in cycle
+    for job in (inbox, cycle):
+        # No Container Apps secret for mail: the code reads the vault with the identity.
+        assert "key_vault_secrets" not in job and "secret_env" not in job
+        assert re.search(r"env\s*=\s*local\.job_env\b", job)
+        assert "data.azurerm_user_assigned_identity.this.id" in job
+    env = _block(main, "job_env = {")
+    assert re.search(r"DBR_MAIL_VAULT_URI\s*=\s*data\.azurerm_key_vault\.mail\.vault_uri", env)
+    assert "AZURE_CLIENT_ID" in env
+    moved = _block(main, "moved {")
+    assert "from = module.inbox_job[0]" in moved and "to   = module.inbox_job" in moved
+    data = (CONTAINER_APPS / "data.tf").read_text()
+    assert 'data "azurerm_key_vault" "mail"' in data
+    assert '"kv-${var.organization_name}-${var.resource}-mail-${var.environment}"' in data
+    outputs = (CONTAINER_APPS / "outputs.tf").read_text()
+    assert "module.inbox_job.name" in outputs
 
 
-def _secret_names(main: str, local: str, prefix: str) -> set[str]:
-    """Secret names a for-expression local builds: the settings list, lower-cased."""
-    body = _block(main, f"{local} = {{")
-    settings = re.search(r"for setting in \[([^\]]*)\]", body)
-    assert settings, local
-    assert f'"DBR_{prefix.upper()}_${{setting}}"' in body
-    assert f'"dbr-{prefix}-${{lower(replace(setting, "_", "-"))}}"' in body
-    return {
-        f"dbr-{prefix}-{name.strip().strip(chr(34)).lower().replace('_', '-')}"
-        for name in settings.group(1).split(",")
-    }
+def test_the_mail_vault_is_rbac_only_with_purge_protection_and_two_roles():
+    module = (ROOT / "modules" / "key_vault" / "main.tf").read_text()
+    assert re.search(r"rbac_authorization_enabled\s*=\s*true", module)
+    assert re.search(r"purge_protection_enabled\s*=\s*true", module)
+    assert "var.name_segment" in module
+    assert re.search(r"length\(local\.name\) <= 24", module)
+    # kv-kdcllc-dbr-mail-prod fits Key Vault's 24 characters.
+    assert len("kv-kdcllc-dbr-mail-prod") <= 24
+    vault = (ROOT / "resources" / "key-vaults" / "main.tf").read_text()
+    mail = _block(vault, 'module "mail_key_vault"')
+    assert '"../../modules/key_vault"' in mail and re.search(r'name_segment\s*=\s*"mail"', mail)
+    web = _block(vault, 'module "web_writes_mail_secrets"')
+    assert '"Key Vault Secrets Officer"' in web
+    assert re.search(r"scope\s*=\s*module\.mail_key_vault\.id\b", web)
+    assert "data.azurerm_user_assigned_identity.web.principal_id" in web
+    job = _block(vault, 'module "job_reads_mail_secrets"')
+    assert '"Key Vault Secrets User"' in job
+    assert re.search(r"scope\s*=\s*module\.mail_key_vault\.id\b", job)
+    assert "data.azurerm_user_assigned_identity.this.principal_id" in job
+    # Secrets Officer is granted once, to the web identity, on the mail vault only.
+    officer = [
+        f.relative_to(ROOT).as_posix()
+        for f in (ROOT / "resources").rglob("*.tf")
+        if "Secrets Officer" in _code(f)
+    ]
+    assert officer == ["resources/key-vaults/main.tf"]
+    assert _code(ROOT / "resources" / "key-vaults" / "main.tf").count("Secrets Officer") == 1
 
 
-def test_mail_secret_names_are_the_seven_documented_ones():
-    main = (CONTAINER_APPS / "main.tf").read_text()
-    built = _secret_names(main, "smtp_secret_env", "smtp") | _secret_names(
-        main, "imap_secret_env", "imap"
-    )
+def test_terraform_never_holds_a_secret_value():
+    for f in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
+        text = f.read_text()
+        assert "azurerm_key_vault_secret" not in text, f
+        for name in ("password", "username", "authserv"):
+            assert f"dbr-smtp-{name}" not in text and f"dbr-imap-{name}" not in text, f
+
+
+def test_mail_secret_names_are_the_documented_ones():
+    from dbr.mail.vault import ALL_SECRETS
+
     documented = {
         "dbr-smtp-host",
+        "dbr-smtp-port",
         "dbr-smtp-username",
         "dbr-smtp-password",
         "dbr-imap-host",
+        "dbr-imap-port",
         "dbr-imap-username",
         "dbr-imap-password",
         "dbr-imap-authserv-id",
     }
-    assert built == documented
+    assert set(ALL_SECRETS) == documented
     deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
     for name in documented:
-        assert f"`{name}`" in deploy or name in deploy, name
+        assert f"`{name}`" in deploy, name
 
 
 def test_workflows_pass_the_ready_flags_from_github_variables():
-    pairs = {
-        "terraform-container-apps.yaml": "mail_secrets_ready=MAIL_SECRETS_READY",
-        "terraform-key-vaults.yaml": "web_secrets_ready=WEB_SECRETS_READY",
-    }
-    for name, pair in pairs.items():
-        assert f"environment_tf_vars: {pair}" in (WORKFLOWS / name).read_text(), name
+    flow = (WORKFLOWS / "terraform-key-vaults.yaml").read_text()
+    assert "environment_tf_vars: web_secrets_ready=WEB_SECRETS_READY" in flow
+    users = [f.name for f in WORKFLOWS.glob("terraform-*.yaml") if "_READY" in f.read_text()]
+    assert users == ["terraform-key-vaults.yaml"]
 
 
 def test_terraform_leaves_the_running_image_to_the_image_workflow():

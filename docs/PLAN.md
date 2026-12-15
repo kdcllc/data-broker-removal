@@ -71,14 +71,15 @@ Each phase goes through the agent-kit `/feature` workflow.
    web UI's), the `dbr` image, hand-started per-stack workflows that wait for the
    owner's approval, and two setup scripts (`scripts/setup-azure.sh`,
    `scripts/setup-web-auth.sh`; see `DEPLOY.md`). The job runs `dbr check` with no
-   schedule until the browser worker lands. The mail settings and the inbox job are off
-   until the owner adds the mailbox secrets and sets `MAIL_SECRETS_READY`. Still to do:
+   schedule until the browser worker lands. The mailbox is set up on the web UI's
+   Mailbox page, saved to a mail Key Vault the jobs read at run time; until then the
+   jobs send and read nothing. Still to do:
    broker catalog import (contact channels from each broker's own privacy page or an
    open dataset), the Playwright browser worker in the job, and the monthly schedule.
    Sending stays off.
 3. **Inbox and repair agents**, re-scans, and the evidence pack for complaints. The
-   inbox agent is built (its Azure job is off until mail is set up); the repair agent
-   is not.
+   inbox agent is built (its Azure job reads nothing until the mailbox is saved); the
+   repair agent is not.
 4. **Turn sending on**, once the owner says yes, starting with a small first batch.
 
 Later, only after the above works for the family and a lawyer reviews the terms: the

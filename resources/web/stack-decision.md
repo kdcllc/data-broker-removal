@@ -54,9 +54,15 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   `unauthenticatedClientAction = RedirectToLoginPage` (the API's form of "require
   authentication"), HTTPS required; anonymous access and excluded paths are never set.
 - **Its own identity.** `id-kdcllc-dbr-web-prod` (identity stack) holds only AcrPull on
-  the registry (container-registry stack) and Key Vault Secrets User on each of its
-  three secrets, scoped `<vault id>/secrets/<name>` (key-vaults stack). It holds no
-  vault-wide role and none of the job's.
+  the registry (container-registry stack), Key Vault Secrets User on each of its
+  three secrets, scoped `<vault id>/secrets/<name>`, and Key Vault Secrets Officer on
+  the mail vault `kv-kdcllc-dbr-mail-prod` only (key-vaults stack). It holds no role on
+  the main vault as a whole and none of the job's.
+- **Mailbox settings.** The app gets `DBR_MAIL_VAULT_URI` (the mail vault's address,
+  read with a `data` block; not a secret) and `AZURE_CLIENT_ID` (its identity's client
+  ID), and the Mailbox page saves the mailbox settings there with
+  `ManagedIdentityCredential`, after a connection check that logs in and leaves. No
+  mail value passes through Terraform.
 - **Secrets.** `DBR_WEB_SECRET`, `DBR_WEB_ALLOWED_PRINCIPAL_IDS` and the sign-in client
   secret are Container Apps secrets that reference version-less Key Vault secrets
   (`dbr-web-secret`, `dbr-web-allowed-principal-ids`, `dbr-web-auth-client-secret`).
@@ -70,4 +76,5 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   object IDs live only in the Key Vault secret.
 - **Apply order.** identity, observability; key-vaults, container-registry, storage;
   image; openai; container-apps; the owner's secrets and GitHub variable `WEB_SECRETS_READY` = true,
-  then key-vaults (applied again); then web.
+  then key-vaults (applied again); then web. The mail vault is created by the first
+  key-vaults apply, so it exists before container-apps and web read it.

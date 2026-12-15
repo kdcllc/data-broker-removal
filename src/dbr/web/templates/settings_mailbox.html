@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Mailbox settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% include "_settings_nav.html" %}
+<h2>Mailbox</h2>
+<p>The broker mailbox: requests are sent from it (only while sending is on) and broker
+replies are read from it, read-only. Its settings are kept in the mail Key Vault, never
+on disk, and the password is never shown here again.</p>
+{% if saved %}<p class="ok">Saved to the mail Key Vault after the connection check passed. The next job run uses it.</p>{% endif %}
+{% if store_problem %}<p class="notice">{{ store_problem }}</p>{% endif %}
+{% if vault_problem %}<p class="notice">{{ vault_problem }}</p>{% endif %}
+{% if form.errors %}
+<div class="errors" role="alert"><p>Nothing was saved:</p>
+<ul>{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul>
+{% if failures %}<ul>{% for f in failures %}<li>{{ f.side }}: <code>{{ f.error }}</code>{% if f.hint %}. {{ f.hint }}{% endif %}</li>{% endfor %}</ul>{% endif %}
+</div>
+{% endif %}
+
+{% if store %}
+<table>
+  <caption>What is stored</caption>
+  <thead><tr><th scope="col">Secret</th><th scope="col">Status</th><th scope="col">Last saved</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr><th scope="row"><code>{{ r.name }}</code></th>
+  <td>{% if r.set %}set{% else %}<span class="muted">not set</span>{% endif %}</td>
+  <td>{{ r.at or "" }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<form method="post" action="/settings/mailbox">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <fieldset>
+    <legend>Provider</legend>
+    <label class="choice"><input type="radio" name="provider" value="gmail" {% if form.provider != "other" %}checked{% endif %}>
+      Gmail <span class="small">({{ gmail.smtp_host }} port {{ gmail.smtp_port }}, {{ gmail.imap_host }} port {{ gmail.imap_port }}, authserv-id {{ gmail.authserv_id }})</span></label>
+    <label class="choice"><input type="radio" name="provider" value="other" {% if form.provider == "other" %}checked{% endif %}>
+      Other <span class="small">(fill in the servers below)</span></label>
+  </fieldset>
+  <label>Mailbox address <span class="small">(the login for sending and reading)</span>
+    <input name="address" type="email" value="{{ form.address }}" required maxlength="254" autocomplete="off">
+  </label>
+  <label>App password <span class="small">(leave empty to keep the stored one; for Gmail, spaces are removed)</span>
+    <input name="password" type="password" value="" autocomplete="new-password" maxlength="256">
+  </label>
+  <label class="choice"><input type="checkbox" name="use_as_reply" value="1" {% if form.use_as_reply %}checked{% endif %}>
+    Also use this address as the household's reply address</label>
+  <p class="small">For Gmail, the reply address must be this same address: Gmail
+  replaces any other From address with the signed-in account's.
+  {% if ctx.household %}The household's reply address now:
+  {% if ctx.household.contact_email %}<code>{{ ctx.household.contact_email }}</code>{% else %}none{% endif %}.{% endif %}</p>
+  <fieldset>
+    <legend>Other provider's servers <span class="small">(ignored for Gmail)</span></legend>
+    <label>SMTP host <input name="smtp_host" value="{{ form.smtp_host }}" autocomplete="off"></label>
+    <label>SMTP port <span class="small">(587 for STARTTLS, 465 for TLS)</span>
+      <input name="smtp_port" value="{{ form.smtp_port }}" inputmode="numeric" placeholder="587" autocomplete="off"></label>
+    <label>IMAP host <input name="imap_host" value="{{ form.imap_host }}" autocomplete="off"></label>
+    <label>IMAP port <span class="small">(TLS)</span>
+      <input name="imap_port" value="{{ form.imap_port }}" inputmode="numeric" placeholder="993" autocomplete="off"></label>
+    <label>Authserv-id <span class="small">(the name your provider's receiving server writes first in its Authentication-Results header, like mx.example.com)</span>
+      <input name="authserv_id" value="{{ form.authserv_id }}" autocomplete="off"></label>
+  </fieldset>
+  <p class="small">Before saving, the page checks the settings: it logs in to the SMTP
+  server (with STARTTLS, or TLS on 465) and quits, and logs in to the IMAP server, opens
+  the Inbox read-only and logs out. No mail is sent or read. Only if both work is
+  anything saved.</p>
+  <p><button type="submit">Check and save</button> <a href="/">Cancel</a></p>
+</form>
+{% else %}
+<section class="gate off">
+  <h2>Saving needs the mail Key Vault</h2>
+  <p>This page saves the mailbox to the mail Key Vault on Azure, and this copy of the
+  web UI has none (<code>DBR_MAIL_VAULT_URI</code> is not set). Nothing is written to
+  disk here. On your own computer, set these variables instead (see
+  <code>.env.example</code>):</p>
+  <ul>{% for v in env_vars %}<li><code>{{ v }}</code></li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% endblock %}

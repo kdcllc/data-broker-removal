@@ -43,5 +43,4 @@ jobs:
       environment: ${{ inputs.environment || 'prod' }}
       backend_state_key: tfstate.dbr.container-apps.${{ inputs.environment || 'prod' }}
       confirm_destroy: ${{ inputs.confirm_destroy || false }}
-      environment_tf_vars: mail_secrets_ready=MAIL_SECRETS_READY
     secrets: inherit

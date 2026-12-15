@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}Household settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% include "_settings_nav.html" %}
+<h2>Household</h2>
+{% if saved %}<p class="ok">Saved. The previous household file was kept as a backup in the data directory.</p>{% endif %}
+{% if form.errors %}
+<div class="errors" role="alert"><p>Nothing was saved:</p>
+<ul>{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if ctx.household %}
+<form method="post" action="/settings/household">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <label>Household id <span class="small">(changed in the household file itself)</span>
+    <input name="household_id" value="{{ ctx.household.id }}" disabled>
+  </label>
+  <label>State of residence <span class="small">(a US state, DC or territory code, like NC)</span>
+    <input name="residence_state" value="{{ form.residence_state }}" required maxlength="2" autocomplete="off">
+  </label>
+  <p class="small">It decides which privacy law a request may cite. A state with no such
+  law (North Carolina among them) gets a polite voluntary request.</p>
+  <label>Reply address <span class="small">(the alias mailbox brokers reply to; one plain address)</span>
+    <input name="contact_email" type="email" value="{{ form.contact_email }}" maxlength="254" autocomplete="off">
+  </label>
+  <p class="small">Requests go out from this address and ask brokers to reply to it. Leave
+  it empty and nothing can be sent. For a Gmail mailbox it must be the Gmail address
+  itself (see <a href="/settings/mailbox">Mailbox</a>).</p>
+  <p><button type="submit">Save</button> <a href="/">Cancel</a></p>
+</form>
+<p class="small">Saving rewrites the household file (comments in it are not kept). The
+family members are not changed here.</p>
+{% endif %}
+{% endblock %}

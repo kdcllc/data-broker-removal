@@ -6,6 +6,7 @@ Error messages name the field and the rule, never the value typed in.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -239,3 +240,70 @@ def remove_member(household: Household, person_id: str) -> Household:
     raw = household.model_dump(mode="json")
     raw["members"] = [m for m in raw["members"] if m["id"] != person_id]
     return validate_household(raw)
+
+
+# One plain address: ASCII, no spaces, quotes, angle brackets, commas or line breaks, so
+# it can go into a From or Reply-To header as it is.
+_ADDRESS = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}"
+    r"@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
+)
+MAX_ADDRESS = 254
+
+
+def plain_address(value: str) -> bool:
+    """Whether ``value`` is one plain email address, like removals@example.test."""
+    return len(value) <= MAX_ADDRESS and _ADDRESS.fullmatch(value) is not None
+
+
+@dataclass
+class HouseholdForm:
+    """The household settings form: state of residence and reply address, as typed."""
+
+    residence_state: str = ""
+    contact_email: str = ""
+    errors: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_household(cls, household: Household) -> HouseholdForm:
+        return cls(
+            residence_state=household.residence_state,
+            contact_email=household.contact_email or "",
+        )
+
+    @classmethod
+    def from_post(cls, form: Any) -> HouseholdForm:
+        def text(name: str) -> str:
+            value = form.get(name)
+            return value if isinstance(value, str) else ""
+
+        return cls(
+            residence_state=text("residence_state").strip().upper(),
+            contact_email=text("contact_email").strip(),
+        )
+
+
+def apply_household(
+    household: Household, form: HouseholdForm
+) -> tuple[Household | None, list[str]]:
+    """The household with this state of residence and reply address, checked by the
+    models and the loader's rules. An empty reply address clears it. The id and the
+    members are kept as they are. Returns (household, []) or (None, errors)."""
+    errors: list[str] = []
+    if form.residence_state not in US_STATE_CODES:
+        errors.append(
+            "residence_state: the state must be a US state, DC or territory code, like NC"
+        )
+    if form.contact_email and not plain_address(form.contact_email):
+        errors.append("contact_email: one plain email address, like removals@example.test")
+    if errors:
+        return None, errors
+    raw = household.model_dump(mode="json")
+    raw["residence_state"] = form.residence_state
+    raw["contact_email"] = form.contact_email or None
+    try:
+        return validate_household(raw), []
+    except ValidationError as exc:
+        return None, _validation_messages(exc)
+    except ProfileError as exc:
+        return None, [str(exc)]

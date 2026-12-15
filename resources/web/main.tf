@@ -10,8 +10,9 @@ module "resource_group" {
 }
 
 # The owner's web UI: the job's image, `dbr web`, behind Entra sign-in. It never
-# sends, searches, opens links or changes the send gate; its only write is the
-# household file on the same share. Scales to zero when nobody is looking.
+# sends, searches, opens links or changes the send gate. It writes the household file
+# on the same share and, on the Mailbox page, the mailbox settings to the mail vault
+# (with its own identity). Scales to zero when nobody is looking.
 #
 # Order of creation, so it is never public without sign-in:
 #   1. the app, with internal ingress (modules/container_app);
@@ -62,11 +63,15 @@ module "web_app" {
   }
 
   # Shown read-only in the UI; keep it equal to the job's. Sending stays off here.
+  # DBR_MAIL_VAULT_URI is the mail vault's address (not a secret); AZURE_CLIENT_ID
+  # names the app's own identity, which signs in to it.
   env = {
     DBR_DATA_DIR        = "/data/state"
     DBR_HOUSEHOLD_FILE  = "/data/household.yaml"
     DBR_SENDING_ENABLED = "false"
     DBR_WEB_AUTH        = "entra"
+    DBR_MAIL_VAULT_URI  = data.azurerm_key_vault.mail.vault_uri
+    AZURE_CLIENT_ID     = data.azurerm_user_assigned_identity.web.client_id
   }
 }
 

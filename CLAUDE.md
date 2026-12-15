@@ -47,8 +47,11 @@ built-in sign-in is in place. See `docs/DEPLOY.md`.
   canned MAF chat client.
 - **No manual steps in the workflow.** Unsure matches are rechecked next cycle, not asked.
 - **The web UI never sends, searches, opens links or changes the send gate;** it is
-  owner-only behind Entra sign-in, or loopback-only locally (`dbr web --local`). Its only
-  write is the household file, atomically, with a backup in the data directory.
+  owner-only behind Entra sign-in, or loopback-only locally (`dbr web --local`). It
+  writes only the household file (atomically, with a backup in the data directory) and
+  the mailbox settings, to the mail Key Vault only, after a check that logs in and
+  leaves. A mail password is never shown back, logged, written to disk or put in
+  Terraform; Terraform never creates a Key Vault secret.
 - **No unverified broker flows.** No real broker flow is added without being captured and
   verified against that broker's live site; no CAPTCHA solving, one page per person per
   broker per cycle.

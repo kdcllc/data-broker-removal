@@ -307,7 +307,9 @@ ensure_role() {
 
 say "== Roles"
 ids=""
-for r in "AcrPull" "AcrPush" "Key Vault Secrets User" "Cognitive Services OpenAI User"; do
+# Key Vault Secrets Officer is for the web UI's identity on the mail vault only (it
+# saves the mailbox settings); the key-vaults stack grants it nowhere else.
+for r in "AcrPull" "AcrPush" "Key Vault Secrets User" "Key Vault Secrets Officer" "Cognitive Services OpenAI User"; do
   ids="${ids:+${ids},}$(role_id "${r}")"
 done
 CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ids}})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ids}}))"
@@ -412,7 +414,6 @@ fi
 ENV_VARS="repositories/${REPO_ID}/environments/${ENVIRONMENT}/variables"
 ensure_var "${ENV_VARS}" ACR_NAME "${ACR_NAME}" set
 ensure_var "${ENV_VARS}" WEB_SECRETS_READY false absent
-ensure_var "${ENV_VARS}" MAIL_SECRETS_READY false absent
 REPO_VARS="repos/${REPO}/actions/variables"
 ensure_var "${REPO_VARS}" TFSTATE_RESOURCE_GROUP "${STATE_RG}" set
 ensure_var "${REPO_VARS}" TFSTATE_STORAGE_ACCOUNT "${STATE_ACCOUNT}" set
@@ -431,4 +432,5 @@ it as the ${ENVIRONMENT} reviewer, in this order:
   6. scripts/setup-web-auth.sh
   7. Terraform Key Vaults again (the web secrets are now ready)
   8. Terraform Web
+  9. Save the broker mailbox on the web UI's Mailbox page
 ORDER

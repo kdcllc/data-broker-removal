@@ -4,6 +4,6 @@ output "job_name" {
 }
 
 output "inbox_job_name" {
-  description = "Name of the inbox job, or null while mail_secrets_ready is false"
-  value       = one(module.inbox_job[*].name)
+  description = "Name of the inbox job (for humans and CI logs only)"
+  value       = module.inbox_job.name
 }

@@ -48,16 +48,6 @@ variable "openai_deployment" {
   default     = "match"
 }
 
-variable "mail_secrets_ready" {
-  description = <<-EOT
-    Reference the mail secrets and create the inbox job. Passed by the workflow from the
-    GitHub variable MAIL_SECRETS_READY; set it only after the owner has added the secrets
-    to Key Vault (a secret reference to a missing secret fails the apply).
-  EOT
-  type        = bool
-  default     = false
-}
-
 variable "inbox_cron_expression" {
   description = "Cron schedule in UTC for the inbox job; null keeps it manual"
   type        = string

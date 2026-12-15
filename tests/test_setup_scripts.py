@@ -271,7 +271,13 @@ def test_azure_unconditioned_rbac_administrator_is_replaced(box):
     )
     assert delete < create
     condition = box.calls[create]
-    for role in ("AcrPull", "AcrPush", "Key_Vault_Secrets_User", "Cognitive_Services_OpenAI_User"):
+    for role in (
+        "AcrPull",
+        "AcrPush",
+        "Key_Vault_Secrets_User",
+        "Key_Vault_Secrets_Officer",  # the web UI's identity, on the mail vault only
+        "Cognitive_Services_OpenAI_User",
+    ):
         assert f"role-{role}" in condition, role
     assert "--condition-version 2.0" in condition
 
@@ -297,7 +303,9 @@ def test_azure_matching_conditioned_assignment_is_kept(box):
 def test_azure_web_secrets_ready_is_created_false_and_never_reset(box):
     r = box.run(AZURE)
     assert r.returncode == 0, r.stderr
-    assert box.var("WEB_SECRETS_READY") == "false" and box.var("MAIL_SECRETS_READY") == "false"
+    assert box.var("WEB_SECRETS_READY") == "false"
+    # The mail settings are read from the mail vault at run time: no flag any more.
+    assert "MAIL_SECRETS_READY" not in "\n".join(box.calls)
     assert box.var("AZURE_DEPLOY_ENABLED") == "true"
     # The web script flips it; a re-run of this script must leave it alone.
     (box.stub / "var_WEB_SECRETS_READY").write_text('{"value": "true"}')

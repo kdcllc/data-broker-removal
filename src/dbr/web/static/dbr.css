@@ -53,3 +53,9 @@ button, .button { display: inline-block; padding: .45rem 1rem; font: inherit; co
 button.danger { background: var(--bad); }
 .pages { display: flex; gap: 1rem; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.subnav { display: flex; gap: 1rem; margin: 0 0 1rem; }
+.subnav a[aria-current="page"] { font-weight: 600; text-decoration: underline; }
+fieldset { border: 1px solid var(--line); margin: 0 0 1rem; padding: .6rem 1rem; max-width: 34rem; }
+legend { font-weight: 600; }
+form label.choice { display: flex; gap: .5rem; align-items: baseline; }
+form label.choice input { display: inline; width: auto; margin: 0; }

@@ -17,6 +17,8 @@ import asyncio
 import contextlib
 import imaplib
 import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -58,6 +60,29 @@ class MailboxReader(Protocol):
         """Every one of these messages again, for a recheck; ``missing`` names the ones
         the mailbox no longer has."""
         ...
+
+
+@contextmanager
+def opened_read_only(
+    host: str, port: int, username: str, password: str, mailbox: str, timeout_s: float
+) -> Iterator[Any]:
+    """An IMAP session over implicit TLS with a certificate-verifying context, logged in,
+    with ``mailbox`` selected read-only; LOGOUT when the block ends.
+
+    Shared by the reader and the web UI's connection check (``dbr.mail.check``), so
+    both follow the same TLS and read-only rules."""
+    context = ssl.create_default_context()
+    conn = imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=timeout_s)
+    try:
+        conn.login(username, password)
+        typ, _ = conn.select(mailbox, readonly=True)
+        if typ != "OK":
+            raise MailError("could not open the mailbox read-only")
+        yield conn
+    finally:
+        # Best effort: the read itself has already ended.
+        with contextlib.suppress(Exception):
+            conn.logout()
 
 
 class DirectoryMailbox:
@@ -175,20 +200,12 @@ class ImapReader:
         return result
 
     def _read(self, read: Any, arg: Any) -> FetchBatch:
-        context = ssl.create_default_context()
-        conn = imaplib.IMAP4_SSL(self.host, self.port, ssl_context=context, timeout=self.timeout_s)
-        try:
-            conn.login(self.username, self._password)
-            typ, _ = conn.select(self.mailbox, readonly=True)
-            if typ != "OK":
-                raise MailError("could not open the mailbox read-only")
+        with opened_read_only(
+            self.host, self.port, self.username, self._password, self.mailbox, self.timeout_s
+        ) as conn:
             validity = self._uidvalidity(conn)
             batch: FetchBatch = read(conn, arg)
             return FetchBatch(batch.mails, batch.missing, batch.failed, validity)
-        finally:
-            # Best effort: the read itself has already ended.
-            with contextlib.suppress(Exception):
-                conn.logout()
 
     @staticmethod
     def _uidvalidity(conn: Any) -> int | None:
