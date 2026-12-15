@@ -136,6 +136,19 @@ Code reaches Azure only through an **Image** run:
 Terraform workflows are only for infrastructure changes (`resources/`, `modules/`). They
 never run on a merge.
 
+Image runs go one at a time, in the order they started, and a waiting run is never
+cancelled. If two runs wait for approval and you approve the older one last, it still
+won't move an app back: a run started by a merge leaves alone any app or job that
+already runs a newer commit, and says so in its log.
+
+The `image_tag` Terraform variable now only sets the image an app or job is created
+with. Changing it does nothing to an app or job that already exists.
+
+To roll back to an earlier commit, open that commit's **Image** run in the Actions tab
+and choose **Re-run all jobs**. A re-run, like a run you start by hand, always moves
+the apps, even to an older commit. Approve it in `prod` as usual. Each run's log lists
+a "Moved ..." line for each app or job it moved.
+
 ## Your household file
 
 Write `household.yaml` from `examples/household.example.yaml` on your own computer,
