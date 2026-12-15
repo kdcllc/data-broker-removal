@@ -85,6 +85,8 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 
 Each household has a dedicated alias mailbox (`contact_email` in the household file):
 requests ask brokers to reply there, and nothing else is read.
+A new Gmail account kept only for this works with an app password; the steps are in
+[docs/DEPLOY.md](docs/DEPLOY.md#using-a-gmail-mailbox).
 
 - **Out.** With `DBR_SMTP_HOST`, `DBR_SMTP_USERNAME` and `DBR_SMTP_PASSWORD` set,
   `dbr run` gives the Outbox an SMTP transport that sends as the alias, over STARTTLS

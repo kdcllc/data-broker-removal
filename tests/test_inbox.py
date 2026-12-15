@@ -1519,3 +1519,34 @@ def test_an_encoded_word_in_the_from_address_is_suspicious(from_line):
 def test_an_encoded_word_in_the_display_name_is_fine():
     raw = build(f"From: =?utf-8?q?Privacy_Team?= <privacy@{PF}>")
     assert sender_address(msg_of(raw)) == f"privacy@{PF}"
+
+
+# --- Gmail as the mailbox --------------------------------------------------------------
+
+GMAIL = "mx.google.com"
+# The shape Gmail gives a received mail: its own ARC set first, then its
+# Authentication-Results, multi-line and with comments. Values are fictional.
+GMAIL_HEADERS = f"""Delivered-To: removals@example.test
+ARC-Seal: i=1; a=rsa-sha256; t=1765800000; cv=none; d=google.com; s=arc-20240605; b=fict
+ARC-Authentication-Results: i=1; {GMAIL};
+       dkim=pass header.i=@{PF} header.s=s1 header.b=fict;
+       spf=pass (google.com: domain of privacy@{PF} designates 192.0.2.10 as permitted sender) smtp.mailfrom=privacy@{PF};
+       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from={PF}
+Return-Path: <privacy@{PF}>
+Received-SPF: pass (google.com: domain of privacy@{PF} designates 192.0.2.10 as permitted sender) client-ip=192.0.2.10;
+Authentication-Results: {GMAIL};
+       dkim=pass header.i=@{PF} header.s=s1 header.b=fict;
+       spf=pass (google.com: domain of privacy@{PF} designates 192.0.2.10 as permitted sender) smtp.mailfrom=privacy@{PF};
+       dmarc={{dmarc}} (p=REJECT sp=REJECT dis=NONE) header.from={PF}
+{GOOD_FROM}"""  # noqa: E501 - real Gmail header lines are this long
+
+
+def test_gmail_authentication_results_are_read():
+    assert auth_of(build(GMAIL_HEADERS.format(dmarc="pass")), authserv=GMAIL) is Auth.PASS
+    assert auth_of(build(GMAIL_HEADERS.format(dmarc="fail")), authserv=GMAIL) is Auth.FAIL
+
+
+def test_a_sender_forged_gmail_header_below_gmails_own_proves_nothing():
+    forged = f"Authentication-Results: {GMAIL}; dmarc=pass header.from={PF}"
+    raw = build(GMAIL_HEADERS.format(dmarc="none") + "\n" + forged)
+    assert auth_of(raw, authserv=GMAIL) is Auth.NONE

@@ -205,6 +205,43 @@ To turn mail on:
      --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
    ```
 
+### Using a Gmail mailbox
+
+The broker mailbox can be a new Gmail account kept only for this. The code needs no
+change for Gmail: it sends with STARTTLS on port 587 and reads over TLS on port 993,
+which are the defaults. These steps are yours to do:
+
+1. Create a new Gmail account for broker mail only. Don't use your own mailbox.
+2. Turn on 2-Step Verification for it (Google Account, Security).
+3. Make an app password (Google Account, Security, App passwords). Google shows it
+   once, as four groups of letters; enter it without the spaces.
+4. IMAP is on for new Gmail accounts. If Gmail's settings still show an IMAP switch
+   (Settings, Forwarding and POP/IMAP), turn it on.
+5. Add the seven secrets as in step 1 above, with these values:
+
+   | Secret | Value |
+   | --- | --- |
+   | `dbr-smtp-host` | `smtp.gmail.com` |
+   | `dbr-smtp-username` | the new Gmail address |
+   | `dbr-smtp-password` | the app password |
+   | `dbr-imap-host` | `imap.gmail.com` |
+   | `dbr-imap-username` | the new Gmail address |
+   | `dbr-imap-password` | the app password |
+   | `dbr-imap-authserv-id` | `mx.google.com` |
+
+6. Set `contact_email` in your household file to the same Gmail address. Gmail
+   replaces a From address that isn't the signed-in account, so requests must go out
+   from that address.
+7. Check the authserv-id: send the new address a mail from another account, open it
+   in Gmail, choose **Show original**, and confirm the top `Authentication-Results:`
+   line starts with `mx.google.com`. Then do the forged-header test described below.
+8. Carry on from step 2 above (`MAIL_SECRETS_READY`, then **Terraform Container Apps**).
+
+Two things to know about Gmail. The inbox job reads only the Inbox folder, so a
+broker reply that Gmail puts in Spam isn't read; look in Spam now and then and mark
+broker mail as not spam. And a new account that sends many similar mails at once can
+be held by Google, so the first sends should go out a few at a time.
+
 `dbr-imap-authserv-id` is not really a secret, but it is kept in Key Vault with the
 rest so one place holds the mailbox settings. It is the authserv-id the mailbox
 provider's receiving server puts

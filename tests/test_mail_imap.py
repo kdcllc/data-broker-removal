@@ -223,3 +223,17 @@ async def test_directory_mailbox_numbers_files_in_order():
     again = await box.fetch_uids([2, 1, 999])
     assert [m.uid for m in again.mails] == [1, 2] and again.missing == {999}
     assert first.uidvalidity == again.uidvalidity == DirectoryMailbox.UIDVALIDITY
+
+
+async def test_gmail_settings_read_over_implicit_tls_on_993():
+    env = {
+        "DBR_IMAP_HOST": "imap.gmail.com",
+        "DBR_SMTP_USERNAME": "removals@example.test",
+        "DBR_SMTP_PASSWORD": PASSWORD,
+    }
+    r = ImapReader.from_settings(Settings.from_env(env))
+    assert r is not None and (r.host, r.port) == ("imap.gmail.com", 993)
+    await r.fetch_new(0)
+    (conn,) = FakeIMAP.instances
+    assert ("select", "INBOX", True) in conn.calls
+    assert conn.ssl_context.verify_mode is ssl.CERT_REQUIRED and conn.ssl_context.check_hostname
