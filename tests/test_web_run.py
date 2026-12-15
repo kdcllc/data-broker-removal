@@ -1,10 +1,9 @@
-"""The web UI's Run page: the schedule form and the two buttons that start a job. Offline:
-a recording job starter and a fixed clock; Azure is never reached."""
+"""The web UI's Run page: the schedule form and the two buttons that write a request into
+the settings file (the main job's check honours it). Offline, with a fixed clock; the
+page starts no job and reaches no Azure API."""
 
 from __future__ import annotations
 
-import html
-import logging
 import re
 import shutil
 from datetime import UTC, datetime, timedelta
@@ -23,14 +22,6 @@ from dbr.household_settings import (  # noqa: E402
     load_settings,
     settings_path,
 )
-from dbr.jobs import (  # noqa: E402
-    API_VERSION,
-    AzureJobStarter,
-    JobStartError,
-    JobTargets,
-    RecordingJobStarter,
-    is_job_id,
-)
 from dbr.web.app import create_app  # noqa: E402
 from dbr.web.settings import AuthMode, WebSettings  # noqa: E402
 
@@ -41,12 +32,6 @@ OWNER = "owner-object-id"
 SECRET = "s" * 40
 ENTRA = WebSettings(auth=AuthMode.ENTRA, allowed_principal_ids=frozenset({OWNER}), secret=SECRET)
 LOCAL = WebSettings(auth=AuthMode.LOCAL, secret=SECRET)
-SUB = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"  # fabricated
-CYCLE_ID = f"/subscriptions/{SUB}/resourceGroups/rg-test-aca/providers/Microsoft.App/jobs/caj-test"
-INBOX_ID = (
-    f"/subscriptions/{SUB}/resourceGroups/rg-test-aca/providers/Microsoft.App/jobs/caj-test-inbox"
-)
-TARGETS = JobTargets.from_env({"DBR_CYCLE_JOB_ID": CYCLE_ID, "DBR_INBOX_JOB_ID": INBOX_ID})
 NOW = datetime(2026, 12, 15, 18, 30, tzinfo=UTC)
 
 
@@ -66,7 +51,7 @@ def data_dir(tmp_path):
     return d
 
 
-def _client(data_dir, *, starter=None, targets=TARGETS, web=ENTRA, clock=None, sending=False):
+def _client(data_dir, *, web=ENTRA, clock=None, sending=False):
     settings = Settings(
         data_dir=data_dir,
         household_file=data_dir / "household.yaml",
@@ -79,8 +64,6 @@ def _client(data_dir, *, starter=None, targets=TARGETS, web=ENTRA, clock=None, s
         web,
         catalog=FIXTURES / "search_catalog.yaml",
         flows=FIXTURES / "search_flows.yaml",
-        job_starter=starter,
-        job_targets=targets,
         clock=clock or Clock(),
     )
     if web is LOCAL:
@@ -117,7 +100,7 @@ def _write(data_dir, **fields) -> None:
 
 
 def test_run_page_is_in_the_nav_and_shows_the_state(data_dir):
-    c = _client(data_dir, starter=RecordingJobStarter())
+    c = _client(data_dir)
     assert '<a href="/run"' in c.get("/").text
     _write(
         data_dir,
@@ -131,12 +114,12 @@ def test_run_page_is_in_the_nav_and_shows_the_state(data_dir):
     assert "on or after 2026-12-17" in page
     assert re.search(r'value="weekly" checked', page)
     assert 'action="/run/cycle"' in page and 'action="/run/inbox"' in page
-    assert "Start a cycle now" in page and "Read the inbox now" in page
-    # What each choice means, in plain words.
+    assert "Start a cycle" in page and "Read the inbox" in page
+    assert "Starts within 15 minutes" in page
+    # What each choice means, in plain words, and that a request works when off.
     assert "at least 7 days (UTC dates) after the last cycle" in page
     assert "at least 30 days (UTC dates) after the last cycle" in page
-    # The job IDs (they hold the subscription ID) are never shown.
-    assert SUB not in page and "caj-test" not in page
+    assert "honours a request whatever the schedule" in page
 
 
 def test_run_page_shows_sending_on_but_offers_no_way_to_change_it(data_dir):
@@ -174,7 +157,7 @@ def test_schedule_is_saved_and_only_the_schedule_changes(data_dir, choice):
 
 
 def test_schedule_works_locally_too(data_dir):
-    c = _client(data_dir, web=LOCAL, targets=JobTargets.from_env({}))
+    c = _client(data_dir, web=LOCAL)
     form = {**_fields(c.get("/run").text), "schedule": "weekly"}
     assert c.post("/run/schedule", data=form, follow_redirects=False).status_code == 303
     assert _stored(data_dir).schedule is Schedule.WEEKLY
@@ -207,258 +190,160 @@ def test_a_stale_schedule_form_is_refused_but_job_times_do_not_make_it_stale(dat
 
 @pytest.mark.parametrize("path", ["/run/schedule", "/run/cycle", "/run/inbox"])
 def test_every_run_form_needs_the_csrf_token(data_dir, path):
-    starter = RecordingJobStarter()
-    c = _client(data_dir, starter=starter)
+    c = _client(data_dir)
     c.get("/run")
     for token in (None, "forged"):
         data = {"schedule": "weekly"} | ({"csrf_token": token} if token else {})
         assert c.post(path, data=data).status_code == 403
-    assert starter.calls == []
     assert not settings_path(data_dir, HID).exists()
 
 
-# --- run now -----------------------------------------------------------------------------
+# --- requests -----------------------------------------------------------------------------
 
 
-def test_start_a_cycle_starts_exactly_the_cycle_job_and_records_the_request(data_dir):
-    starter = RecordingJobStarter()
-    c = _client(data_dir, starter=starter)
-    # Extra fields are ignored: nothing typed on the page reaches a job.
+@pytest.mark.parametrize(("path", "field"), [("/run/cycle", "run"), ("/run/inbox", "inbox")])
+def test_a_button_writes_only_its_request_and_ignores_typed_fields(data_dir, path, field):
+    _write(data_dir, schedule=Schedule.WEEKLY)
+    before = _stored(data_dir)
+    c = _client(data_dir)
+    # Extra fields are ignored: nothing typed on the page is read or stored.
     data = {
         "csrf_token": _token(c),
-        "job_id": INBOX_ID,
+        "job_id": "/subscriptions/x/jobs/y",
         "args": "run --searcher browser",
         "command": "sh",
+        "schedule": "monthly",
+        "run_requested_at": "2030-01-01T00:00:00Z",
     }
-    r = c.post("/run/cycle", data=data, follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/run?started=cycle"
-    assert starter.calls == [CYCLE_ID]
+    r = c.post(path, data=data, follow_redirects=False)
+    which = path.rsplit("/", 1)[1]
+    assert r.status_code == 303 and r.headers["location"] == f"/run?requested={which}"
     stored = _stored(data_dir)
-    assert stored.run_requested_at == NOW and stored.request_pending(NOW)
-    page = c.get("/run?started=cycle").text
-    assert "The cycle job was started" in page and "has not started yet" in page
+    assert getattr(stored, f"{field}_requested_at") == NOW
+    other = "inbox" if field == "run" else "run"
+    assert getattr(stored, f"{other}_requested_at") is None
+    # Nothing else changed: no start time, no schedule, nothing typed.
+    assert stored.model_dump(exclude={f"{field}_requested_at"}) == before.model_dump(
+        exclude={f"{field}_requested_at"}
+    )
+    raw = settings_path(data_dir, HID).read_text()
+    for typed in ("subscriptions", "searcher", "sh\n", "2030"):
+        assert typed not in raw
+    assert list((data_dir / "backups").glob("settings-*.yaml"))  # the previous version
 
 
-def test_read_the_inbox_starts_exactly_the_inbox_job(data_dir):
-    starter = RecordingJobStarter()
-    c = _client(data_dir, starter=starter)
-    r = c.post("/run/inbox", data={"csrf_token": _token(c)}, follow_redirects=False)
-    assert r.status_code == 303 and r.headers["location"] == "/run?started=inbox"
-    assert starter.calls == [INBOX_ID]
-    stored = _stored(data_dir)
-    assert stored.last_inbox_started_at == NOW and stored.run_requested_at is None
+def test_the_page_says_when_it_starts_and_shows_a_waiting_request(data_dir):
+    c = _client(data_dir)
+    r = c.post("/run/cycle", data={"csrf_token": _token(c)})
+    page = r.text
+    assert "A cycle was requested. It starts within 15 minutes" in page
+    assert "Cycle: requested at 2026-12-15 18:30 UTC, waiting for the next check." in page
+    assert "Inbox read: requested" not in page
 
 
-def test_each_job_starts_at_most_once_in_ten_minutes(data_dir):
-    starter = RecordingJobStarter()
+def test_a_request_too_old_to_honour_is_shown_as_dropped_next(data_dir):
+    _write(data_dir, inbox_requested_at=NOW - timedelta(hours=3))
+    page = _client(data_dir).get("/run").text
+    assert "Inbox read: requested at 2026-12-15 15:30 UTC, more than 2 hours ago" in page
+    assert "the next check drops it" in page
+
+
+def test_each_button_requests_at_most_once_in_ten_minutes(data_dir):
     clock = Clock()
-    c = _client(data_dir, starter=starter, clock=clock)
+    c = _client(data_dir, clock=clock)
     token = _token(c)
     assert c.post("/run/cycle", data={"csrf_token": token}, follow_redirects=False).is_redirect
     clock.now = NOW + timedelta(minutes=9, seconds=59)
     r = c.post("/run/cycle", data={"csrf_token": token})
     assert r.status_code == 429
     assert "less than 10 minutes ago (2026-12-15 18:30 UTC)" in _errors(r.text)
+    assert _stored(data_dir).run_requested_at == NOW  # unchanged
     # The other button has its own limit.
     assert c.post("/run/inbox", data={"csrf_token": token}, follow_redirects=False).is_redirect
-    clock.now = NOW + timedelta(minutes=10)
+    assert _stored(data_dir).inbox_requested_at == clock.now
+
+
+def test_a_waiting_request_is_not_rewritten(data_dir):
+    clock = Clock()
+    c = _client(data_dir, clock=clock)
+    token = _token(c)
     assert c.post("/run/cycle", data={"csrf_token": token}, follow_redirects=False).is_redirect
-    assert starter.calls == [CYCLE_ID, INBOX_ID, CYCLE_ID]
-
-
-def test_a_scheduled_cycle_that_just_started_also_counts(data_dir):
-    starter = RecordingJobStarter()
-    _write(data_dir, last_cycle_started_at=NOW - timedelta(minutes=2))
-    c = _client(data_dir, starter=starter)
-    assert c.post("/run/cycle", data={"csrf_token": _token(c)}).status_code == 429
-    assert starter.calls == []
-
-
-@pytest.mark.parametrize(
-    ("error", "shown", "hint"),
-    [
-        (JobStartError("HTTP 403", "a fixed hint of ours"), "HTTP 403", "a fixed hint of ours"),
-        (JobStartError("ClientAuthenticationError"), "ClientAuthenticationError", None),
-        (RuntimeError("secret text from the service /subscriptions/x"), "RuntimeError", None),
-    ],
-)
-def test_a_failed_start_shows_the_class_only_and_undoes_the_record(
-    data_dir, caplog, error, shown, hint
-):
-    caplog.set_level(logging.DEBUG)
-    starter = RecordingJobStarter(fail=error)
-    c = _client(data_dir, starter=starter)
-    for path in ("/run/cycle", "/run/inbox"):
-        r = c.post(path, data={"csrf_token": _token(c)})
-        assert r.status_code == 502
-        errors = _errors(r.text)
-        assert f"could not be started ({shown})" in errors and "Nothing was started" in errors
-        if hint:
-            assert hint in errors
-        assert "secret text" not in r.text and "/subscriptions" not in r.text
-    stored = _stored(data_dir)
-    # Undone, so a retry is not held back and no cycle waits for a job that never ran.
-    assert stored.run_requested_at is None and stored.last_inbox_started_at is None
-    assert "secret text" not in caplog.text and SUB not in caplog.text
-
-
-def test_local_mode_refuses_to_start_a_job(data_dir):
-    starter = RecordingJobStarter()
-    c = _client(data_dir, starter=starter, web=LOCAL)
-    page = c.get("/run").text
-    assert "works only on Azure" in page and "uv run dbr scheduled" in page
-    assert 'action="/run/cycle"' not in page
-    for path in ("/run/cycle", "/run/inbox"):
-        r = c.post(path, data={"csrf_token": _token(c)})
-        assert r.status_code == 409 and "Nothing was started" in _errors(r.text)
-    assert starter.calls == []
-    assert not settings_path(data_dir, HID).exists()
-
-
-@pytest.mark.parametrize(
-    ("env", "missing"),
-    [
-        ({}, ["DBR_CYCLE_JOB_ID is not set", "DBR_INBOX_JOB_ID is not set"]),
-        ({"DBR_CYCLE_JOB_ID": CYCLE_ID}, ["DBR_INBOX_JOB_ID is not set"]),
-        (
-            {"DBR_CYCLE_JOB_ID": CYCLE_ID, "DBR_INBOX_JOB_ID": "https://example.test/x"},
-            ["DBR_INBOX_JOB_ID is not a Container Apps job's resource ID"],
-        ),
-        (
-            {"DBR_CYCLE_JOB_ID": CYCLE_ID, "DBR_INBOX_JOB_ID": CYCLE_ID},
-            ["name the same job"],
-        ),
-    ],
-)
-def test_without_the_job_ids_nothing_starts_and_the_page_names_the_variables(
-    data_dir, env, missing
-):
-    starter = RecordingJobStarter()
-    c = _client(data_dir, starter=starter, targets=JobTargets.from_env(env))
-    page = html.unescape(c.get("/run").text)
-    for text in missing:
-        assert text in page
-    assert "example.test/x" not in page and SUB not in page
-    r = c.post("/run/cycle", data={"csrf_token": _token(c)})
+    clock.now = NOW + timedelta(minutes=11)
+    r = c.post("/run/cycle", data={"csrf_token": token})
     assert r.status_code == 409
-    assert starter.calls == []
+    assert "already requested at 2026-12-15 18:30 UTC" in _errors(r.text)
+    assert _stored(data_dir).run_requested_at == NOW
+    # Once it is too old to honour, a new request replaces it.
+    clock.now = NOW + timedelta(hours=2, minutes=1)
+    assert c.post("/run/cycle", data={"csrf_token": token}, follow_redirects=False).is_redirect
+    assert _stored(data_dir).run_requested_at == clock.now
 
 
-def test_without_a_household_nothing_starts(data_dir):
-    starter = RecordingJobStarter()
-    c = _client(data_dir, starter=starter)
+@pytest.mark.parametrize(
+    ("path", "field"),
+    [("/run/cycle", "last_cycle_started_at"), ("/run/inbox", "last_inbox_started_at")],
+)
+def test_work_that_just_started_also_counts(data_dir, path, field):
+    _write(data_dir, **{field: NOW - timedelta(minutes=2)})
+    c = _client(data_dir)
+    assert c.post(path, data={"csrf_token": _token(c)}).status_code == 429
+    stored = _stored(data_dir)
+    assert stored.run_requested_at is None and stored.inbox_requested_at is None
+
+
+def test_requests_work_locally_and_say_how_to_honour_them(data_dir):
+    c = _client(data_dir, web=LOCAL)
+    page = c.get("/run").text
+    assert "uv run dbr scheduled" in page
+    r = c.post("/run/inbox", data={"csrf_token": _token(c)}, follow_redirects=False)
+    assert r.status_code == 303
+    assert _stored(data_dir).inbox_requested_at == NOW
+
+
+def test_a_request_that_cannot_be_written_says_so_without_the_path(data_dir, monkeypatch):
+    c = _client(data_dir)
+    token = _token(c)
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(str(data_dir / "settings" / f"{HID}.yaml"))
+
+    monkeypatch.setattr("dbr.web.app.update_settings", refuse)
+    r = c.post("/run/cycle", data={"csrf_token": token})
+    assert r.status_code == 500
+    assert "could not be written (PermissionError). Nothing was requested." in _errors(r.text)
+    assert str(data_dir) not in r.text
+
+
+def test_an_invalid_settings_file_refuses_a_request(data_dir):
+    path = settings_path(data_dir, HID)
+    path.parent.mkdir(parents=True)
+    path.write_text("schedule: hourly\n")
+    c = _client(data_dir)
+    r = c.post("/run/cycle", data={"csrf_token": _token(c)})
+    assert r.status_code == 409 and "Nothing was requested" in _errors(r.text)
+    assert "hourly" not in r.text
+    assert path.read_text() == "schedule: hourly\n"
+
+
+def test_without_a_household_nothing_is_requested(data_dir):
+    c = _client(data_dir)
     token = _token(c)
     (data_dir / "household.yaml").unlink()
     r = c.post("/run/cycle", data={"csrf_token": token})
-    assert r.status_code == 409 and starter.calls == []
+    assert r.status_code == 409
+    assert not settings_path(data_dir, HID).exists()
 
 
-def test_entra_mode_without_a_starter_builds_the_azure_one(data_dir, monkeypatch):
-    built = []
+def test_the_web_ui_has_no_way_to_start_a_job(data_dir):
+    """No job starter, no job IDs, no Azure management call anywhere in the web UI."""
+    import inspect
 
-    class FakeAzure:
-        def __init__(self, client_id=None):
-            built.append(client_id)
+    import dbr.web.app as app_module
 
-        def start(self, job_id):
-            raise AssertionError("not called")
-
-    monkeypatch.setenv("AZURE_CLIENT_ID", "web-identity-client-id")
-    monkeypatch.setattr("dbr.web.app.AzureJobStarter", FakeAzure)
-    _client(data_dir)
-    assert built == ["web-identity-client-id"]
-    built.clear()
-    _client(data_dir, web=LOCAL)  # never on this computer
-    _client(data_dir, targets=JobTargets.from_env({}))  # nor without both jobs
-    assert built == []
-
-
-# --- dbr.jobs ------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("value", "ok"),
-    [
-        (CYCLE_ID, True),
-        (CYCLE_ID.replace("resourceGroups", "resourcegroups"), True),
-        (CYCLE_ID + "/start", False),
-        (CYCLE_ID + "?api-version=1", False),
-        (CYCLE_ID.replace("Microsoft.App/jobs", "Microsoft.App/containerApps"), False),
-        ("https://management.azure.com" + CYCLE_ID, False),
-        (CYCLE_ID.replace(SUB, "not-a-guid"), False),
-        ("", False),
-    ],
-)
-def test_only_a_job_resource_id_is_accepted(value, ok):
-    assert is_job_id(value) is ok
-
-
-class FakeResponse:
-    def __init__(self, status: int) -> None:
-        self.status_code = status
-
-
-class FakePipeline:
-    def __init__(self, status=202, fail: Exception | None = None) -> None:
-        self.status, self.fail = status, fail
-        self.requests: list = []
-
-    def send_request(self, request, **kwargs):
-        self.requests.append((request, kwargs))
-        if self.fail:
-            raise self.fail
-        return FakeResponse(self.status)
-
-
-def _azure(pipeline) -> AzureJobStarter:
-    starter = AzureJobStarter.__new__(AzureJobStarter)
-    starter._client = pipeline
-    return starter
-
-
-def test_azure_starter_posts_to_the_job_with_no_body():
-    pytest.importorskip("azure.core")
-    pipeline = FakePipeline()
-    _azure(pipeline).start(CYCLE_ID)
-    [(request, kwargs)] = pipeline.requests
-    assert request.method == "POST"
-    assert request.url == (
-        f"https://management.azure.com{CYCLE_ID}/start?api-version={API_VERSION}"
-    )
-    assert API_VERSION == "2024-03-01"
-    assert not request.content  # no template override: the job runs as configured
-    assert kwargs["connection_timeout"] == 10
-
-
-@pytest.mark.parametrize(
-    ("pipeline", "kind", "hinted"),
-    [
-        (FakePipeline(status=403), "HTTP 403", True),
-        (FakePipeline(status=404), "HTTP 404", True),
-        (FakePipeline(status=500), "HTTP 500", False),
-        (FakePipeline(fail=ConnectionError("text from the service")), "ConnectionError", False),
-    ],
-)
-def test_azure_starter_errors_keep_the_class_or_status_only(pipeline, kind, hinted):
-    pytest.importorskip("azure.core")
-    with pytest.raises(JobStartError) as err:
-        _azure(pipeline).start(CYCLE_ID)
-    assert err.value.kind == kind and (err.value.hint is not None) is hinted
-    assert "text from the service" not in str(err.value)
-    assert err.value.__context__ is None
-
-
-def test_azure_starter_refuses_anything_but_a_job_id():
-    pytest.importorskip("azure.core")
-    pipeline = FakePipeline()
-    with pytest.raises(JobStartError):
-        _azure(pipeline).start("https://example.test/steal-the-token")
-    assert pipeline.requests == []
-
-
-def test_azure_starter_builds_offline_without_logging_or_redirect_policies():
-    pytest.importorskip("azure.identity")
-    starter = AzureJobStarter("00000000-0000-0000-0000-000000000000")
-    names = {type(p).__name__ for p in starter._client._pipeline._impl_policies}
-    assert "BearerTokenCredentialPolicy" in names
-    assert not names & {"RedirectPolicy", "HttpLoggingPolicy", "NetworkTraceLoggingPolicy"}
+    source = inspect.getsource(app_module)
+    for word in ("management.azure.com", "JobStart", "jobs/", "DBR_CYCLE_JOB_ID"):
+        assert word not in source
+    for name in ("job_starter", "job_targets"):
+        assert name not in inspect.signature(create_app).parameters
+    with pytest.raises(ModuleNotFoundError):
+        __import__("dbr.jobs")

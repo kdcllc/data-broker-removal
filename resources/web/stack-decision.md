@@ -20,7 +20,6 @@ module_sources:
   - ../../modules/resource_group
   - ../../modules/container_app
   - ../../modules/container_app_auth
-  - ../../modules/role_assignments
 providers:
   - hashicorp/azurerm >= 5.0.0, < 6.0.0
   - Azure/azapi >= 2.0.0, < 3.0.0 (sign-in and the ingress switch only)
@@ -64,27 +63,15 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   ID), and the Mailbox page saves the mailbox settings there with
   `ManagedIdentityCredential`, after a connection check that logs in and leaves. No
   mail value passes through Terraform.
-- **Run page: starting the two jobs.** The app gets `DBR_CYCLE_JOB_ID` and
-  `DBR_INBOX_JOB_ID`, the resource IDs of `caj-kdcllc-dbr-prod` and
-  `caj-kdcllc-dbr-inbox-prod`, looked up by name and type with `data "azurerm_resources"`
-  (azurerm 5.x has no data source for a Container Apps job); a postcondition fails the
-  plan unless each lookup finds exactly one job, so container-apps must be applied
-  first. The IDs hold the subscription ID; they are read at apply time and end up only
-  in Azure (state and the app's environment), never in the repo. `module
-  "web_starts_jobs"` grants the app's identity **Container Apps Jobs Operator** at each
-  job's scope only (`modules/role_assignments`, keys `cycle` and `inbox`). The page
-  calls Azure Resource Manager's Jobs_Start (`api-version=2024-03-01`) with no body,
-  so a job always runs as configured; the role is for running jobs (read, start and
-  stop a run), not for changing a job's command, image or identity. The offline
-  least-privilege snapshot (`azure-rbac-least-privilege`, 2026-04-20) lists no
-  `Microsoft.App/jobs` operations and offers only Contributor and Owner for
-  `Microsoft.App/jobs/start/action`; Contributor at the job would let the page rewrite
-  the job's command and run any code as the job's identity, so it is not used. The
-  role's name is taken from Azure's built-in role list, not that snapshot: check its
-  permissions before the first apply (see `docs/DEPLOY.md`). The pipeline's RBAC
-  administrator condition (`scripts/setup-azure.sh`) lists the role, or the grant
-  fails. When container-apps replaces a job (a trigger change does), Azure removes the
-  role assignment with it: apply web again afterwards.
+- **Run page: requests, not starts.** The app starts no job and holds no Azure
+  management role on either job (no Container Apps Jobs Operator, Contributor or any
+  other). Azure's job start operation takes an execution-template override, so any
+  identity allowed to start a job could run any container under the job's identity,
+  which reads the mail vault and the data share; the web UI's identity is kept out of
+  that. The Run page's two buttons only write `run_requested_at` or
+  `inbox_requested_at` into the household's settings file on the share, and the cycle
+  job's `dbr scheduled`, every 15 minutes, honours them (see the container-apps stack
+  and `docs/DEPLOY.md`). The app gets no job IDs and needs no apply when a job changes.
 - **Secrets.** `DBR_WEB_SECRET`, `DBR_WEB_ALLOWED_PRINCIPAL_IDS` and the sign-in client
   secret are Container Apps secrets that reference version-less Key Vault secrets
   (`dbr-web-secret`, `dbr-web-allowed-principal-ids`, `dbr-web-auth-client-secret`).
@@ -98,6 +85,5 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   object IDs live only in the Key Vault secret.
 - **Apply order.** identity, observability; key-vaults, container-registry, storage;
   image; openai; container-apps; the owner's secrets and GitHub variable `WEB_SECRETS_READY` = true,
-  then key-vaults (applied again); then web, always after container-apps (it looks
-  the jobs up and grants a role on each). The mail vault is created by the first
+  then key-vaults (applied again); then web. The mail vault is created by the first
   key-vaults apply, so it exists before container-apps and web read it.

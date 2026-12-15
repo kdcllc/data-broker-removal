@@ -48,33 +48,3 @@ data "azurerm_container_app_environment_storage" "data" {
 # The tenant the pipeline signs in to is the tenant of the web UI's app
 # registration, so its ID is read here and never written down.
 data "azurerm_client_config" "current" {}
-
-# The two jobs the Run page may start, looked up by name in the Container Apps stack's
-# resource group (azurerm has no data source for a job). Their resource IDs are passed
-# to the app at apply time, so the subscription ID they hold is never written in the
-# repo. Apply Terraform Container Apps first: an empty lookup fails the plan.
-data "azurerm_resources" "cycle_job" {
-  type                = "Microsoft.App/jobs"
-  resource_group_name = local.upstream_rg["container-apps"]
-  name                = "caj-${var.organization_name}-${var.resource}-${var.environment}"
-
-  lifecycle {
-    postcondition {
-      condition     = length(self.resources) == 1
-      error_message = "The cycle job was not found: apply Terraform Container Apps first."
-    }
-  }
-}
-
-data "azurerm_resources" "inbox_job" {
-  type                = "Microsoft.App/jobs"
-  resource_group_name = local.upstream_rg["container-apps"]
-  name                = "caj-${var.organization_name}-${var.resource}-inbox-${var.environment}"
-
-  lifecycle {
-    postcondition {
-      condition     = length(self.resources) == 1
-      error_message = "The inbox job was not found: apply Terraform Container Apps first."
-    }
-  }
-}

@@ -73,13 +73,17 @@ is added only after it is captured and verified against that broker's live site.
 then the browser searcher records `no_flow` for that broker. The run summary prints how
 many searches were found, none, blocked, no_flow and error, never names.
 
-`dbr scheduled` is the daily check the Azure cycle job runs. It reads the household's
-settings file (`<data dir>/settings/<household id>.yaml`, set on the web UI's **Run**
-page) and does nothing while the schedule is off (the default). Weekly or monthly, it
-reads the inbox (when a mailbox is configured) and then, when a cycle is due or was
-requested on the Run page within the last hour, records the start time and runs the
-same cycle as `dbr run`. It takes `dbr run`'s options, with `--searcher browser` as the
-default, and `--mailbox-dir` like `dbr inbox`:
+`dbr scheduled` is the check the Azure main job runs every 15 minutes. It reads the
+household's settings file (`<data dir>/settings/<household id>.yaml`, set on the web
+UI's **Run** page) and, in this order: reads the inbox (when a mailbox is configured)
+if the Run page asked for it, or once a UTC day while the schedule is weekly or
+monthly; then runs the same cycle as `dbr run` if the Run page asked for one or the
+schedule is due. A request is honoured whatever the schedule, even `off` (the
+default), because the owner asked for it; with `off` and no request it does nothing. It
+records the start times and clears the honoured requests before running anything (if
+that write fails, nothing runs), and drops a request older than two hours with a
+one-line note. It takes `dbr run`'s options, with `--searcher browser` as the default,
+and `--mailbox-dir` like `dbr inbox`:
 
 ```bash
 uv run dbr scheduled --household examples/household.example.yaml \
@@ -206,32 +210,32 @@ directory and household file as the job:
   password. A blank password keeps the stored one only while the servers and address
   stay as saved. With no mail vault (on your own
   computer) it lists the variables to set instead.
-- **Run**: the schedule and two buttons. The cycle job runs `dbr scheduled` once a
-  day; the schedule decides what that daily check does. **Off** (the default): nothing.
-  **Weekly**: read the inbox every day, and run a cycle at the first daily check at
-  least 7 days (UTC dates) after the last cycle started. **Monthly**: the same with 30
-  days. **Start a cycle now** records a request in the settings file and starts the
-  cycle job, which honours a request made within the last hour (it reads the inbox
-  first, then runs one cycle); **Read the inbox now** starts the inbox job. Both start
-  their job exactly as Terraform configured it (nothing typed on the page reaches a
-  job), at most once in 10 minutes each, and only on Azure, with the web UI's own
-  identity; locally the page says to run `uv run dbr scheduled` or `uv run dbr inbox`
-  instead. The page shows the last start times, the next scheduled cycle and the send
-  gate (read-only). The schedule and the run times live in
-  `<data dir>/settings/<household id>.yaml`, written atomically with a backup; that
-  file holds no personal data.
+- **Run**: the schedule and two buttons. The main job runs `dbr scheduled` every 15
+  minutes. **Off** (the default): nothing runs by itself. **Weekly**: read the inbox
+  once a UTC day, and run a cycle at the first check at least 7 days (UTC dates) after
+  the last cycle started. **Monthly**: the same with 30 days. **Start a cycle** and
+  **Read the inbox** only write a request time into the settings file
+  (`run_requested_at`, `inbox_requested_at`), at most once in 10 minutes each; the
+  page says "Starts within 15 minutes" and shows a waiting request as "requested at
+  ..., waiting for the next check". The next check honours it whatever the schedule,
+  `off` included, and drops it if it has waited more than two hours. The page starts
+  no job and holds no Azure role on the jobs, and nothing typed on it is stored or
+  reaches a job. Locally the buttons work the same, and `uv run dbr scheduled`
+  honours the request. The page shows the last start times, the next scheduled cycle
+  and the send gate (read-only). The settings file is written atomically with a
+  backup and holds no personal data.
 
 While the bundled search flows are empty (`src/dbr/catalog/search_flows.yaml`), a
 cycle, scheduled or started from the page, visits no broker site: each broker is
 recorded as `no_flow`. Flows are added only after each is verified against the
 broker's live site, with the owner's yes.
 
-The UI never sends, searches a broker by itself, opens a link or changes the send gate.
-Its only way to start work is the Run page's two buttons, which start the configured
-jobs. URLs use
-opaque ids, never names; every form is CSRF-protected; pages carry a strict
-Content-Security-Policy and `Cache-Control: no-store`; nothing personal is logged. A
-failed mail check shows the side and the error's type only, never the server's text.
+The UI never starts a job, sends, searches a broker, opens a link or changes the send
+gate. Its only way to ask for work is the Run page's two buttons, which write a request
+for the main job's next check. URLs use opaque ids, never names; every form is
+CSRF-protected; pages carry a strict Content-Security-Policy and
+`Cache-Control: no-store`; nothing personal is logged. A failed mail check shows the
+side and the error's type only, never the server's text.
 
 On your own computer, with no sign-in, bound to loopback only:
 
@@ -264,7 +268,7 @@ outside Azure Container Apps. Setup: see the "Web UI" section of
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
-| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings; schedule and run now |
+| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings; schedule and run requests |
 | Sending requests | Off until the owner says yes |
 
 ## Safety

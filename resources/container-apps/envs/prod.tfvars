@@ -9,18 +9,20 @@ resource          = "dbr"
 environment       = "prod"
 location          = "eastus"
 
-# The daily check, at 13:00 UTC. `dbr scheduled` reads the household's settings file
-# on the data share: with the schedule off (the default) it does nothing; weekly or
-# monthly, it reads the inbox each day and runs a cycle when one is due, or when the
-# owner asked for one on the Run page. The owner picks the schedule there, so no
-# Terraform change is needed to change it. While the bundled search flows are empty a
-# cycle visits no broker site, and sending stays off.
+# The check, every 15 minutes. `dbr scheduled` reads the household's settings file on
+# the data share and exits in seconds when nothing is due. It honours the Run page's
+# requests (a cycle or an inbox read; the page only writes the request into that file
+# and starts no job) whatever the schedule; with the schedule weekly or monthly it
+# also reads the inbox once a UTC day and runs a cycle when one is due. With the
+# schedule off (the default) it does nothing by itself. The owner picks the schedule
+# on the Run page, so no Terraform change is needed to change it. While the bundled
+# search flows are empty a cycle visits no broker site, and sending stays off.
 job_args        = ["scheduled"]
-cron_expression = "0 13 * * *"
+cron_expression = "*/15 * * * *"
 
-# The inbox job stays manual: the daily check above already reads the inbox, and the
-# Run page's "Read the inbox now" starts this job. Both jobs read the mailbox settings
-# from the mail vault at run time; nothing about mail is set here.
+# The inbox job stays manual: the check above reads the inbox once a day and on the Run
+# page's request. Both jobs read the mailbox settings from the mail vault at run time;
+# nothing about mail is set here.
 inbox_cron_expression = null
 
 tags = {

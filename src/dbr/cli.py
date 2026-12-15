@@ -6,7 +6,7 @@
     dbr run --household ... --searcher browser              # headless Chromium
     dbr inbox --household ...                               # read broker replies (IMAP)
     dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
-    dbr scheduled --household ...                           # the daily check (cycle job)
+    dbr scheduled --household ...                           # the 15-minute check (main job)
     dbr web --local                                         # the owner's web UI, loopback only
 
 Output shows ids and counts, never names or contact details.
@@ -32,6 +32,8 @@ from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
 from dbr.household_settings import (
+    REQUEST_FIELD,
+    REQUEST_TTL,
     HouseholdSettings,
     Schedule,
     SettingsError,
@@ -62,8 +64,8 @@ def _parser() -> argparse.ArgumentParser:
     _cycle_arguments(run, default_searcher="fixtures")
     scheduled = sub.add_parser(
         "scheduled",
-        help="the daily check: read the inbox and run a cycle when the schedule (or the "
-        "web UI's Run page) says so",
+        help="the main job's check: read the inbox and run a cycle when the schedule or "
+        "a request from the web UI's Run page says so",
     )
     _cycle_arguments(scheduled, default_searcher="browser")
     scheduled.add_argument(
@@ -398,33 +400,36 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _record(
-    data_dir: Path, household: Household, now: datetime, **changes: object
-) -> HouseholdSettings | None:
-    """Write start times to the settings file; None (after printing why) when it fails."""
-    try:
-        return update_settings(
-            data_dir, household.id, lambda s: s.model_copy(update=changes), now=now
-        )
-    except (SettingsError, OSError) as exc:
-        reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
-        print(f"dbr: settings file not written ({reason}); nothing was run", file=sys.stderr)
-        return None
+def _when(at: datetime) -> str:
+    return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _cycle_not_due(stored: HouseholdSettings) -> None:
+    if stored.schedule is Schedule.OFF:
+        print("cycle: not due (the schedule is off)")
+        return
+    next_on = stored.next_cycle_on()
+    print(f"cycle: not due{f'; next on or after {next_on.isoformat()}' if next_on else ''}")
 
 
 async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
-    """The cycle job's daily check. Reads the household's settings file (see
-    ``dbr.household_settings``) and:
+    """The main job's check, every 15 minutes. Reads the household's settings file (see
+    ``dbr.household_settings``) and, in this order:
 
-    - schedule ``off`` and no request from the Run page: does nothing ("not due");
-    - otherwise reads the inbox first, as ``dbr inbox`` does, when a mailbox is set up
-      (the IMAP side only; the cycle's SMTP settings are read after, and only while
-      sending is on, so the step that reads untrusted mail never holds them);
-    - then runs one cycle, as ``dbr run`` does, when one was requested on the Run page
-      within the last hour or the schedule is due, after recording its start time.
+    - drops a Run-page request older than ``REQUEST_TTL`` (one line says so);
+    - reads the inbox, as ``dbr inbox`` does, when the Run page asked for it, or when
+      the schedule is weekly or monthly and today's (UTC) read has not started yet; the
+      IMAP side only (the cycle's SMTP settings are read after, and only while sending
+      is on, so the step that reads untrusted mail never holds them); skipped, with a
+      note, when no mailbox is configured;
+    - runs one cycle, as ``dbr run`` does, when the Run page asked for one or the
+      schedule is due.
 
-    A start time that cannot be recorded stops the run: a job that cannot record its
-    cycles would otherwise run one every day. Prints ids, dates and counts only."""
+    A request is honoured whatever the schedule, ``off`` included; with ``off`` and no
+    request nothing runs. Before anything runs, the start times are recorded and the
+    honoured (and stale) requests cleared, in one write; if that write fails nothing
+    runs, so a check that cannot record its work never repeats it every 15 minutes.
+    Prints ids, dates and counts only."""
     household = _load(args, settings)
     if household is None:
         return 2
@@ -438,17 +443,56 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
         print(f"dbr: settings file could not be read ({type(exc).__name__})", file=sys.stderr)
         return 2
     now = _now()
-    reason = stored.cycle_reason(now)
-    schedule = stored.schedule
-    print(f"household {household.id} · schedule {schedule}")
-    if reason is None and schedule is Schedule.OFF:
-        print("not due: the schedule is off and no cycle was requested")
+    print(f"household {household.id} · schedule {stored.schedule}")
+    stale = stored.stale_requests(now)
+    hours = int(REQUEST_TTL.total_seconds() // 3600)
+    for work in stale:
+        at = stored.requested_at(work)
+        assert at is not None
+        print(f"{work}: the request of {_when(at)} was dropped (older than {hours} hours)")
+    inbox_reason = stored.inbox_reason(now)
+    cycle_reason = stored.cycle_reason(now)
+    mail = bool(args.mailbox_dir is not None or settings.imap_host or settings.mail_vault_uri)
+    read_inbox = inbox_reason is not None and mail
+    if inbox_reason is not None and not mail:
+        print("inbox: skipped (no mailbox is configured)")
+    # The requests this check honours or drops, by the value it saw: a newer request
+    # written meanwhile is kept for the next check.
+    cleared = {REQUEST_FIELD[w]: stored.requested_at(w) for w in stale}
+    if inbox_reason == "requested":
+        cleared[REQUEST_FIELD["inbox"]] = stored.inbox_requested_at
+    if cycle_reason == "requested":
+        cleared[REQUEST_FIELD["cycle"]] = stored.run_requested_at
+    started: dict[str, datetime] = {}
+    if read_inbox:
+        started["last_inbox_started_at"] = now
+    if cycle_reason is not None:
+        started["last_cycle_started_at"] = now
+    if not cleared and not started:
+        if stored.schedule is Schedule.OFF:
+            print("not due: the schedule is off and nothing was requested")
+        else:
+            if inbox_reason is None:
+                print("inbox: not due (already read today)")
+            _cycle_not_due(stored)
         return 0
+
+    def record(current: HouseholdSettings) -> HouseholdSettings:
+        update: dict[str, object] = dict(started)
+        for name, seen in cleared.items():
+            if getattr(current, name) == seen:
+                update[name] = None
+        return current.model_copy(update=update)
+
+    try:
+        update_settings(data_dir, household.id, record, now=now)
+    except (SettingsError, OSError) as exc:
+        reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+        print(f"dbr: settings file not written ({reason}); nothing was run", file=sys.stderr)
+        return 2
     codes: list[int] = []
-    mail = args.mailbox_dir is not None or settings.imap_host or settings.mail_vault_uri
-    if mail:
-        if _record(data_dir, household, now, last_inbox_started_at=now) is None:
-            return 2
+    if read_inbox:
+        print(f"inbox: starting ({inbox_reason})")
         inbox_args = argparse.Namespace(
             household=args.household,
             catalog=args.catalog,
@@ -456,16 +500,10 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
             mailbox_dir=args.mailbox_dir,
         )
         codes.append(await _inbox(inbox_args, settings))
-    else:
-        print("inbox: skipped (no mailbox is configured)")
-    if reason is None:
-        next_on = stored.next_cycle_on()
-        when = f"; next on or after {next_on.isoformat()}" if next_on else ""
-        print(f"cycle: not due{when}")
+    if cycle_reason is None:
+        _cycle_not_due(stored)
         return max(codes, default=0)
-    if _record(data_dir, household, now, last_cycle_started_at=now, run_requested_at=None) is None:
-        return 2
-    print(f"cycle: starting ({reason})")
+    print(f"cycle: starting ({cycle_reason})")
     run_args = argparse.Namespace(
         household=args.household,
         catalog=args.catalog,

@@ -3,24 +3,24 @@
 Server-rendered pages (FastAPI and Jinja2, autoescaped), plain HTML forms, no
 JavaScript. It reads the same data directory and household file as the job.
 
-What it never does: send anything, search a broker itself, open a link, or change the
-send gate. It writes three things: the household file (family members, state of
-residence and reply address) and the household's settings file (the schedule and run
-times; see ``dbr.household_settings``), each atomically with a backup of the previous
-version in the data directory; and the mailbox settings, to the mail Key Vault only
-(never to disk), after a connection check that logs in to the mail servers and leaves
-without sending or reading a message. A password is never shown back, logged or kept
-on disk.
+What it never does: send anything, search a broker itself, open a link, start a job or
+change the send gate. It writes three things: the household file (family members, state
+of residence and reply address) and the household's settings file (the schedule and the
+Run page's requests; see ``dbr.household_settings``), each atomically with a backup of
+the previous version in the data directory; and the mailbox settings, to the mail Key
+Vault only (never to disk), after a connection check that logs in to the mail servers
+and leaves without sending or reading a message. A password is never shown back, logged
+or kept on disk.
 
-On Azure, the Run page may also start the two jobs as Terraform configured them (the
-cycle job's ``dbr scheduled`` and the inbox job's ``dbr inbox``), at most once in ten
-minutes each, through ``dbr.jobs``. Nothing typed on a page reaches a job.
+The Run page's two buttons only write a request (a time, nothing typed) into the
+settings file, at most once in ten minutes each. The main job's ``dbr scheduled``
+honours it at its next check, within 15 minutes. The web UI holds no Azure role on the
+jobs and calls no Azure management API.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import dataclasses
 import os
 from collections.abc import Awaitable, Callable
@@ -43,23 +43,18 @@ from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
 from dbr.household_settings import (
+    CHECK_INTERVAL,
     INTERVAL_DAYS,
+    REQUEST_FIELD,
     REQUEST_TTL,
     START_INTERVAL,
     HouseholdSettings,
     Schedule,
     SettingsError,
+    Work,
     load_settings,
     recent,
     update_settings,
-)
-from dbr.jobs import (
-    CYCLE_JOB_VAR,
-    INBOX_JOB_VAR,
-    AzureJobStarter,
-    JobStarter,
-    JobStartError,
-    JobTargets,
 )
 from dbr.mail.check import CheckBusy, CheckResult, check_mailbox
 from dbr.mail.vault import (
@@ -155,36 +150,25 @@ SCHEDULE_CHOICES = [
     (
         str(Schedule.OFF),
         "Off",
-        "No cycle runs by itself, and the daily check reads no mail. Start one below "
-        "when you want.",
+        "No cycle and no inbox read runs by itself. The buttons above still work: the "
+        "next check honours a request whatever the schedule.",
     ),
     (
         str(Schedule.WEEKLY),
         "Weekly",
-        f"A cycle runs at the first daily check at least "
+        f"A cycle runs at the first check at least "
         f"{INTERVAL_DAYS[Schedule.WEEKLY]} days (UTC dates) after the last cycle "
-        "started. Every daily check reads the inbox.",
+        "started. The inbox is read once a day.",
     ),
     (
         str(Schedule.MONTHLY),
         "Monthly",
-        f"A cycle runs at the first daily check at least "
+        f"A cycle runs at the first check at least "
         f"{INTERVAL_DAYS[Schedule.MONTHLY]} days (UTC dates) after the last cycle "
-        "started. Every daily check reads the inbox.",
+        "started. The inbox is read once a day.",
     ),
 ]
-JOB_LABELS = {"cycle": "cycle", "inbox": "inbox"}
-
-
-def _job_starter(web: WebSettings, targets: JobTargets) -> tuple[JobStarter | None, str | None]:
-    """The Azure job starter, signed in with the app's own managed identity, or None and
-    why not. Only on Azure (entra mode) and only with both job IDs set."""
-    if web.auth is not AuthMode.ENTRA or not targets.ready:
-        return None, None
-    try:
-        return AzureJobStarter(os.environ.get("AZURE_CLIENT_ID")), None
-    except ImportError:
-        return None, "The Azure packages are missing from this install (the azure extra)."
+WORK_LABELS: dict[str, Work] = {"cycle": "cycle", "inbox": "inbox"}
 
 
 def _when(at: datetime | None) -> str | None:
@@ -199,28 +183,20 @@ def create_app(
     flows: Path | None = None,
     secret_store: SecretStore | None = None,
     mail_check: MailCheck = check_mailbox,
-    job_starter: JobStarter | None = None,
-    job_targets: JobTargets | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> Any:
     """Build the app. ``web`` defaults to ``WebSettings.from_env()``, which refuses to
     start in entra mode without ``DBR_WEB_SECRET``. ``secret_store`` defaults to the
     mail vault named by ``DBR_MAIL_VAULT_URI`` (none without it); ``mail_check`` to the
-    real connection check. ``job_targets`` defaults to ``DBR_CYCLE_JOB_ID`` and
-    ``DBR_INBOX_JOB_ID``; ``job_starter`` to Azure Resource Manager with the app's
-    identity (entra mode only); ``clock`` to the current UTC time. Tests pass fakes."""
+    real connection check; ``clock`` to the current UTC time. Tests pass fakes."""
     web = web or WebSettings.from_env()
     store_problem: str | None = None
     if secret_store is None:
         secret_store, store_problem = _mail_store(settings)
-    targets = job_targets if job_targets is not None else JobTargets.from_env()
-    starter_problem: str | None = None
-    if job_starter is None:
-        job_starter, starter_problem = _job_starter(web, targets)
     now = clock or (lambda: datetime.now(UTC))
     # One replica (max_replicas 1), so this lock makes the rate limit's read and write
-    # one step: a double click cannot start a job twice.
-    start_lock = asyncio.Lock()
+    # one step: a double click cannot write two requests.
+    request_lock = asyncio.Lock()
     household_path = settings.household_file or settings.data_dir / "household.yaml"
     backups = settings.data_dir / "backups"
     csrf = Csrf(web)
@@ -636,21 +612,6 @@ def create_app(
 
     # --- run now and schedule ---------------------------------------------------------
 
-    def run_problems() -> list[str]:
-        """Why the Run page cannot start a job here; empty when it can."""
-        if web.auth is AuthMode.LOCAL:
-            return [
-                "Starting a job works only on Azure, where the web UI signs in with its "
-                "own identity. On this computer, run `uv run dbr scheduled` or "
-                "`uv run dbr inbox` instead."
-            ]
-        problems = [f"{p}." for p in targets.problems]
-        if starter_problem:
-            problems.append(starter_problem)
-        elif not problems and job_starter is None:
-            problems.append("No job starter is configured.")
-        return problems
-
     def read_settings(ctx: Context) -> tuple[HouseholdSettings | None, str | None]:
         if ctx.household is None:
             return None, None
@@ -660,6 +621,18 @@ def create_app(
             return None, f"The settings file could not be used: {exc}."
         except OSError as exc:
             return None, f"The settings file could not be read ({type(exc).__name__})."
+
+    def request_rows(stored: HouseholdSettings | None, at: datetime) -> list[dict[str, Any]]:
+        """Each kind of work's request as the page shows it: when, and whether it waits
+        for the next check or is too old and will be dropped."""
+        rows: list[dict[str, Any]] = []
+        if stored is None:
+            return rows
+        for work in WORK_LABELS.values():
+            state = stored.request(work, at)
+            if state is not None:
+                rows.append({"work": work, "at": _when(stored.requested_at(work)), "state": state})
+        return rows
 
     def run_page(
         request: Request,
@@ -679,12 +652,12 @@ def create_app(
             "version": stored.owner_version() if stored else "none",
             "last_cycle": _when(stored.last_cycle_started_at) if stored else None,
             "last_inbox": _when(stored.last_inbox_started_at) if stored else None,
-            "pending": stored.request_pending(at) if stored else False,
+            "requests": request_rows(stored, at),
             "next_cycle": stored.next_cycle_on() if stored else None,
-            "run_problems": run_problems(),
-            "env_vars": [CYCLE_JOB_VAR, INBOX_JOB_VAR],
+            "local": web.auth is AuthMode.LOCAL,
+            "check_minutes": int(CHECK_INTERVAL.total_seconds() // 60),
             "interval_minutes": int(START_INTERVAL.total_seconds() // 60),
-            "request_minutes": int(REQUEST_TTL.total_seconds() // 60),
+            "request_hours": int(REQUEST_TTL.total_seconds() // 3600),
             "errors": errors or [],
             **extra,
         }
@@ -693,8 +666,8 @@ def create_app(
     @app.get("/run", response_class=HTMLResponse)
     async def run_now(request: Request) -> Response:
         saved = request.query_params.get("saved") == "1"
-        started = request.query_params.get("started")
-        return run_page(request, saved=saved, started=JOB_LABELS.get(started or ""))
+        requested = request.query_params.get("requested")
+        return run_page(request, saved=saved, requested=WORK_LABELS.get(requested or ""))
 
     @app.post("/run/schedule", response_class=HTMLResponse)
     async def save_schedule(request: Request) -> Response:
@@ -717,7 +690,7 @@ def create_app(
         household_id = ctx.household.id
 
         def change(current: HouseholdSettings) -> HouseholdSettings:
-            # Only the owner's field changes; the jobs' start times are kept as they are.
+            # Only the owner's field changes; requests and start times are kept as they are.
             return current.model_copy(update={"schedule": Schedule(choice)})
 
         try:
@@ -737,24 +710,19 @@ def create_app(
             )
         return RedirectResponse("/run?saved=1", status_code=303)
 
-    async def start_job(request: Request, which: str) -> Response:
-        """Start one of the two jobs, exactly as configured. The posted form carries the
-        CSRF token only; nothing in it reaches the job."""
+    async def request_work(request: Request, work: Work) -> Response:
+        """Write a request for ``work`` into the settings file: the time, nothing else.
+        The posted form carries the CSRF token only; nothing in it is read. No job is
+        started here: the main job's next check honours the request."""
         await checked_form(request)
-        problems = run_problems()
-        if problems:
-            return run_page(request, 409, errors=[*problems, "Nothing was started."])
-        assert job_starter is not None
-        job_id = targets.cycle_id if which == "cycle" else targets.inbox_id
-        assert job_id is not None
         ctx = context()
         if ctx.household is None:
             return run_page(
-                request, 409, errors=["The household file is needed. Nothing was started."]
+                request, 409, errors=["The household file is needed. Nothing was requested."]
             )
         household_id = ctx.household.id
-        field = "run_requested_at" if which == "cycle" else "last_inbox_started_at"
-        async with start_lock:
+        field = REQUEST_FIELD[work]
+        async with request_lock:
             at = now()
             try:
                 stored = await asyncio.to_thread(load_settings, settings.data_dir, household_id)
@@ -764,16 +732,12 @@ def create_app(
                     request,
                     409,
                     errors=[
-                        f"The settings file could not be read ({reason}). Nothing was started."
+                        f"The settings file could not be read ({reason}). Nothing was requested."
                     ],
                 )
-            last = (
-                max(
-                    (t for t in (stored.run_requested_at, stored.last_cycle_started_at) if t),
-                    default=None,
-                )
-                if which == "cycle"
-                else stored.last_inbox_started_at
+            last = max(
+                (t for t in (stored.requested_at(work), stored.started_at(work)) if t),
+                default=None,
             )
             if recent(last, at):
                 minutes = int(START_INTERVAL.total_seconds() // 60)
@@ -781,14 +745,20 @@ def create_app(
                     request,
                     429,
                     errors=[
-                        f"The {which} job was started less than {minutes} minutes ago "
-                        f"({_when(last)}). Nothing was started; try again later."
+                        f"A {work} was requested or started less than {minutes} minutes ago "
+                        f"({_when(last)}). Nothing was requested; try again later."
                     ],
                 )
-            previous = getattr(stored, field)
+            if stored.request(work, at) == "pending":
+                return run_page(
+                    request,
+                    409,
+                    errors=[
+                        f"A {work} was already requested at {_when(stored.requested_at(work))} "
+                        "and is waiting for the next check. Nothing changed."
+                    ],
+                )
             try:
-                # Recorded first, so the rate limit holds while the start is under way,
-                # and (for a cycle) the job finds the request when it starts.
                 await asyncio.to_thread(
                     update_settings,
                     settings.data_dir,
@@ -802,42 +772,18 @@ def create_app(
                     request,
                     500,
                     errors=[
-                        f"The settings file could not be written ({reason}). Nothing was started."
+                        f"The settings file could not be written ({reason}). Nothing was requested."
                     ],
                 )
-            failure: JobStartError | None = None
-            try:
-                await asyncio.to_thread(job_starter.start, job_id)
-            except JobStartError as exc:
-                failure = exc
-            except Exception as exc:  # noqa: BLE001 - only the class is shown
-                failure = JobStartError(type(exc).__name__)
-            if failure is not None:
-
-                def undo(s: HouseholdSettings) -> HouseholdSettings:
-                    # Only if nothing else changed it meanwhile.
-                    if getattr(s, field) != at:
-                        return s
-                    return s.model_copy(update={field: previous})
-
-                # The start failed either way; a time left behind only delays a retry.
-                with contextlib.suppress(SettingsError, OSError):
-                    await asyncio.to_thread(
-                        update_settings, settings.data_dir, household_id, undo, now=now()
-                    )
-                message = f"The {which} job could not be started ({failure.kind})."
-                if failure.hint:
-                    message += f" {failure.hint}"
-                return run_page(request, 502, errors=[f"{message} Nothing was started."])
-        return RedirectResponse(f"/run?started={which}", status_code=303)
+        return RedirectResponse(f"/run?requested={work}", status_code=303)
 
     @app.post("/run/cycle", response_class=HTMLResponse)
-    async def start_cycle(request: Request) -> Response:
-        return await start_job(request, "cycle")
+    async def request_cycle(request: Request) -> Response:
+        return await request_work(request, "cycle")
 
     @app.post("/run/inbox", response_class=HTMLResponse)
-    async def start_inbox(request: Request) -> Response:
-        return await start_job(request, "inbox")
+    async def request_inbox(request: Request) -> Response:
+        return await request_work(request, "inbox")
 
     @app.get("/brokers", response_class=HTMLResponse)
     async def brokers(request: Request) -> Response:

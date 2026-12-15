@@ -1,4 +1,4 @@
-"""`dbr scheduled`, the cycle job's daily check, with a fixed clock. Offline: recording
+"""`dbr scheduled`, the main job's 15-minute check, with a fixed clock. Offline: recording
 stand-ins for the two steps, or the real steps on the fixture searcher and saved mail."""
 
 from __future__ import annotations
@@ -118,7 +118,7 @@ def test_weekly_and_monthly_due_and_not_due(tmp_path, steps, capsys, schedule, d
     assert _scheduled(tmp_path, *MAILBOX) == 0
     out = capsys.readouterr().out
     stored = load_settings(tmp_path, HID)
-    # The inbox is read at every daily check while the schedule is on.
+    # The inbox is read once a UTC day while the schedule is on.
     assert stored.last_inbox_started_at == NOW
     if due:
         assert steps.names == ["inbox", "cycle"]  # the inbox first, then the cycle
@@ -161,23 +161,136 @@ def test_a_configured_mailbox_means_the_inbox_is_read(tmp_path, steps, monkeypat
 
 
 @pytest.mark.parametrize("schedule", list(Schedule))
-def test_a_request_from_the_run_page_runs_a_cycle_and_is_cleared(tmp_path, steps, schedule):
+def test_a_cycle_request_runs_a_cycle_and_is_cleared_first(tmp_path, steps, schedule):
     _write(
         tmp_path,
         schedule=schedule,
         run_requested_at=NOW - timedelta(minutes=3),
         last_cycle_started_at=NOW - timedelta(days=1),
+        last_inbox_started_at=NOW - timedelta(hours=1),
     )
     assert _scheduled(tmp_path, *MAILBOX) == 0
-    assert steps.names == ["inbox", "cycle"]
+    # The inbox was read today already; the request asks for a cycle only.
+    assert steps.names == ["cycle"]
+    # Cleared and recorded before the cycle began.
+    seen = steps.calls[0][2]
+    assert seen.run_requested_at is None and seen.last_cycle_started_at == NOW
     stored = load_settings(tmp_path, HID)
     assert stored.run_requested_at is None and stored.last_cycle_started_at == NOW
 
 
-def test_an_old_request_is_ignored(tmp_path, steps, capsys):
+def test_off_and_a_request_is_honoured_and_says_so_in_the_log(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.OFF, run_requested_at=NOW - timedelta(minutes=14))
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    out = capsys.readouterr().out
+    # Off means no scheduled work: no daily inbox read; the requested cycle still runs.
+    assert steps.names == ["cycle"]
+    assert "schedule off" in out and "cycle: starting (requested)" in out
+    assert load_settings(tmp_path, HID).last_inbox_started_at is None
+
+
+@pytest.mark.parametrize("schedule", list(Schedule))
+def test_an_inbox_request_reads_the_inbox_only_and_is_cleared(tmp_path, steps, capsys, schedule):
+    _write(
+        tmp_path,
+        schedule=schedule,
+        inbox_requested_at=NOW - timedelta(minutes=5),
+        last_cycle_started_at=NOW - timedelta(days=1),
+        last_inbox_started_at=NOW - timedelta(hours=2),
+    )
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox"]
+    assert "inbox: starting (requested)" in capsys.readouterr().out
+    seen = steps.calls[0][2]
+    assert seen.inbox_requested_at is None and seen.last_inbox_started_at == NOW
+
+
+def test_both_requests_read_the_inbox_before_the_cycle(tmp_path, steps):
+    _write(
+        tmp_path,
+        run_requested_at=NOW - timedelta(minutes=2),
+        inbox_requested_at=NOW - timedelta(minutes=1),
+    )
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "cycle"]
+    stored = load_settings(tmp_path, HID)
+    assert stored.run_requested_at is None and stored.inbox_requested_at is None
+    assert stored.last_inbox_started_at == NOW and stored.last_cycle_started_at == NOW
+
+
+def test_the_daily_inbox_read_runs_once_per_utc_day(tmp_path, steps, monkeypatch, capsys):
+    _write(
+        tmp_path,
+        schedule=Schedule.WEEKLY,
+        last_cycle_started_at=NOW - timedelta(days=1),
+        last_inbox_started_at=datetime(2026, 12, 14, 23, 59, tzinfo=UTC),
+    )
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox"]
+    # The next checks the same UTC day do nothing, and write nothing.
+    before = settings_path(tmp_path, HID).read_text()
+    for minutes in (15, 30, 600):
+        monkeypatch.setattr(cli, "_now", lambda m=minutes: NOW + timedelta(minutes=m))
+        assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox"]
+    assert settings_path(tmp_path, HID).read_text() == before
+    assert "inbox: not due (already read today)" in capsys.readouterr().out
+    # The first check of the next UTC day reads it again.
+    monkeypatch.setattr(cli, "_now", lambda: datetime(2026, 12, 16, 0, 0, 1, tzinfo=UTC))
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "inbox"]
+
+
+@pytest.mark.parametrize(
+    ("field", "work"), [("run_requested_at", "cycle"), ("inbox_requested_at", "inbox")]
+)
+def test_a_stale_request_is_dropped_with_a_note_and_nothing_runs(
+    tmp_path, steps, capsys, field, work
+):
+    _write(tmp_path, **{field: NOW - timedelta(hours=2, seconds=1)})
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    out = capsys.readouterr().out
+    assert f"{work}: the request of 2026-12-15 11:00 UTC was dropped (older than 2 hours)" in out
+    assert steps.calls == []
+    stored = load_settings(tmp_path, HID)
+    assert getattr(stored, field) is None
+    assert stored.last_cycle_started_at is None and stored.last_inbox_started_at is None
+
+
+def test_a_request_just_two_hours_old_is_still_honoured(tmp_path, steps):
     _write(tmp_path, run_requested_at=NOW - timedelta(hours=2))
     assert _scheduled(tmp_path, *MAILBOX) == 0
-    assert steps.calls == [] and "not due" in capsys.readouterr().out
+    assert steps.names == ["cycle"]
+
+
+def test_a_newer_request_written_meanwhile_is_kept(tmp_path, steps, monkeypatch):
+    """The check clears the request it saw, not one the web UI wrote after it read."""
+    first = NOW - timedelta(minutes=12)
+    _write(tmp_path, run_requested_at=first)
+    real = cli.update_settings
+    newer = NOW - timedelta(seconds=1)
+
+    def racing(data_dir, household_id, change, **kwargs):
+        path = settings_path(data_dir, household_id)
+        current = load_settings(data_dir, household_id)
+        if current.run_requested_at == first:
+            path.write_text(dump_settings(current.model_copy(update={"run_requested_at": newer})))
+        return real(data_dir, household_id, change, **kwargs)
+
+    monkeypatch.setattr(cli, "update_settings", racing)
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    stored = load_settings(tmp_path, HID)
+    assert stored.run_requested_at == newer  # waits for the next check
+    assert stored.last_cycle_started_at == NOW
+
+
+def test_an_inbox_request_without_a_mailbox_is_skipped_and_cleared(tmp_path, steps, capsys):
+    _write(tmp_path, inbox_requested_at=NOW - timedelta(minutes=1))
+    assert _scheduled(tmp_path) == 0
+    assert "inbox: skipped (no mailbox is configured)" in capsys.readouterr().out
+    assert steps.calls == []
+    stored = load_settings(tmp_path, HID)
+    assert stored.inbox_requested_at is None and stored.last_inbox_started_at is None
 
 
 def test_a_failed_step_is_the_exit_code_and_the_cycle_still_runs(tmp_path, steps):
@@ -187,8 +300,16 @@ def test_a_failed_step_is_the_exit_code_and_the_cycle_still_runs(tmp_path, steps
     assert steps.names == ["inbox", "cycle"]
 
 
-def test_a_start_that_cannot_be_recorded_runs_nothing(tmp_path, steps, monkeypatch, capsys):
-    _write(tmp_path, schedule=Schedule.WEEKLY)
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"schedule": Schedule.WEEKLY},
+        {"run_requested_at": NOW - timedelta(minutes=1)},
+        {"inbox_requested_at": NOW - timedelta(minutes=1)},
+    ],
+)
+def test_a_start_that_cannot_be_recorded_runs_nothing(tmp_path, steps, monkeypatch, capsys, fields):
+    _write(tmp_path, **fields)
 
     def refuse(*args, **kwargs):
         raise PermissionError("/data/state/settings/example-family.yaml")
@@ -239,7 +360,7 @@ def test_end_to_end_on_fixtures_reads_saved_mail_then_runs_a_cycle(tmp_path, cap
 
 
 def test_the_inbox_step_reads_only_the_imap_document(tmp_path, monkeypatch, capsys):
-    """The daily check reads untrusted mail first and never asks for the SMTP settings
+    """The check reads untrusted mail first and never asks for the SMTP settings
     (with sending off, the cycle opens no mail vault at all)."""
     store = MemorySecretStore()
     monkeypatch.setenv("DBR_MAIL_VAULT_URI", "https://kv-example.vault.azure.net/")

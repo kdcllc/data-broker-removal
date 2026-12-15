@@ -58,19 +58,20 @@ def test_job_keeps_sending_off():
     assert "DBR_SENDING_ENABLED=false" in (ROOT / "Dockerfile").read_text()
 
 
-def test_the_cycle_job_runs_the_daily_check_and_the_inbox_job_stays_manual():
+def test_the_main_job_checks_every_15_minutes_and_the_inbox_job_stays_manual():
     tfvars = _code(ROOT / "resources" / "container-apps" / "envs" / "prod.tfvars")
     assert re.search(r'job_args\s*=\s*\["scheduled"\]', tfvars)
-    # Once a day; `dbr scheduled` decides from the owner's schedule whether to run.
-    assert re.search(r'cron_expression\s*=\s*"0 13 \* \* \*"', tfvars)
-    # The daily check reads the inbox; the inbox job is started by hand or by the Run page.
+    # Every 15 minutes; `dbr scheduled` honours the Run page's requests and decides from
+    # the owner's schedule whether anything else runs.
+    assert re.search(r'(?m)^cron_expression\s*=\s*"\*/15 \* \* \* \*"', tfvars)
+    # The check reads the inbox; the inbox job is started only by hand.
     assert re.search(r"inbox_cron_expression\s*=\s*null", tfvars)
     variables = (ROOT / "resources" / "container-apps" / "variables.tf").read_text()
     assert re.search(r'variable "job_args".*?default\s*=\s*\["check"\]', variables, re.S)
 
 
 def test_a_scheduled_cycle_visits_no_broker_site_until_flows_are_added():
-    # The daily check runs `dbr run`'s cycle with the bundled flows, which stay empty
+    # The 15-minute check runs `dbr run`'s cycle with the bundled flows, which stay empty
     # until each broker's flow is verified on its live site, with the owner's yes.
     flows = yaml.safe_load((ROOT / "src" / "dbr" / "catalog" / "search_flows.yaml").read_text())
     assert flows == {"flows": []}
@@ -687,48 +688,30 @@ def test_a_rerun_or_a_run_by_hand_rolls_back(roller):
     assert moved == [ROLL_JOB, ROLL_WEB]
 
 
-def test_the_web_identity_may_start_only_the_two_jobs():
-    main = (WEB / "main.tf").read_text()
-    role = _block(main, 'module "web_starts_jobs"')
-    assert '"../../modules/role_assignments"' in role
-    assert '"Container Apps Jobs Operator"' in role
-    assert re.search(r"scopes\s*=\s*local\.job_ids\b", role)
-    assert "data.azurerm_user_assigned_identity.web.principal_id" in role
-    ids = _block(main, "job_ids = {")
-    assert re.search(r"cycle\s*=\s*data\.azurerm_resources\.cycle_job\.resources\[0\]\.id", ids)
-    assert re.search(r"inbox\s*=\s*data\.azurerm_resources\.inbox_job\.resources\[0\]\.id", ids)
-    data = (WEB / "data.tf").read_text()
-    for name, job in (("cycle_job", ""), ("inbox_job", "-inbox")):
-        block = _block(data, f'data "azurerm_resources" "{name}"')
-        assert 'type                = "Microsoft.App/jobs"' in block
-        assert 'resource_group_name = local.upstream_rg["container-apps"]' in block
-        assert (
-            f'"caj-${{var.organization_name}}-${{var.resource}}{job}-${{var.environment}}"' in block
-        )
-        assert "length(self.resources) == 1" in block  # an empty lookup fails the plan
-    # The app gets the two IDs at apply time; nothing else about the jobs.
-    web = _block(main, 'module "web_app"')
-    assert re.search(r"DBR_CYCLE_JOB_ID\s*=\s*local\.job_ids\.cycle\b", web)
-    assert re.search(r"DBR_INBOX_JOB_ID\s*=\s*local\.job_ids\.inbox\b", web)
-    assert re.search(r'DBR_SENDING_ENABLED\s*=\s*"false"', web)
-    # The role is granted once, here, at each job's scope: never on a group, the
-    # subscription, or to the jobs' own identity; no broader role for the web identity.
-    granting = [
-        f.relative_to(ROOT).as_posix()
-        for f in (ROOT / "resources").rglob("*.tf")
-        if "Container Apps Jobs" in _code(f)
-    ]
-    assert granting == ["resources/web/main.tf"]
-    assert _code(WEB / "main.tf").count("Container Apps Jobs Operator") == 1
-    for f in (ROOT / "resources").rglob("*.tf"):
-        for found in re.findall(r'role_definition_name\s*=\s*"([^"]+)"', _code(f)):
-            assert found not in {"Contributor", "Owner", "Container Apps Jobs Contributor"}, f
-    # No subscription or tenant ID in the stack's files: they are read at apply time.
-    for f in [*WEB.glob("*.tf"), *(WEB / "envs").glob("*")]:
-        assert not UUID.search(f.read_text()), f
-    assert "subscription" not in _code(WEB / "envs" / "prod.tfvars").lower()
-    # The pipeline may grant the role (its RBAC administrator condition lists it).
+def test_the_web_identity_has_no_role_on_the_jobs_and_is_given_no_job_ids():
+    """Azure's job start takes an execution-template override, so a right to start a
+    job is a right to run any container as the job's identity. The web UI gets none:
+    its Run page only writes a request into the settings file."""
+    tf = {f.relative_to(ROOT).as_posix(): _code(f) for f in (ROOT / "resources").rglob("*.tf")}
+    for name, code in tf.items():
+        assert "Container Apps Jobs" not in code, name
+        assert "Microsoft.App/jobs" not in code, name
+        for found in re.findall(r'role_definition_name\s*=\s*"([^"]+)"', code):
+            assert found not in {"Contributor", "Owner"}, name
+    web = "\n".join(code for name, code in tf.items() if name.startswith("resources/web/"))
+    assert 'data "azurerm_resources"' not in web
+    assert "caj-" not in web and "cycle_job" not in web and "inbox_job" not in web
+    assert "role_assignments" not in web
+    app = _block((WEB / "main.tf").read_text(), 'module "web_app"')
+    assert "JOB_ID" not in app
+    assert re.search(r'DBR_SENDING_ENABLED\s*=\s*"false"', app)
+    assert "../../modules/role_assignments" not in (WEB / "stack-decision.md").read_text()
+    # The pipeline may not grant a job role either (setup-azure.sh's condition).
     setup = (ROOT / "scripts" / "setup-azure.sh").read_text()
-    loop = next(line for line in setup.splitlines() if line.startswith('for r in "AcrPull"'))
-    assert '"Container Apps Jobs Operator"' in loop
-    assert "Container Apps Jobs Operator" in (WEB / "stack-decision.md").read_text()
+    assert "Container Apps Jobs" not in setup
+    # No web code calls Azure Resource Manager or starts a job.
+    for f in (ROOT / "src" / "dbr").rglob("*.py"):
+        code = f.read_text()
+        assert "management.azure.com" not in code, f
+        assert "/start" not in code or f.name != "app.py", f
+    assert not (ROOT / "src" / "dbr" / "jobs.py").exists()

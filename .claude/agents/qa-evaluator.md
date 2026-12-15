@@ -43,7 +43,7 @@ Apply the criteria in `.claude/skills/qa-criteria/SKILL.md`.
 - Any action reported as sent or submitted while the send gate is off
 - Raw stack traces in CLI output; secrets in any output
 - A web page served without owner sign-in outside loopback
-- A web action that sends, searches by itself, opens a link, changes the send gate, starts anything but the two configured jobs, or writes anything but the household file, the household's settings file and their backups (and the mailbox settings, to the mail Key Vault only)
+- A web action that starts a job, sends, searches, opens a link, changes the send gate, or writes anything but the household file, the household's settings file and their backups (and the mailbox settings, to the mail Key Vault only)
 
 ## Verdict format
 

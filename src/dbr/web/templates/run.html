@@ -2,9 +2,9 @@
 {% block title %}Run{% endblock %}
 {% block content %}
 <h1>Run</h1>
-{% if saved %}<p class="ok">Saved. The next daily check follows the new schedule.</p>{% endif %}
-{% if started == "cycle" %}<p class="ok">The cycle job was started. It reads the inbox, then runs one cycle; the Overview shows the results when it ends, usually within minutes.</p>{% endif %}
-{% if started == "inbox" %}<p class="ok">The inbox job was started. The Inbox page shows what it read when it ends.</p>{% endif %}
+{% if saved %}<p class="ok">Saved. The next check follows the new schedule.</p>{% endif %}
+{% if requested == "cycle" %}<p class="ok">A cycle was requested. It starts within {{ check_minutes }} minutes, at the main job's next check; the Overview shows the results when it ends.</p>{% endif %}
+{% if requested == "inbox" %}<p class="ok">An inbox read was requested. It starts within {{ check_minutes }} minutes, at the main job's next check; the Inbox page shows what it read when it ends.</p>{% endif %}
 {% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
 {% if errors %}
 <div class="errors" role="alert"><p>Not done:</p>
@@ -28,35 +28,43 @@ broker's own site, and only with your yes.</p>
 <dl class="facts">
   <dt>Last cycle started</dt><dd>{{ last_cycle or "never" }}</dd>
   <dt>Last inbox read started</dt><dd>{{ last_inbox or "never" }}</dd>
-  <dt>Next scheduled cycle</dt><dd>{% if stored and stored.schedule != "off" %}{% if next_cycle %}at the first daily check on or after {{ next_cycle.isoformat() }} (UTC){% else %}at the next daily check{% endif %}{% else %}none (schedule off){% endif %}</dd>
-  {% if pending %}<dt>Requested</dt><dd>a cycle was requested and has not started yet</dd>{% endif %}
+  <dt>Next scheduled cycle</dt><dd>{% if stored and stored.schedule != "off" %}{% if next_cycle %}at the first check on or after {{ next_cycle.isoformat() }} (UTC){% else %}at the next check{% endif %}{% else %}none (schedule off){% endif %}</dd>
 </dl>
 
 <h2>Start now</h2>
-{% if run_problems %}
-<section class="notice">
-<p>Starting a job is not available here:</p>
-<ul>{% for p in run_problems %}<li>{{ p }}</li>{% endfor %}</ul>
-<p class="small">On Azure, Terraform Web sets {% for v in env_vars %}<code>{{ v }}</code>{% if not loop.last %} and {% endif %}{% endfor %}
-to the two jobs, and grants this app's identity Container Apps Jobs Operator on them.</p>
-</section>
-{% else %}
+{% if requests %}
+<ul class="requests">
+{% for r in requests %}
+  {% if r.state == "pending" %}
+  <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}, waiting for the next check.</li>
+  {% else %}
+  <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}, more than {{ request_hours }} hours ago; the next check drops it.</li>
+  {% endif %}
+{% endfor %}
+</ul>
+{% endif %}
 <form method="post" action="/run/cycle" class="inline">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit">Start a cycle now</button>
+  <button type="submit">Start a cycle</button>
 </form>
 <form method="post" action="/run/inbox" class="inline">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <button type="submit">Read the inbox now</button>
+  <button type="submit">Read the inbox</button>
 </form>
-<p class="small">Each button starts its job as it is configured, at most once in
-{{ interval_minutes }} minutes. A requested cycle runs if its job starts within
-{{ request_minutes }} minutes. Nothing you type here reaches a job.</p>
+<p><strong>Starts within {{ check_minutes }} minutes.</strong></p>
+<p class="small">Each button only records a request in this household's settings file, at
+most once in {{ interval_minutes }} minutes. The main job checks that file every
+{{ check_minutes }} minutes and honours a request whatever the schedule, even when it is
+off; a request still waiting after {{ request_hours }} hours is dropped. This page starts
+no job itself, and nothing you type here reaches a job.</p>
+{% if local %}
+<p class="notice">On this computer nothing checks for requests by itself: run
+<code>uv run dbr scheduled</code> to honour them.</p>
 {% endif %}
 
 <h2>Schedule</h2>
-<p class="small">The cycle job runs a check once a day. The schedule decides whether that
-check runs a cycle.</p>
+<p class="small">The main job runs a check every {{ check_minutes }} minutes. The schedule
+decides whether a check reads the inbox (once a day) or runs a cycle by itself.</p>
 {% if stored %}
 <form method="post" action="/run/schedule">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

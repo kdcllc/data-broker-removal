@@ -675,8 +675,8 @@ def test_unexpected_errors_show_a_plain_page_and_log_the_type_only(data_dir, cap
     assert r.headers["content-security-policy"] == CSP
 
 
-# The Run page: the schedule form and the two buttons that start a job as configured
-# (tested in test_web_run.py: only the two job IDs from Terraform, nothing typed).
+# The Run page: the schedule form and the two buttons that only write a request into the
+# settings file (tested in test_web_run.py: a time, nothing typed; no job is started).
 RUN_ROUTES = {
     ("/run", "GET"),
     ("/run/schedule", "POST"),
@@ -733,6 +733,8 @@ FORBIDDEN_IMPORTS = (
     "httpx",
     "playwright",
     "socket",
+    "dbr.jobs",  # the web UI starts no job: it only writes a request
+    "azure.mgmt",
 )
 
 

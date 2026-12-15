@@ -8,22 +8,31 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
 
     household_id: my-family
     schedule: weekly                 # off | weekly | monthly (default off)
-    run_requested_at: ...            # "Start a cycle now" pressed, waiting for the job
+    run_requested_at: ...            # "Start a cycle" pressed, waiting for the check
+    inbox_requested_at: ...          # "Read the inbox" pressed, waiting for the check
     last_cycle_started_at: ...       # written by `dbr scheduled` when a cycle starts
-    last_inbox_started_at: ...       # written by `dbr scheduled` or the Run page
+    last_inbox_started_at: ...       # written by `dbr scheduled` when an inbox read starts
 
 Kept apart from the household file because it holds no personal data and is written by
-the jobs too, every day, while the household file is the owner's alone. Every write is
-atomic, with the previous version kept in ``<data dir>/backups/settings-*.yaml`` (the
-same rules as the household file's backups). Later settings (the sending switch, broker
-choices, letter wording) are added as fields here: a field this code does not know is
-kept on every write, so an older image rolled back to never drops a newer setting.
+the jobs too, many times a day, while the household file is the owner's alone. Every
+write is atomic, with the previous version kept in ``<data dir>/backups/settings-*.yaml``
+(the same rules as the household file's backups). Later settings (the sending switch,
+broker choices, letter wording) are added as fields here: a field this code does not
+know is kept on every write, so an older image rolled back to never drops a newer
+setting.
 
-Schedule: the main job runs ``dbr scheduled`` once a day. ``weekly`` runs a cycle at
-the first daily check on or after the 7th day (UTC dates) since the last cycle started,
-``monthly`` on or after the 30th day; a fixed day count, not a calendar month, so a
-cycle started on the 31st does not slip or bunch up. ``off`` never runs one by itself.
-A cycle started from the Run page counts as the last cycle, so the clock starts again.
+The web UI starts no job. Its Run page only writes a request (``run_requested_at`` or
+``inbox_requested_at``); the main job runs ``dbr scheduled`` every 15 minutes, which
+honours a request, clearing it first, whatever the schedule (``off`` included: the
+owner asked for it). A request older than ``REQUEST_TTL`` is dropped instead: a request
+that waited that long is no longer what the owner is waiting for.
+
+Schedule: ``weekly`` runs a cycle at the first check on or after the 7th day (UTC
+dates) since the last cycle started, ``monthly`` on or after the 30th day; a fixed day
+count, not a calendar month, so a cycle started on the 31st does not slip or bunch up.
+While the schedule is ``weekly`` or ``monthly`` the inbox is also read once a UTC day.
+``off`` runs nothing by itself. A cycle started on request counts as the last cycle, so
+the clock starts again.
 """
 
 from __future__ import annotations
@@ -34,7 +43,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError
@@ -50,20 +59,38 @@ class Schedule(StrEnum):
 
 
 INTERVAL_DAYS = {Schedule.WEEKLY: 7, Schedule.MONTHLY: 30}
-# A request from the Run page is honoured by a job run that starts within this time.
-# Older, it is ignored: a start that never ran must not turn into a cycle days later.
-REQUEST_TTL = timedelta(hours=1)
-# The Run page starts a job at most once per this time (each button on its own).
+# How often the main job runs `dbr scheduled` (its cron in Terraform Container Apps).
+CHECK_INTERVAL = timedelta(minutes=15)
+# A request older than this when a check finds it is dropped, not honoured: a start
+# that never came must not turn into a cycle hours later.
+REQUEST_TTL = timedelta(hours=2)
+# Each Run-page button writes a request at most once per this time.
 START_INTERVAL = timedelta(minutes=10)
 # The fields the owner sets. The form's stale-write check covers only these, so a job
 # recording a start time does not make the owner's open page stale.
 OWNER_FIELDS = ("schedule",)
 BACKUP_PREFIX = "settings-"
+# The request field and the start-time field of each kind of work.
+Work = Literal["cycle", "inbox"]
+REQUEST_FIELD: dict[str, str] = {"cycle": "run_requested_at", "inbox": "inbox_requested_at"}
+STARTED_FIELD: dict[str, str] = {
+    "cycle": "last_cycle_started_at",
+    "inbox": "last_inbox_started_at",
+}
 
 
 class SettingsError(ValueError):
     """The settings file could not be read or is not valid. The message names the field
     and the rule, never a value."""
+
+
+def request_state(at: datetime | None, now: datetime) -> Literal["pending", "stale"] | None:
+    """A request's state at ``now``: ``pending`` (to honour), ``stale`` (older than
+    ``REQUEST_TTL``, to drop) or None (no request). A time ahead of this clock is
+    pending."""
+    if at is None:
+        return None
+    return "stale" if now - at > REQUEST_TTL else "pending"
 
 
 class HouseholdSettings(BaseModel):
@@ -73,6 +100,7 @@ class HouseholdSettings(BaseModel):
     household_id: Slug
     schedule: Schedule = Schedule.OFF
     run_requested_at: AwareDatetime | None = None
+    inbox_requested_at: AwareDatetime | None = None
     last_cycle_started_at: AwareDatetime | None = None
     last_inbox_started_at: AwareDatetime | None = None
 
@@ -81,18 +109,23 @@ class HouseholdSettings(BaseModel):
         owned = self.model_dump(mode="json", include=set(OWNER_FIELDS))
         return hashlib.sha256(json.dumps(owned, sort_keys=True).encode()).hexdigest()[:16]
 
-    def request_pending(self, now: datetime) -> bool:
-        """Whether "Start a cycle now" was pressed and no cycle has started since,
-        within ``REQUEST_TTL``."""
-        at = self.run_requested_at
-        if at is None or now - at > REQUEST_TTL:
-            return False
-        last = self.last_cycle_started_at
-        return last is None or at > last
+    def requested_at(self, work: Work) -> datetime | None:
+        return getattr(self, REQUEST_FIELD[work])
+
+    def started_at(self, work: Work) -> datetime | None:
+        return getattr(self, STARTED_FIELD[work])
+
+    def request(self, work: Work, now: datetime) -> Literal["pending", "stale"] | None:
+        """The state of the Run page's request for ``work`` (see ``request_state``)."""
+        return request_state(self.requested_at(work), now)
+
+    def stale_requests(self, now: datetime) -> list[Work]:
+        """The kinds of work whose request is too old to honour, to drop."""
+        return [w for w in ("cycle", "inbox") if self.request(w, now) == "stale"]
 
     def cycle_reason(self, now: datetime) -> str | None:
-        """Why a daily check should run a cycle now (``requested`` or ``due``), or None."""
-        if self.request_pending(now):
+        """Why a check should run a cycle now (``requested`` or ``due``), or None."""
+        if self.request("cycle", now) == "pending":
             return "requested"
         if self.schedule is Schedule.OFF:
             return None
@@ -101,9 +134,21 @@ class HouseholdSettings(BaseModel):
             return "due"
         return None
 
+    def inbox_reason(self, now: datetime) -> str | None:
+        """Why a check should read the inbox now (``requested`` or ``daily``), or None.
+        The daily read is due once a UTC day, only while the schedule is not off."""
+        if self.request("inbox", now) == "pending":
+            return "requested"
+        if self.schedule is Schedule.OFF:
+            return None
+        last = self.last_inbox_started_at
+        if last is None or last.astimezone(UTC).date() < now.astimezone(UTC).date():
+            return "daily"
+        return None
+
     def next_cycle_on(self) -> date | None:
         """The UTC date from which the schedule runs the next cycle; None when it is off
-        or no cycle has run yet (the next daily check then runs one)."""
+        or no cycle has run yet (the next check then runs one)."""
         if self.schedule is Schedule.OFF or self.last_cycle_started_at is None:
             return None
         last = self.last_cycle_started_at.astimezone(UTC).date()
@@ -186,6 +231,6 @@ def update_settings(
 
 
 def recent(at: datetime | None, now: datetime) -> bool:
-    """Whether a start at ``at`` was less than ``START_INTERVAL`` ago (or is ahead of
-    this clock, which counts as recent)."""
+    """Whether a request or start at ``at`` was less than ``START_INTERVAL`` ago (or is
+    ahead of this clock, which counts as recent)."""
     return at is not None and now - at < START_INTERVAL

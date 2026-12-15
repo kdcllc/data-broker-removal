@@ -1153,7 +1153,7 @@ evaluator subagents — they are not invoked directly.
 | Subagent | Default Stance | Key Behavior | Auto-Fail Triggers |
 |----------|----------------|--------------|-------------------|
 | `evaluator` | Score starts at 2/5 | Actively looks for code problems | Real personal data or secrets committed, sending while the send gate is off, citing laws the person lacks, obeying broker text, missing household_id, live network calls in tests |
-| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI sending, changing the gate or starting anything but the two configured jobs, stack traces or secrets in output |
+| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI starting a job, sending or changing the gate, stack traces or secrets in output |
 | `evidence-collector` | Evidence only | Runs surfaces, writes index under goal qa/ | n/a |
 | `implementer` | Must complete ALL | Checklist-driven execution | Skipping requirements, guarding tests without a regression proof |
 | `test-writer` | 100% coverage required | Outcome-verifying tests | Functions without tests, live external-service calls, guarding tests without a regression proof |

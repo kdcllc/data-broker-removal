@@ -39,7 +39,7 @@ def test_no_file_means_the_defaults_schedule_off(tmp_path):
     [
         (Schedule.OFF, None, None),
         (Schedule.OFF, _at(400), None),
-        (Schedule.WEEKLY, None, "due"),  # never ran: the next daily check runs one
+        (Schedule.WEEKLY, None, "due"),  # never ran: the next check runs one
         (Schedule.WEEKLY, _at(7), "due"),
         # Started a few seconds later in the day a week ago: dates count, not hours,
         # so the weekly cycle does not slip a day.
@@ -66,23 +66,51 @@ def test_next_cycle_date():
 
 
 @pytest.mark.parametrize("schedule", list(Schedule))
-def test_a_fresh_request_runs_a_cycle_whatever_the_schedule(schedule):
+def test_a_fresh_request_is_honoured_whatever_the_schedule(schedule):
     s = HouseholdSettings(
         household_id=HID,
         schedule=schedule,
         run_requested_at=_at(minutes=5),
+        inbox_requested_at=_at(minutes=5),
         last_cycle_started_at=_at(2),
+        last_inbox_started_at=_at(minutes=1),
     )
-    assert s.request_pending(NOW) and s.cycle_reason(NOW) == "requested"
+    assert s.request("cycle", NOW) == "pending" and s.cycle_reason(NOW) == "requested"
+    assert s.request("inbox", NOW) == "pending" and s.inbox_reason(NOW) == "requested"
+    assert s.stale_requests(NOW) == []
 
 
-def test_a_stale_or_already_served_request_is_ignored():
-    old = HouseholdSettings(household_id=HID, run_requested_at=NOW - REQUEST_TTL - timedelta(1))
-    assert not old.request_pending(NOW) and old.cycle_reason(NOW) is None
-    served = HouseholdSettings(
-        household_id=HID, run_requested_at=_at(minutes=5), last_cycle_started_at=_at(minutes=4)
+def test_a_request_older_than_two_hours_is_stale_and_not_honoured():
+    assert timedelta(hours=2) == REQUEST_TTL
+    old = HouseholdSettings(
+        household_id=HID,
+        run_requested_at=NOW - REQUEST_TTL - timedelta(seconds=1),
+        inbox_requested_at=NOW - REQUEST_TTL - timedelta(seconds=1),
     )
-    assert not served.request_pending(NOW)
+    assert old.request("cycle", NOW) == "stale" and old.cycle_reason(NOW) is None
+    assert old.request("inbox", NOW) == "stale" and old.inbox_reason(NOW) is None
+    assert old.stale_requests(NOW) == ["cycle", "inbox"]
+    edge = HouseholdSettings(household_id=HID, run_requested_at=NOW - REQUEST_TTL)
+    assert edge.request("cycle", NOW) == "pending"
+    ahead = HouseholdSettings(household_id=HID, run_requested_at=NOW + timedelta(minutes=1))
+    assert ahead.request("cycle", NOW) == "pending"  # ahead of this clock
+    assert HouseholdSettings(household_id=HID).request("cycle", NOW) is None
+
+
+@pytest.mark.parametrize(
+    ("schedule", "last_inbox", "reason"),
+    [
+        (Schedule.OFF, None, None),  # off: no daily read
+        (Schedule.WEEKLY, None, "daily"),
+        (Schedule.MONTHLY, None, "daily"),
+        (Schedule.WEEKLY, datetime(2026, 12, 14, 23, 59, tzinfo=UTC), "daily"),
+        (Schedule.WEEKLY, datetime(2026, 12, 15, 0, 0, tzinfo=UTC), None),
+        (Schedule.MONTHLY, _at(minutes=15), None),
+    ],
+)
+def test_the_daily_inbox_read_is_due_once_per_utc_day(schedule, last_inbox, reason):
+    s = HouseholdSettings(household_id=HID, schedule=schedule, last_inbox_started_at=last_inbox)
+    assert s.inbox_reason(NOW) == reason
 
 
 def test_rate_limit_window():
