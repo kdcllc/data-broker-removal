@@ -9,10 +9,10 @@ files only. Material amendments re-run pre-flight and the full Phase 3 evaluatio
 It produces **no score or verdict** and **never replaces** the evaluator.
 
 - No real personal data, secrets, or Azure IDs in the diff (gitleaks runs in CI).
-- Every new outbound action goes through `dbr.outbox` and its send gate.
+- Every new outbound action goes through `dbr.outbox` and takes `SendGate.on` (both keys, from `dbr.gate`).
 - Every new record carries `household_id`.
 - `uv.lock` is current (`uv lock --check`) when dependencies changed.
-- The web UI still has no route that starts a job, sends, searches, opens links or changes the send gate; the Run page only writes a request into the settings file, and the web identity holds no role on the jobs.
+- The web UI still has no route that starts a job, sends, searches, opens links or changes the Azure switch; the Run page only writes a request into the settings file, the Sending page only sets the household's switch (on after the preview checkbox, off always), and the web identity holds no role on the jobs.
 
 ## Checks (stack-agnostic)
 

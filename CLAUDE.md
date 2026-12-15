@@ -30,8 +30,11 @@ built-in sign-in is in place. See `docs/DEPLOY.md`.
   emails, birth dates), secrets, keys, connection strings, or Azure subscription or tenant
   IDs. Real profiles live outside the repo (`~/.local/share/dbr/`) or in Key Vault.
   Examples and fixtures are fictional and use `.test` domains and 555-01xx phones.
-- **Nothing leaves except through `dbr.outbox`.** The send gate (`DBR_SENDING_ENABLED`)
-  is off by default and only the owner turns it on.
+- **Nothing leaves except through `dbr.outbox`.** The send gate is off by default and
+  has two keys, combined only in `dbr.gate`: the Azure switch (`DBR_SENDING_ENABLED`,
+  `"false"` in Terraform, raised only by the owner with a reviewed apply) and the
+  household's switch (`sending_requested` in its settings file). Every outward path
+  (the outbox, confirmation links) takes `SendGate.on`; either key alone sends nothing.
 - **Never cite a law the person lacks or claim a residency they don't have.** Use
   `dbr.legal.legal_basis`; NC and other no-law states get a voluntary request.
 - **Mail is read-only and links stay on the broker's domain.** The inbox never marks,
@@ -46,12 +49,20 @@ built-in sign-in is in place. See `docs/DEPLOY.md`.
 - **No live network calls in tests.** Use the fixture searcher, recording transport and a
   canned MAF chat client.
 - **No manual steps in the workflow.** Unsure matches are rechecked next cycle, not asked.
-- **The web UI never starts jobs, sends, searches, opens links or changes the send
-  gate;** it is owner-only behind Entra sign-in, or loopback-only locally
+- **The web UI never starts jobs, sends, searches, opens links or changes the Azure
+  switch;** it is owner-only behind Entra sign-in, or loopback-only locally
   (`dbr web --local`). It writes only the household file, the household's settings file
   (`<data dir>/settings/<household id>.yaml`: the schedule, the Run page's requests and
-  run times), each atomically with a backup in the data directory, and the mailbox
-  settings, to the mail Key Vault only, after a check that logs in and leaves. Its Run
+  run times, the household's sending switch, `disabled_brokers`, `letter_intro` and
+  `letter_closing`), each atomically with a backup in the data directory, and the
+  mailbox settings, to the mail Key Vault only, after a check that logs in and leaves.
+  Its Sending page sets only the household's half of the send gate: on only after the
+  owner ticks that they read the letter previews (built from files only: no site
+  visited, nothing sent; a changed preview refuses the post), off at any time; changing
+  brokers or wording turns it off again. A letter's legal core (opener, listing block,
+  confirm line, signer) is fixed in `dbr.letters`; the owner's words go only around it
+  and are checked there (no links, addresses, header-like lines, braces or legal
+  claims). Its Run
   page's two buttons only write a request time (`run_requested_at`,
   `inbox_requested_at`; nothing typed), at most once in ten minutes each; the main
   job's `dbr scheduled`, every 15 minutes, honours it. The web identity holds no Azure

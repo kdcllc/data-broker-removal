@@ -24,14 +24,15 @@ clean every surface is.
 - `dbr run` against the example household and fixtures completes and prints a per-member summary with ids, not names.
 - `dbr inbox --mailbox-dir tests/fixtures/mail` reads the saved mail, refuses spoofed, lookalike and injection messages, and opens no link while the send gate is off.
 - `dbr scheduled` honours a pending Run-page request even with the schedule off, otherwise does nothing while it is off; reads the inbox (requested, or once a UTC day while the schedule is on) before a due or requested cycle; drops a request older than two hours with a note; and records start times and clears honoured requests before running anything.
-- Every outbound action shows status `held` while the send gate is off.
+- Every outbound action shows status `held` while the send gate is off (either key off), and each command prints `Sending: off (Azure switch off)`, `off (your switch off)` or `on`.
 - The evidence log has one line per step, with `household_id`, and no names, addresses, phones or emails.
 - Errors are one-line `dbr: ...` messages without input values or stack traces.
 
 ### Web UI (`dbr web`)
 - `--local` binds loopback only; any other mode refuses requests without an allowed signed-in owner.
 - Pages touched by the change load, show the send-gate state correctly, and have labelled form fields and readable error messages.
-- No page starts a job, sends, searches, opens a link or changes the send gate; the Run page's buttons only write a request time into the settings file, at most once in ten minutes each, and say it starts within 15 minutes.
+- No page starts a job, sends, searches, opens a link or changes the Azure switch; the Run page's buttons only write a request time into the settings file, at most once in ten minutes each, and say it starts within 15 minutes.
+- The Sending page shows both keys and every letter the next cycle would send (escaped, example listing marked), turns the household's switch on only with the preview box ticked and the previews unchanged, and off always; changing brokers or letter wording turns it off again; a letter-wording error names the rule, never the text.
 - The only writes are the household file and the household's settings file (atomic, with a backup in the data directory) and the mailbox settings (to the mail Key Vault only, after a login-only check; the password never shown back); an invalid form changes nothing.
 - History shows ids only.
 

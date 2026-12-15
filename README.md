@@ -27,8 +27,10 @@ scout ──▶ match ──▶ request ──▶ outbox
 - **Request** writes the removal request from fixed templates. It cites a privacy law only
   where the person actually lives under one (California's CCPA, or another state's law);
   everywhere else, including North Carolina, it is a polite voluntary request.
-- **Outbox** is the only way anything leaves. Its send gate is **off by default**: every
-  request is held until you turn sending on.
+- **Outbox** is the only way anything leaves. Its send gate is **off by default** and
+  has two keys: the Azure switch (`DBR_SENDING_ENABLED`, in Terraform) and your
+  household's own switch (on the web UI's Sending page, after you read the letter
+  previews). Every request is held until both are on.
 - **Inbox** (`dbr inbox`, run separately) reads broker replies in the household's alias
   mailbox and, for an authenticated broker mail, opens its confirmation link on the
   broker's own domain (plain GET, no browser), behind the same gate.
@@ -171,12 +173,14 @@ uv run dbr inbox --household examples/household.example.yaml \
 ```
 
 It prints counts by kind and link status, unverified "removed" replies on their own
-line, whether sender checks are on, and `sending: off|ON`, never addresses or names.
+line, whether sender checks are on, and the send gate's two keys
+(`Sending: off (Azure switch off)`, `off (your switch off)` or `on`), never addresses
+or names. `dbr check` and `dbr run` print the same line.
 
 In Azure the mail settings live in the mail Key Vault (`DBR_MAIL_VAULT_URI`): the web UI
 saves them there as two JSON secrets, `dbr-mail-smtp` and `dbr-mail-imap`, each
 written whole in one call, and each run reads them with the job's managed identity:
-`dbr run` only `dbr-mail-smtp` and only while sending is on, `dbr inbox` only
+`dbr run` only `dbr-mail-smtp` and only while sending is on (both keys), `dbr inbox` only
 `dbr-mail-imap`. Both jobs share one identity, so that split is kept in code, not by
 Azure (see [docs/DEPLOY.md](docs/DEPLOY.md#mail-settings)). Variables win: a side
 whose host is set (`DBR_SMTP_HOST`, `DBR_IMAP_HOST`) comes wholly from the
@@ -188,7 +192,7 @@ nothing is sent, and the inbox reads nothing.
 A small web page to see and steer the agent for your family. It reads the same data
 directory and household file as the job:
 
-- **Overview**: whether sending is on (shown, never changed here), the last cycle and
+- **Overview**: whether sending is on, with both keys (shown, not changed here), the last cycle and
   inbox run, and per family member the listings found, requests written, sent,
   confirmed removed, waiting and blocked or skipped.
 - **Family**: each member with their consent; add, edit or remove a member. The
@@ -223,17 +227,47 @@ directory and household file as the job:
   reaches a job. Locally the buttons work the same, and `uv run dbr scheduled`
   honours the request. The page shows the last runs (started, and finished with an exit
   code, still running, or did not finish), the next scheduled cycle and the send gate
-  (read-only). With weekly or monthly and no cycle run yet, the first one starts at the
-  next check. The settings file is written atomically with a
-  backup and holds no personal data.
+  (shown, not changed here). With weekly or monthly and no cycle run yet, the first one
+  starts at the next check. The settings file is written atomically with a backup.
+- **Sending**: the send gate's two keys, and a preview of every letter the next cycle
+  would send: for each family member with consent and each broker that is on and has a
+  removal email in the catalog, the subject and the whole letter with the household's
+  real details, plus who and which brokers are skipped and why. No listing page is
+  saved anywhere (the evidence log keeps ids; a cycle's results are cleared when it
+  ends), so the listing line shows a marked "example listing"; the page adds how many
+  listings the latest cycle marked for removal at each broker. Making the preview
+  visits no site and sends nothing. **Turn my switch on** needs the box "I have read the
+  letter previews above" ticked, is refused if the previews changed since the page was
+  loaded, and records when and who (`owner` locally, otherwise a hash of the sign-in
+  id). **Turn my switch off** always works. With the Azure switch off the page says
+  turning yours on has no effect until the Azure switch is turned on in Terraform.
+- **Settings, Brokers**: a box per catalog broker (name, how a request reaches it,
+  known hurdles). The settings file keeps the brokers turned **off**
+  (`disabled_brokers`), so a broker added to the catalog later starts on, and is listed
+  on the Sending page before any letter can go to it. A broker that is off is not
+  searched and gets no letter; a cycle writes one evidence line with the ids it skipped.
+- **Settings, Letters**: your own intro (after "Hello,") and closing (after "Please
+  confirm by reply once it is done.", before the signature), plain text, each at most
+  600 characters and 8 lines, with no web addresses or domain names, email addresses,
+  `Label:` lines, curly braces or legal claims; an error names the rule, never your
+  text. The opener with the legal basis (or the guardian opener for a minor), the
+  listing (page, name, places), the confirm sentence and the signer stay fixed.
+  **Preview** shows an example letter without saving.
+
+Changing the brokers or the letter wording turns your sending switch off again, so you
+read the new previews before any of them can go. The settings file holds no personal
+data except your own letter words, if you write any; a choice in it that is not valid
+is read as its default with a note, and while a note stands your switch counts as off.
 
 While the bundled search flows are empty (`src/dbr/catalog/search_flows.yaml`), a
 cycle, scheduled or started from the page, visits no broker site: each broker is
 recorded as `no_flow`. Flows are added only after each is verified against the
 broker's live site, with the owner's yes.
 
-The UI never starts a job, sends, searches a broker, opens a link or changes the send
-gate. Its only way to ask for work is the Run page's two buttons, which write a request
+The UI never starts a job, sends, searches a broker, opens a link or changes the Azure
+switch. Of the send gate it sets only your household's key, on the Sending page; nothing
+goes out until the Azure switch is on as well, and then only from the jobs, through the
+outbox. Its only way to ask for work is the Run page's two buttons, which write a request
 for the main job's next check. URLs use opaque ids, never names; every form is
 CSRF-protected; pages carry a strict Content-Security-Policy and
 `Cache-Control: no-store`; nothing personal is logged. A failed mail check shows the
@@ -271,8 +305,8 @@ outside Azure Container Apps. Setup: see the "Web UI" section of
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
-| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings; schedule and run requests |
-| Sending requests | Off until the owner says yes |
+| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in; household, mailbox, broker and letter settings; schedule and run requests; the household's sending switch with letter previews |
+| Sending requests | Off: the Azure switch stays off until the owner says yes |
 
 ## Safety
 

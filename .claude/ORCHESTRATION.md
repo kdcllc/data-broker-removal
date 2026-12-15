@@ -578,7 +578,7 @@ browser tool exists, the collector records `visual QA not run (no browser tool)`
 **all user-facing surfaces**:
 
 - CLI (`dbr check`, `dbr run`, `dbr inbox`, `dbr scheduled`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
-- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`, `/settings/*`, `/run`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
+- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`, `/settings/*`, `/run`, `/sending`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
 
 ```mermaid
 flowchart TD
@@ -1153,7 +1153,7 @@ evaluator subagents — they are not invoked directly.
 | Subagent | Default Stance | Key Behavior | Auto-Fail Triggers |
 |----------|----------------|--------------|-------------------|
 | `evaluator` | Score starts at 2/5 | Actively looks for code problems | Real personal data or secrets committed, sending while the send gate is off, citing laws the person lacks, obeying broker text, missing household_id, live network calls in tests |
-| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI starting a job, sending or changing the gate, stack traces or secrets in output |
+| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI starting a job, sending, changing the Azure switch or turning the household's switch on without the preview checkbox, stack traces or secrets in output |
 | `evidence-collector` | Evidence only | Runs surfaces, writes index under goal qa/ | n/a |
 | `implementer` | Must complete ALL | Checklist-driven execution | Skipping requirements, guarding tests without a regression proof |
 | `test-writer` | 100% coverage required | Outcome-verifying tests | Functions without tests, live external-service calls, guarding tests without a regression proof |
