@@ -93,4 +93,10 @@ resource "azurerm_container_app_job" "this" {
       }
     }
   }
+
+  # The Image workflow moves the job to each new image by its commit tag, so
+  # Terraform sets the image only when it creates the job.
+  lifecycle {
+    ignore_changes = [template[0].container[0].image]
+  }
 }

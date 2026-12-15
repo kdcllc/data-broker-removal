@@ -1,5 +1,6 @@
-# Builds the dbr image and pushes it to the registry from the container-registry
-# stack. Runs on pushes to main that touch the app, or by hand. It needs Azure
+# Builds the dbr image, pushes it to the registry from the container-registry
+# stack, and moves the running web app and jobs to it. Runs on pushes to main that
+# touch the app, or by hand. It needs Azure
 # connected (repository variable AZURE_DEPLOY_ENABLED = true) and the registry
 # name in the ACR_NAME variable of the prod environment.
 name: Image
@@ -20,6 +21,11 @@ permissions:
   id-token: write
   contents: read
 
+# One Image run at a time, in the order they started; a waiting run is never cancelled.
+concurrency:
+  group: image-prod
+  cancel-in-progress: false
+
 jobs:
   push:
     if: github.event_name == 'workflow_dispatch' || vars.AZURE_DEPLOY_ENABLED == 'true'
@@ -29,6 +35,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0 # the roll step compares commits
 
       - name: Azure Login
         uses: azure/login@v3
@@ -50,3 +57,95 @@ jobs:
           docker build -t "${SERVER}/dbr:${GITHUB_SHA}" -t "${SERVER}/dbr:latest" .
           docker push "${SERVER}/dbr:${GITHUB_SHA}"
           docker push "${SERVER}/dbr:latest"
+
+      # A new image in the registry changes nothing that is already running: the
+      # apps keep the image they were created with. Move the web app and the jobs to
+      # this commit's image. An app or job that does not exist yet is skipped; its
+      # Terraform stack creates it with dbr:latest, which is this same image. Only a
+      # real "not found" counts as not existing: any other lookup error fails the run.
+      # A push run never moves an app back to an older commit than the one it runs,
+      # so approving an older waiting run last cannot roll prod back. A re-run or a
+      # run by hand always moves, which is how to roll back (docs/DEPLOY.md).
+      - name: Roll the apps to this image
+        env:
+          ACR_NAME: ${{ vars.ACR_NAME }}
+          ORG: kdcllc
+          WORKLOAD: dbr
+          ENVIRONMENT: prod
+          FORWARD_ONLY: ${{ github.event_name == 'push' && github.run_attempt == 1 && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          IMAGE="${ACR_NAME}.azurecr.io/dbr:${GITHUB_SHA}"
+          az extension add --name containerapp --upgrade --only-show-errors
+
+          # Prints the image the app or job runs now and returns 0. Returns 1 when
+          # Azure says it is not found, and 2 for any other error, printing only the
+          # error code: the message can name subscription and object IDs, and this
+          # public repository's logs are public.
+          current_image() {
+            local kind="$1" name="$2" group="$3" err out code rc=0
+            err="$(mktemp)"
+            if [ "${kind}" = app ]; then
+              out="$(az containerapp show --name "${name}" --resource-group "${group}" \
+                --query 'properties.template.containers[0].image' -o tsv 2>"${err}")" || rc=$?
+            else
+              out="$(az containerapp job show --name "${name}" --resource-group "${group}" \
+                --query 'properties.template.containers[0].image' -o tsv 2>"${err}")" || rc=$?
+            fi
+            if [ "${rc}" = 0 ]; then
+              rm -f "${err}"
+              printf '%s' "${out}"
+              return 0
+            fi
+            if grep -qE 'ResourceNotFound|ResourceGroupNotFound' "${err}"; then
+              rm -f "${err}"
+              return 1
+            fi
+            code="$(grep -oE '\([A-Za-z]+\)' "${err}" | head -n 1 || true)"
+            rm -f "${err}"
+            printf '%s' "${code:-(no error code)}"
+            return 2
+          }
+
+          # True when the app or job already runs a commit that is newer than this
+          # one on main, and this is a first push run.
+          runs_newer() {
+            local tag="${1##*:}"
+            [ "${FORWARD_ONLY}" = 1 ] || return 1
+            [[ "${tag}" =~ ^[0-9a-f]{40}$ ]] || return 1
+            [ "${tag}" != "${GITHUB_SHA}" ] || return 1
+            git cat-file -e "${tag}^{commit}" 2>/dev/null || return 1
+            git merge-base --is-ancestor "${GITHUB_SHA}" "${tag}"
+          }
+
+          roll() {
+            local kind="$1" name="$2" group="$3" running rc=0
+            running="$(current_image "${kind}" "${name}" "${group}")" || rc=$?
+            case "${rc}" in
+              0) ;;
+              1)
+                echo "::notice::${name} does not exist yet; skipped"
+                return 0
+                ;;
+              *)
+                echo "::error::Looking up ${name} failed ${running}; not skipping it."
+                exit 1
+                ;;
+            esac
+            if runs_newer "${running}"; then
+              echo "::notice::${name} already runs a newer commit, ${running##*:}; left as it is"
+              return 0
+            fi
+            if [ "${kind}" = app ]; then
+              az containerapp update --name "${name}" --resource-group "${group}" \
+                --image "${IMAGE}" --query properties.latestRevisionName -o tsv
+            else
+              az containerapp job update --name "${name}" --resource-group "${group}" \
+                --image "${IMAGE}" --query name -o tsv
+            fi
+            echo "Moved ${name} to ${GITHUB_SHA}"
+          }
+
+          roll job "caj-${ORG}-${WORKLOAD}-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-aca-${ENVIRONMENT}"
+          roll job "caj-${ORG}-${WORKLOAD}-inbox-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-aca-${ENVIRONMENT}"
+          roll app "ca-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}"

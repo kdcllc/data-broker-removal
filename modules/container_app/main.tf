@@ -91,7 +91,9 @@ resource "azurerm_container_app" "this" {
     }
   }
 
+  # The Image workflow moves the running app to each new image by its commit tag,
+  # so Terraform sets the image only when it creates the app.
   lifecycle {
-    ignore_changes = [ingress[0].external_enabled]
+    ignore_changes = [ingress[0].external_enabled, template[0].container[0].image]
   }
 }

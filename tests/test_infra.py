@@ -159,7 +159,7 @@ def test_web_app_module_starts_internal_and_https_only():
     assert re.search(r"external_enabled\s*=\s*false\b", ingress)
     assert re.search(r"allow_insecure_connections\s*=\s*false\b", ingress)
     lifecycle = _block(module, "lifecycle {")
-    assert re.search(r"ignore_changes\s*=\s*\[ingress\[0\]\.external_enabled\]", lifecycle)
+    assert re.search(r"ignore_changes\s*=\s*\[ingress\[0\]\.external_enabled\b", lifecycle)
     variables = (ROOT / "modules" / "container_app" / "variables.tf").read_text()
     assert 'variable "external_enabled"' not in variables
     assert re.search(r'variable "min_replicas".*?default\s*=\s*0\b', variables, re.S)
@@ -439,3 +439,178 @@ def test_workflows_pass_the_ready_flags_from_github_variables():
     }
     for name, pair in pairs.items():
         assert f"environment_tf_vars: {pair}" in (WORKFLOWS / name).read_text(), name
+
+
+def test_terraform_leaves_the_running_image_to_the_image_workflow():
+    app = _code(ROOT / "modules" / "container_app" / "main.tf")
+    job = _code(ROOT / "modules" / "container_app_job" / "main.tf")
+    for text in (app, job):
+        line = next(x for x in text.splitlines() if "ignore_changes" in x)
+        assert "template[0].container[0].image" in line
+    # The app keeps its ingress rule too.
+    assert "ingress[0].external_enabled" in app
+
+
+def test_image_workflow_moves_every_app_and_job_to_the_commit_image():
+    flow = (WORKFLOWS / "image.yaml").read_text()
+    push = flow.index('docker push "${SERVER}/dbr:${GITHUB_SHA}"')
+    roll = flow.index("Roll the apps to this image")
+    assert roll > push
+    body = flow[roll:]
+    assert 'IMAGE="${ACR_NAME}.azurecr.io/dbr:${GITHUB_SHA}"' in body
+    assert 'roll job "caj-${ORG}-${WORKLOAD}-${ENVIRONMENT}"' in body
+    assert 'roll job "caj-${ORG}-${WORKLOAD}-inbox-${ENVIRONMENT}"' in body
+    assert 'roll app "ca-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}"' in body
+    # Still the only place that needs the prod environment and its approval.
+    assert "environment: prod" in flow
+
+
+def test_image_runs_one_at_a_time_and_never_cancel_a_waiting_run():
+    flow = yaml.safe_load((WORKFLOWS / "image.yaml").read_text())
+    assert flow["concurrency"] == {"group": "image-prod", "cancel-in-progress": False}
+    checkout = flow["jobs"]["push"]["steps"][0]
+    assert checkout["with"]["fetch-depth"] == 0  # the roll step compares commits
+
+
+# --- the roll step, run for real against a fake az ----------------------------------
+
+FAKE_AZ = r"""#!/usr/bin/env bash
+# Stands in for az. State: one file per app or job in $FAKE_AZ_STATE, holding the
+# image it runs, or "missing", "missing-group" or "denied".
+set -u
+case "$*" in
+  "extension add"*) exit 0 ;;
+esac
+name=""; image=""; prev=""
+for arg in "$@"; do
+  [ "$prev" = --name ] && name="$arg"
+  [ "$prev" = --image ] && image="$arg"
+  prev="$arg"
+done
+state="$(cat "$FAKE_AZ_STATE/$name" 2>/dev/null || echo missing)"
+case "$*" in
+  *" show "*)
+    case "$state" in
+      missing) echo "ERROR: (ResourceNotFound) The Resource '$name' was not found." >&2; exit 3 ;;
+      missing-group)
+        echo "ERROR: (ResourceGroupNotFound) Resource group 'rg' could not be found." >&2
+        exit 3 ;;
+      denied)
+        echo "ERROR: (AuthorizationFailed) The client 'c0ffee' has no access" \
+          "over scope '/subscriptions/0000-sub'." >&2
+        exit 1 ;;
+      throttled) echo "ERROR: (TooManyRequests) Too many requests." >&2; exit 1 ;;
+      *) echo "WARNING: an az warning on stderr" >&2; echo "$state"; exit 0 ;;
+    esac ;;
+  *" update "*)
+    echo "$name $image" >>"$FAKE_AZ_STATE/updates"
+    echo "$image" >"$FAKE_AZ_STATE/$name"
+    echo "rev-1"; exit 0 ;;
+esac
+echo "unexpected az call: $*" >&2
+exit 99
+"""
+
+ROLL_JOB, ROLL_INBOX, ROLL_WEB = (
+    "caj-kdcllc-dbr-prod",
+    "caj-kdcllc-dbr-inbox-prod",
+    "ca-kdcllc-dbr-web-prod",
+)
+
+
+def _roll_script() -> str:
+    flow = yaml.safe_load((WORKFLOWS / "image.yaml").read_text())
+    step = next(
+        s for s in flow["jobs"]["push"]["steps"] if s.get("name") == "Roll the apps to this image"
+    )
+    return step["run"]
+
+
+@pytest.fixture
+def roller(tmp_path):
+    """Runs the step's script in a git repo with two commits, old then new."""
+    import os
+    import shutil
+    import subprocess
+
+    if shutil.which("bash") is None or shutil.which("git") is None:
+        pytest.skip("needs bash and git")
+    repo, state, bin_ = tmp_path / "repo", tmp_path / "state", tmp_path / "bin"
+    for d in (repo, state, bin_):
+        d.mkdir()
+    (bin_ / "az").write_text(FAKE_AZ)
+    (bin_ / "az").chmod(0o755)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-C", str(repo)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    shas = []
+    for n in ("old", "new"):
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", n], check=True)
+        out = subprocess.run(
+            [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        )
+        shas.append(out.stdout.strip())
+
+    def run(sha, images, *, forward_only="1"):
+        for name, value in images.items():
+            (state / name).write_text(value.replace("{old}", shas[0]).replace("{new}", shas[1]))
+        env = {
+            **os.environ,
+            "PATH": f"{bin_}:{os.environ['PATH']}",
+            "FAKE_AZ_STATE": str(state),
+            "ACR_NAME": "acrtest",
+            "ORG": "kdcllc",
+            "WORKLOAD": "dbr",
+            "ENVIRONMENT": "prod",
+            "FORWARD_ONLY": forward_only,
+            "GITHUB_SHA": shas[0] if sha == "old" else shas[1],
+        }
+        proc = subprocess.run(
+            ["bash", "-c", _roll_script()], cwd=repo, env=env, capture_output=True, text=True
+        )
+        updates = (state / "updates").read_text().split() if (state / "updates").exists() else []
+        return proc, updates[0::2]
+
+    return run
+
+
+REG = "acrtest.azurecr.io/dbr:"
+
+
+def test_roll_moves_existing_apps_and_skips_only_real_not_found(roller):
+    proc, moved = roller(
+        "new", {ROLL_JOB: REG + "latest", ROLL_INBOX: "missing", ROLL_WEB: "missing-group"}
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert moved == [ROLL_JOB]
+    assert proc.stdout.count("does not exist yet; skipped") == 2
+    assert f"Moved {ROLL_JOB}" in proc.stdout
+
+
+@pytest.mark.parametrize("failure", ["denied", "throttled"])
+def test_roll_fails_on_any_other_lookup_error_and_logs_only_the_code(roller, failure):
+    proc, moved = roller(
+        "new", {ROLL_JOB: REG + "latest", ROLL_INBOX: failure, ROLL_WEB: REG + "latest"}
+    )
+    assert proc.returncode != 0
+    assert moved == [ROLL_JOB]  # stopped at the failed lookup, before the web app
+    assert "::error::Looking up caj-kdcllc-dbr-inbox-prod failed (" in proc.stdout
+    out = proc.stdout + proc.stderr
+    assert "0000-sub" not in out and "c0ffee" not in out
+
+
+def test_a_first_push_run_never_moves_an_app_back_to_an_older_commit(roller):
+    images = {ROLL_JOB: REG + "{new}", ROLL_INBOX: "missing", ROLL_WEB: REG + "{old}"}
+    proc, moved = roller("old", images)
+    assert proc.returncode == 0, proc.stderr
+    assert moved == [ROLL_WEB]  # the web app was on the same commit; the job stays on new
+    assert "already runs a newer commit" in proc.stdout
+
+
+def test_a_rerun_or_a_run_by_hand_rolls_back(roller):
+    proc, moved = roller(
+        "old",
+        {ROLL_JOB: REG + "{new}", ROLL_INBOX: "missing", ROLL_WEB: REG + "{new}"},
+        forward_only="0",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert moved == [ROLL_JOB, ROLL_WEB]

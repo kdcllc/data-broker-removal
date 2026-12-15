@@ -25,7 +25,7 @@ variable "tags" {
 }
 
 variable "image_tag" {
-  description = "Tag of the dbr image in the registry"
+  description = "Tag of the dbr image an app or job is created with; the Image workflow moves it after that"
   type        = string
   default     = "latest"
 }
