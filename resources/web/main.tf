@@ -10,9 +10,12 @@ module "resource_group" {
 }
 
 # The owner's web UI: the job's image, `dbr web`, behind Entra sign-in. It never
-# sends, searches, opens links or changes the send gate. It writes the household file
-# on the same share and, on the Mailbox page, the mailbox settings to the mail vault
-# (with its own identity). Scales to zero when nobody is looking.
+# sends, searches, opens links, starts a job or changes the send gate. It writes the
+# household file and the household's settings file (the schedule and the Run page's
+# requests, which the cycle job's 15-minute check honours) on the same share and, on
+# the Mailbox page, the mailbox settings to the mail vault (with its own identity). Its
+# identity holds no Azure management role on the jobs. Scales to zero when nobody is
+# looking.
 #
 # Order of creation, so it is never public without sign-in:
 #   1. the app, with internal ingress (modules/container_app);

@@ -3,12 +3,19 @@
 Server-rendered pages (FastAPI and Jinja2, autoescaped), plain HTML forms, no
 JavaScript. It reads the same data directory and household file as the job.
 
-What it never does: send anything, search a broker, open a link, or change the send
-gate. It writes two things: the household file (family members, state of residence and
-reply address), atomically with a backup of the previous version in the data directory;
-and the mailbox settings, to the mail Key Vault only (never to disk), after a
-connection check that logs in to the mail servers and leaves without sending or reading
-a message. A password is never shown back, logged or kept on disk.
+What it never does: send anything, search a broker itself, open a link, start a job or
+change the send gate. It writes three things: the household file (family members, state
+of residence and reply address) and the household's settings file (the schedule and the
+Run page's requests; see ``dbr.household_settings``), each atomically with a backup of
+the previous version in the data directory; and the mailbox settings, to the mail Key
+Vault only (never to disk), after a connection check that logs in to the mail servers
+and leaves without sending or reading a message. A password is never shown back, logged
+or kept on disk.
+
+The Run page's two buttons only write a request (a time, nothing typed) into the
+settings file, at most once in ten minutes each. The main job's ``dbr scheduled``
+honours it at its next check, within 15 minutes. The web UI holds no Azure role on the
+jobs and calls no Azure management API.
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ import dataclasses
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
@@ -34,6 +42,21 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
+from dbr.household_settings import (
+    CHECK_INTERVAL,
+    INTERVAL_DAYS,
+    JOB_TIMEOUT,
+    REQUEST_FIELD,
+    REQUEST_TTL,
+    START_INTERVAL,
+    HouseholdSettings,
+    Schedule,
+    SettingsError,
+    Work,
+    load_settings,
+    recent,
+    update_settings,
+)
 from dbr.mail.check import CheckBusy, CheckResult, check_mailbox
 from dbr.mail.vault import (
     IMAP_SECRET,
@@ -62,7 +85,7 @@ from dbr.web.family import (
 )
 from dbr.web.mailbox import GMAIL, HINTS, MailboxForm, parse_mailbox
 from dbr.web.security import Csrf, Guard, PersonIds
-from dbr.web.settings import WebSettings
+from dbr.web.settings import AuthMode, WebSettings
 from dbr.web.status import LINK_STATUSES, REPLY_KINDS, build_status, history_rows, read_evidence
 
 HERE = Path(__file__).parent
@@ -124,6 +147,37 @@ def _mail_store(settings: Settings) -> tuple[SecretStore | None, str | None]:
         return None, "The Azure packages are missing from this install (the azure extra)."
 
 
+SCHEDULE_CHOICES = [
+    (
+        str(Schedule.OFF),
+        "Off",
+        "No cycle and no inbox read runs by itself. The buttons above still work: the "
+        "next check honours a request whatever the schedule.",
+    ),
+    (
+        str(Schedule.WEEKLY),
+        "Weekly",
+        f"A cycle runs at the first check at least "
+        f"{INTERVAL_DAYS[Schedule.WEEKLY]} days (UTC dates) after the last cycle "
+        "started; if no cycle has run yet, the first one starts at the next check. The "
+        "inbox is read once a day.",
+    ),
+    (
+        str(Schedule.MONTHLY),
+        "Monthly",
+        f"A cycle runs at the first check at least "
+        f"{INTERVAL_DAYS[Schedule.MONTHLY]} days (UTC dates) after the last cycle "
+        "started; if no cycle has run yet, the first one starts at the next check. The "
+        "inbox is read once a day.",
+    ),
+]
+WORK_LABELS: dict[str, Work] = {"cycle": "cycle", "inbox": "inbox"}
+
+
+def _when(at: datetime | None) -> str | None:
+    return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if at else None
+
+
 def create_app(
     settings: Settings,
     web: WebSettings | None = None,
@@ -132,15 +186,20 @@ def create_app(
     flows: Path | None = None,
     secret_store: SecretStore | None = None,
     mail_check: MailCheck = check_mailbox,
+    clock: Callable[[], datetime] | None = None,
 ) -> Any:
     """Build the app. ``web`` defaults to ``WebSettings.from_env()``, which refuses to
     start in entra mode without ``DBR_WEB_SECRET``. ``secret_store`` defaults to the
     mail vault named by ``DBR_MAIL_VAULT_URI`` (none without it); ``mail_check`` to the
-    real connection check. Tests pass fakes for both."""
+    real connection check; ``clock`` to the current UTC time. Tests pass fakes."""
     web = web or WebSettings.from_env()
     store_problem: str | None = None
     if secret_store is None:
         secret_store, store_problem = _mail_store(settings)
+    now = clock or (lambda: datetime.now(UTC))
+    # One replica (max_replicas 1), so this lock makes the rate limit's read and write
+    # one step: a double click cannot write two requests.
+    request_lock = asyncio.Lock()
     household_path = settings.household_file or settings.data_dir / "household.yaml"
     backups = settings.data_dir / "backups"
     csrf = Csrf(web)
@@ -553,6 +612,201 @@ def create_app(
             if updated is not None:
                 write(updated)
         return RedirectResponse("/settings/mailbox?saved=1", status_code=303)
+
+    # --- run now and schedule ---------------------------------------------------------
+
+    def read_settings(ctx: Context) -> tuple[HouseholdSettings | None, str | None]:
+        if ctx.household is None:
+            return None, None
+        try:
+            return load_settings(settings.data_dir, ctx.household.id), None
+        except SettingsError as exc:
+            return None, f"The settings file could not be used: {exc}."
+        except OSError as exc:
+            return None, f"The settings file could not be read ({type(exc).__name__})."
+
+    def request_rows(stored: HouseholdSettings | None, at: datetime) -> list[dict[str, Any]]:
+        """Each kind of work's request as the page shows it: when, and whether it waits
+        for the next check or is too old and will be dropped."""
+        rows: list[dict[str, Any]] = []
+        if stored is None:
+            return rows
+        for work in WORK_LABELS.values():
+            state = stored.request(work, at)
+            if state is not None:
+                rows.append({"work": work, "at": _when(stored.requested_at(work)), "state": state})
+        return rows
+
+    def run_rows(stored: HouseholdSettings | None, at: datetime) -> list[dict[str, Any]]:
+        """Each kind of work's last run as the page shows it: when it started and how it
+        ended (finished with an exit code, still running, did not finish, or a start
+        time that is not valid)."""
+        rows: list[dict[str, Any]] = []
+        for work in WORK_LABELS.values():
+            if stored is None:
+                rows.append({"work": work, "state": "never"})
+                continue
+            rows.append(
+                {
+                    "work": work,
+                    "state": stored.run_state(work, at),
+                    "started": _when(stored.started_at(work)),
+                    "finished": _when(stored.finished_at(work)),
+                    "exit": stored.exit_code(work),
+                }
+            )
+        return rows
+
+    def run_page(
+        request: Request,
+        status: int = 200,
+        *,
+        errors: list[str] | None = None,
+        **extra: Any,
+    ) -> Response:
+        ctx = context()
+        stored, problem = read_settings(ctx)
+        at = now()
+        data = {
+            "ctx": ctx,
+            "stored": stored,
+            "settings_problem": problem,
+            "choices": SCHEDULE_CHOICES,
+            "version": stored.owner_version() if stored else "none",
+            "runs": run_rows(stored, at),
+            "timeout_minutes": int(JOB_TIMEOUT.total_seconds() // 60),
+            "requests": request_rows(stored, at),
+            "next_cycle": stored.next_cycle_on(at) if stored else None,
+            "local": web.auth is AuthMode.LOCAL,
+            "check_minutes": int(CHECK_INTERVAL.total_seconds() // 60),
+            "interval_minutes": int(START_INTERVAL.total_seconds() // 60),
+            "request_hours": int(REQUEST_TTL.total_seconds() // 3600),
+            "errors": errors or [],
+            **extra,
+        }
+        return render(request, "run.html", data, status_code=status)
+
+    @app.get("/run", response_class=HTMLResponse)
+    async def run_now(request: Request) -> Response:
+        saved = request.query_params.get("saved") == "1"
+        requested = request.query_params.get("requested")
+        return run_page(request, saved=saved, requested=WORK_LABELS.get(requested or ""))
+
+    @app.post("/run/schedule", response_class=HTMLResponse)
+    async def save_schedule(request: Request) -> Response:
+        posted = await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return RedirectResponse("/run", status_code=303)
+        choice = posted.get("schedule", "")
+        if choice not in {c for c, _, _ in SCHEDULE_CHOICES}:
+            return run_page(request, 400, errors=["schedule: choose off, weekly or monthly"])
+        stored, problem = read_settings(ctx)
+        if stored is None:
+            return run_page(request, 409, errors=[f"{problem} Nothing was saved."])
+        if posted.get("version") != stored.owner_version():
+            return run_page(
+                request,
+                409,
+                errors=["The schedule changed since this page was loaded. Nothing was saved."],
+            )
+        household_id = ctx.household.id
+
+        def change(current: HouseholdSettings) -> HouseholdSettings:
+            # Only the owner's field changes; requests and start times are kept as they are.
+            return current.model_copy(update={"schedule": Schedule(choice)})
+
+        try:
+            await asyncio.to_thread(
+                update_settings, settings.data_dir, household_id, change, now=now()
+            )
+        except SettingsError as exc:
+            return run_page(request, 409, errors=[f"{exc}. Nothing was saved."])
+        except OSError as exc:
+            return run_page(
+                request,
+                500,
+                errors=[
+                    f"The settings file could not be written ({type(exc).__name__}). "
+                    "Nothing was saved."
+                ],
+            )
+        return RedirectResponse("/run?saved=1", status_code=303)
+
+    async def request_work(request: Request, work: Work) -> Response:
+        """Write a request for ``work`` into the settings file: the time, nothing else.
+        The posted form carries the CSRF token only; nothing in it is read. No job is
+        started here: the main job's next check honours the request."""
+        await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return run_page(
+                request, 409, errors=["The household file is needed. Nothing was requested."]
+            )
+        household_id = ctx.household.id
+        field = REQUEST_FIELD[work]
+        async with request_lock:
+            at = now()
+            try:
+                stored = await asyncio.to_thread(load_settings, settings.data_dir, household_id)
+            except (SettingsError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+                return run_page(
+                    request,
+                    409,
+                    errors=[
+                        f"The settings file could not be read ({reason}). Nothing was requested."
+                    ],
+                )
+            last = max(
+                (t for t in (stored.requested_at(work), stored.started_at(work)) if t),
+                default=None,
+            )
+            if recent(last, at):
+                minutes = int(START_INTERVAL.total_seconds() // 60)
+                return run_page(
+                    request,
+                    429,
+                    errors=[
+                        f"A {work} was requested or started less than {minutes} minutes ago "
+                        f"({_when(last)}). Nothing was requested; try again later."
+                    ],
+                )
+            if stored.request(work, at) == "pending":
+                return run_page(
+                    request,
+                    409,
+                    errors=[
+                        f"A {work} was already requested at {_when(stored.requested_at(work))} "
+                        "and is waiting for the next check. Nothing changed."
+                    ],
+                )
+            try:
+                await asyncio.to_thread(
+                    update_settings,
+                    settings.data_dir,
+                    household_id,
+                    lambda s: s.model_copy(update={field: at}),
+                    now=at,
+                )
+            except (SettingsError, OSError) as exc:
+                reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+                return run_page(
+                    request,
+                    500,
+                    errors=[
+                        f"The settings file could not be written ({reason}). Nothing was requested."
+                    ],
+                )
+        return RedirectResponse(f"/run?requested={work}", status_code=303)
+
+    @app.post("/run/cycle", response_class=HTMLResponse)
+    async def request_cycle(request: Request) -> Response:
+        return await request_work(request, "cycle")
+
+    @app.post("/run/inbox", response_class=HTMLResponse)
+    async def request_inbox(request: Request) -> Response:
+        return await request_work(request, "inbox")
 
     @app.get("/brokers", response_class=HTMLResponse)
     async def brokers(request: Request) -> Response:

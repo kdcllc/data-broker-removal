@@ -58,9 +58,25 @@ def test_job_keeps_sending_off():
     assert "DBR_SENDING_ENABLED=false" in (ROOT / "Dockerfile").read_text()
 
 
-def test_job_runs_check_until_the_browser_worker_exists():
-    tfvars = (ROOT / "resources" / "container-apps" / "envs" / "prod.tfvars").read_text()
-    assert re.search(r'job_args\s*=\s*\["check"\]', tfvars)
+def test_the_main_job_checks_every_15_minutes_and_the_inbox_job_stays_manual():
+    tfvars = _code(ROOT / "resources" / "container-apps" / "envs" / "prod.tfvars")
+    assert re.search(r'job_args\s*=\s*\["scheduled"\]', tfvars)
+    # Every 15 minutes; `dbr scheduled` honours the Run page's requests and decides from
+    # the owner's schedule whether anything else runs.
+    assert re.search(r'(?m)^cron_expression\s*=\s*"\*/15 \* \* \* \*"', tfvars)
+    # The check reads the inbox; the inbox job is started only by hand.
+    assert re.search(r"inbox_cron_expression\s*=\s*null", tfvars)
+    variables = (ROOT / "resources" / "container-apps" / "variables.tf").read_text()
+    assert re.search(r'variable "job_args".*?default\s*=\s*\["check"\]', variables, re.S)
+
+
+def test_a_scheduled_cycle_visits_no_broker_site_until_flows_are_added():
+    # The 15-minute check runs `dbr run`'s cycle with the bundled flows, which stay empty
+    # until each broker's flow is verified on its live site, with the owner's yes.
+    flows = yaml.safe_load((ROOT / "src" / "dbr" / "catalog" / "search_flows.yaml").read_text())
+    assert flows == {"flows": []}
+    deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
+    assert "visits no broker site" in deploy
 
 
 def test_image_holds_no_personal_data():
@@ -670,3 +686,55 @@ def test_a_rerun_or_a_run_by_hand_rolls_back(roller):
     )
     assert proc.returncode == 0, proc.stderr
     assert moved == [ROLL_JOB, ROLL_WEB]
+
+
+def test_the_web_identity_has_no_role_on_the_jobs_and_is_given_no_job_ids():
+    """Azure's job start takes an execution-template override, so a right to start a
+    job is a right to run any container as the job's identity. The web UI gets none:
+    its Run page only writes a request into the settings file."""
+    tf = {f.relative_to(ROOT).as_posix(): _code(f) for f in (ROOT / "resources").rglob("*.tf")}
+    for name, code in tf.items():
+        assert "Container Apps Jobs" not in code, name
+        assert "Microsoft.App/jobs" not in code, name
+        for found in re.findall(r'role_definition_name\s*=\s*"([^"]+)"', code):
+            assert found not in {"Contributor", "Owner"}, name
+    web = "\n".join(code for name, code in tf.items() if name.startswith("resources/web/"))
+    assert 'data "azurerm_resources"' not in web
+    assert "caj-" not in web and "cycle_job" not in web and "inbox_job" not in web
+    assert "role_assignments" not in web
+    app = _block((WEB / "main.tf").read_text(), 'module "web_app"')
+    assert "JOB_ID" not in app
+    assert re.search(r'DBR_SENDING_ENABLED\s*=\s*"false"', app)
+    assert "../../modules/role_assignments" not in (WEB / "stack-decision.md").read_text()
+    # The pipeline may not grant a job role either (setup-azure.sh's condition).
+    setup = (ROOT / "scripts" / "setup-azure.sh").read_text()
+    assert "Container Apps Jobs" not in setup
+    # No code calls Azure Resource Manager, and no web module has any way to start a
+    # job: no job-start call, no management SDK, no subprocess or shell (`az`).
+    for f in (ROOT / "src" / "dbr").rglob("*.py"):
+        assert "management.azure.com" not in f.read_text(), f
+    web_modules = sorted((ROOT / "src" / "dbr" / "web").glob("*.py"))
+    assert {f.name for f in web_modules} >= {"app.py", "mailbox.py", "status.py"}
+    job_start = re.compile(
+        r"/start\b|begin_start|\.start\(|JobStart|jobs/|azure\.mgmt|ContainerAppsAPIClient"
+        r"|containerapp|subprocess|os\.system|os\.exec|os\.spawn|create_subprocess"
+        r"|DBR_\w*JOB_ID|^\s*(?:import|from)\s+(?:httpx|requests|aiohttp|urllib\.request)\b",
+        re.M,
+    )
+    for f in web_modules:
+        found = job_start.findall(f.read_text())
+        assert not found, (f.name, found)
+    assert not (ROOT / "src" / "dbr" / "jobs.py").exists()
+
+
+def test_the_run_page_job_timeout_matches_the_jobs():
+    """The Run page shows a start with no recorded end as "did not finish" after
+    JOB_TIMEOUT: the jobs' replica timeout, the module default no stack overrides."""
+    from dbr.household_settings import JOB_TIMEOUT
+
+    variables = (ROOT / "modules" / "container_app_job" / "variables.tf").read_text()
+    block = _block(variables, 'variable "replica_timeout_in_seconds"')
+    default = re.search(r"default\s*=\s*(\d+)", block)
+    assert default and int(default.group(1)) == JOB_TIMEOUT.total_seconds()
+    for f in (ROOT / "resources").rglob("*.tf*"):
+        assert "replica_timeout_in_seconds" not in f.read_text(), f

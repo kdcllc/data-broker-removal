@@ -39,7 +39,7 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 
 | Piece | Choice | State |
 |-------|--------|-------|
-| Owner's web UI (`dbr web`) | FastAPI and Jinja2, server-rendered, plain forms, no JavaScript; a scale-to-zero container app in the job's environment, from its own `web` stack with its own identity (AcrPull and its three Key Vault secrets only), created internal and switched to external only after Container Apps built-in sign-in (Entra ID) is in place, plus the app's own allow-list of owner object IDs; cross-site form posts refused; locally loopback-only with no sign-in, answering only loopback Host names | Built: overview (send gate shown read-only, counts per member), family (add, edit, remove members, never the last one; atomic write, re-checked before writing, with private backups kept up to 30 days), brokers (person by broker status), inbox (counts only), history (evidence log, ids only). It never sends, searches, opens links or changes the gate |
+| Owner's web UI (`dbr web`) | FastAPI and Jinja2, server-rendered, plain forms, no JavaScript; a scale-to-zero container app in the job's environment, from its own `web` stack with its own identity (AcrPull and its three Key Vault secrets only), created internal and switched to external only after Container Apps built-in sign-in (Entra ID) is in place, plus the app's own allow-list of owner object IDs; cross-site form posts refused; locally loopback-only with no sign-in, answering only loopback Host names | Built: overview (send gate shown read-only, counts per member), family (add, edit, remove members, never the last one; atomic write, re-checked before writing, with private backups kept up to 30 days), brokers (person by broker status), inbox (counts only), history (evidence log, ids only), settings (household, mailbox) and Run (schedule; request a cycle or an inbox read, written to the settings file at most once in ten minutes each and honoured by the main job's 15-minute check). It never starts a job, sends, searches, opens links or changes the gate, and its identity holds no role on the jobs |
 
 Per-letter approval (a queue where the owner approves each request before it goes) was
 considered and left out: the owner decided on no manual steps, and the send gate is the
@@ -70,13 +70,15 @@ Each phase goes through the agent-kit `/feature` workflow.
    key vaults, container registry, storage, OpenAI, container apps, monitoring and the
    web UI's), the `dbr` image, hand-started per-stack workflows that wait for the
    owner's approval, and two setup scripts (`scripts/setup-azure.sh`,
-   `scripts/setup-web-auth.sh`; see `DEPLOY.md`). The job runs `dbr check` with no
-   schedule until the browser worker lands. The mailbox is set up on the web UI's
-   Mailbox page, saved to a mail Key Vault the jobs read at run time; until then the
-   jobs send and read nothing. Still to do:
-   broker catalog import (contact channels from each broker's own privacy page or an
-   open dataset), the Playwright browser worker in the job, and the monthly schedule.
-   Sending stays off.
+   `scripts/setup-web-auth.sh`; see `DEPLOY.md`). The job runs `dbr scheduled` every
+   15 minutes and follows the schedule the owner picks on the web UI's Run page (off,
+   the default, weekly or monthly); the page can also request a cycle or an inbox
+   read, which the next check honours even when the schedule is off.
+   With no verified search flows a cycle visits no broker site. The mailbox is set up
+   on the web UI's Mailbox page, saved to a mail Key Vault the jobs read at run time;
+   until then the jobs send and read nothing. Still to do: broker catalog import
+   (contact channels from each broker's own privacy page or an open dataset) and
+   verified search flows (each with the owner's yes). Sending stays off.
 3. **Inbox and repair agents**, re-scans, and the evidence pack for complaints. The
    inbox agent is built (its Azure job reads nothing until the mailbox is saved); the
    repair agent is not.

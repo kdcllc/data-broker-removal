@@ -34,8 +34,8 @@ re-run.
 
 Apply the criteria in `.claude/skills/qa-criteria/SKILL.md`.
 
-- CLI (`dbr check`, `dbr run`, `dbr inbox`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
-- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
+- CLI (`dbr check`, `dbr run`, `dbr inbox`, `dbr scheduled`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
+- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`, `/settings/*`, `/run`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
 
 ## Auto-fail triggers
 
@@ -43,7 +43,7 @@ Apply the criteria in `.claude/skills/qa-criteria/SKILL.md`.
 - Any action reported as sent or submitted while the send gate is off
 - Raw stack traces in CLI output; secrets in any output
 - A web page served without owner sign-in outside loopback
-- A web action that sends, searches, opens a link, changes the send gate, or writes anything but the household file and its backup
+- A web action that starts a job, sends, searches, opens a link, changes the send gate, or writes anything but the household file, the household's settings file and their backups (and the mailbox settings, to the mail Key Vault only)
 
 ## Verdict format
 

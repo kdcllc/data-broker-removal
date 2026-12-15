@@ -73,6 +73,24 @@ is added only after it is captured and verified against that broker's live site.
 then the browser searcher records `no_flow` for that broker. The run summary prints how
 many searches were found, none, blocked, no_flow and error, never names.
 
+`dbr scheduled` is the check the Azure main job runs every 15 minutes. It reads the
+household's settings file (`<data dir>/settings/<household id>.yaml`, set on the web
+UI's **Run** page) and, in this order: reads the inbox (when a mailbox is configured)
+if the Run page asked for it, or once a UTC day while the schedule is weekly or
+monthly; then runs the same cycle as `dbr run` if the Run page asked for one or the
+schedule is due. A request is honoured whatever the schedule, even `off` (the
+default), because the owner asked for it; with `off` and no request it does nothing. It
+records the start times and clears the honoured requests before running anything (if
+that write fails, nothing runs), and drops a request older than two hours with a
+one-line note. It takes `dbr run`'s options, with `--searcher browser` as the default,
+and `--mailbox-dir` like `dbr inbox`:
+
+```bash
+uv run dbr scheduled --household examples/household.example.yaml \
+  --catalog tests/fixtures/search_catalog.yaml --searcher fixtures \
+  --fixtures tests/fixtures/search --mailbox-dir tests/fixtures/mail
+```
+
 Optional Azure OpenAI for the match agent (signs in with your Azure identity, no key):
 
 ```bash
@@ -192,11 +210,34 @@ directory and household file as the job:
   password. A blank password keeps the stored one only while the servers and address
   stay as saved. With no mail vault (on your own
   computer) it lists the variables to set instead.
+- **Run**: the schedule and two buttons. The main job runs `dbr scheduled` every 15
+  minutes. **Off** (the default): nothing runs by itself. **Weekly**: read the inbox
+  once a UTC day, and run a cycle at the first check at least 7 days (UTC dates) after
+  the last cycle started. **Monthly**: the same with 30 days. **Start a cycle** and
+  **Read the inbox** only write a request time into the settings file
+  (`run_requested_at`, `inbox_requested_at`), at most once in 10 minutes each; the
+  page says "Starts within 15 minutes" and shows a waiting request as "requested at
+  ..., waiting for the next check". The next check honours it whatever the schedule,
+  `off` included, and drops it if it has waited more than two hours. The page starts
+  no job and holds no Azure role on the jobs, and nothing typed on it is stored or
+  reaches a job. Locally the buttons work the same, and `uv run dbr scheduled`
+  honours the request. The page shows the last runs (started, and finished with an exit
+  code, still running, or did not finish), the next scheduled cycle and the send gate
+  (read-only). With weekly or monthly and no cycle run yet, the first one starts at the
+  next check. The settings file is written atomically with a
+  backup and holds no personal data.
 
-The UI never sends, searches a broker, opens a link or changes the send gate. URLs use
-opaque ids, never names; every form is CSRF-protected; pages carry a strict
-Content-Security-Policy and `Cache-Control: no-store`; nothing personal is logged. A
-failed mail check shows the side and the error's type only, never the server's text.
+While the bundled search flows are empty (`src/dbr/catalog/search_flows.yaml`), a
+cycle, scheduled or started from the page, visits no broker site: each broker is
+recorded as `no_flow`. Flows are added only after each is verified against the
+broker's live site, with the owner's yes.
+
+The UI never starts a job, sends, searches a broker, opens a link or changes the send
+gate. Its only way to ask for work is the Run page's two buttons, which write a request
+for the main job's next check. URLs use opaque ids, never names; every form is
+CSRF-protected; pages carry a strict Content-Security-Policy and
+`Cache-Control: no-store`; nothing personal is logged. A failed mail check shows the
+side and the error's type only, never the server's text.
 
 On your own computer, with no sign-in, bound to loopback only:
 
@@ -209,8 +250,9 @@ uv run dbr web --local          # http://127.0.0.1:8000
 only requests addressed to 127.0.0.1, localhost or [::1] (so a look-alike host name
 cannot reach it from another web page) and refuses form posts from other sites. Removing
 the last family member is refused: a household needs at least one. Previous versions of
-the household file are kept in `<data dir>/backups/` (private to you) for up to 30
-days, at most the newest 20.
+the household file are kept in `<data dir>/backups/` for up to 30 days, at most the
+newest 20. On your own computer the backups directory is owner-only (mode 0700); on the
+Azure Files share file modes protect nothing (see `resources/storage/stack-decision.md`).
 
 On Azure it runs as a scale-to-zero container app behind Entra ID sign-in, for the
 signed-in owner only (`DBR_WEB_ALLOWED_PRINCIPAL_IDS`), from its own Terraform stack
@@ -229,7 +271,7 @@ outside Azure Container Apps. Setup: see the "Web UI" section of
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
-| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings |
+| Web UI (`dbr web`) | Built; owner-only behind Entra sign-in, read-only send gate; household and mailbox settings; schedule and run requests |
 | Sending requests | Off until the owner says yes |
 
 ## Safety

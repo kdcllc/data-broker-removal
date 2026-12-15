@@ -16,6 +16,7 @@
     <a href="/brokers" {% if nav == "/brokers" %}aria-current="page"{% endif %}>Brokers</a>
     <a href="/inbox" {% if nav == "/inbox" %}aria-current="page"{% endif %}>Inbox</a>
     <a href="/history" {% if nav == "/history" %}aria-current="page"{% endif %}>History</a>
+    <a href="/run" {% if nav.startswith("/run") %}aria-current="page"{% endif %}>Run</a>
     <a href="/settings/household" {% if nav.startswith("/settings") %}aria-current="page"{% endif %}>Settings</a>
   </nav>
   <span class="who">

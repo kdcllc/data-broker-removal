@@ -675,6 +675,15 @@ def test_unexpected_errors_show_a_plain_page_and_log_the_type_only(data_dir, cap
     assert r.headers["content-security-policy"] == CSP
 
 
+# The Run page: the schedule form and the two buttons that only write a request into the
+# settings file (tested in test_web_run.py: a time, nothing typed; no job is started).
+RUN_ROUTES = {
+    ("/run", "GET"),
+    ("/run/schedule", "POST"),
+    ("/run/cycle", "POST"),
+    ("/run/inbox", "POST"),
+}
+
 EXPECTED_ROUTES = {
     ("/", "GET"),
     ("/family", "GET"),
@@ -691,6 +700,7 @@ EXPECTED_ROUTES = {
     ("/settings/household", "POST"),
     ("/settings/mailbox", "GET"),
     ("/settings/mailbox", "POST"),
+    *RUN_ROUTES,
 }
 
 
@@ -704,9 +714,9 @@ def test_the_ui_has_no_route_that_sends_searches_or_changes_the_gate(data_dir):
         for method in route.methods - {"HEAD"}:
             routes.add((route.path, method))
     assert routes == EXPECTED_ROUTES
-    for path, _ in routes:
+    for path, method in routes:
         for word in ("send", "search", "scan", "gate", "run", "open", "link", "approve"):
-            assert word not in path
+            assert word not in path or (path, method) in RUN_ROUTES
 
 
 FORBIDDEN_IMPORTS = (
@@ -723,6 +733,8 @@ FORBIDDEN_IMPORTS = (
     "httpx",
     "playwright",
     "socket",
+    "dbr.jobs",  # the web UI starts no job: it only writes a request
+    "azure.mgmt",
 )
 
 

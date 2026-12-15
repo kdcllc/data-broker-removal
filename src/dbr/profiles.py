@@ -86,22 +86,43 @@ def _write_atomic(path: Path, text: str, prefix: str) -> None:
         raise
 
 
-def _backup_time(path: Path) -> datetime:
+def _backup_time(path: Path, prefix: str = "household-") -> datetime:
     """When a backup was taken: from its name, else from the file's modification time."""
-    stamp = path.stem.removeprefix("household-")
+    stamp = path.stem.removeprefix(prefix)
     try:
         return datetime.strptime(stamp, BACKUP_STAMP).replace(tzinfo=UTC)
     except ValueError:
         return datetime.fromtimestamp(path.stat().st_mtime, UTC)
 
 
-def _prune_backups(backup_dir: Path, now: datetime) -> None:
-    backups = sorted(backup_dir.glob("household-*.yaml"))
+def _prune_backups(backup_dir: Path, now: datetime, prefix: str = "household-") -> None:
+    backups = sorted(backup_dir.glob(f"{prefix}*.yaml"))
     for old in backups[:-MAX_BACKUPS]:
         old.unlink(missing_ok=True)
     for kept in backups[-MAX_BACKUPS:]:
-        if now - _backup_time(kept) > MAX_BACKUP_AGE:
+        if now - _backup_time(kept, prefix) > MAX_BACKUP_AGE:
             kept.unlink(missing_ok=True)
+
+
+def write_with_backup(
+    path: Path, text: str, backup_dir: Path, prefix: str, now: datetime
+) -> Path | None:
+    """Write ``text`` to ``path`` atomically, first copying the previous file, if any, to
+    ``backup_dir/<prefix><stamp>.yaml``. The directory is made mode 0700 and the files
+    0600, which keeps them owner-only on a local disk; on the Azure Files share (SMB) the
+    mount decides every file's mode and these calls protect nothing. Backups with the same
+    prefix older than ``MAX_BACKUP_AGE`` are deleted and at most the newest
+    ``MAX_BACKUPS`` are kept. Returns the backup's path."""
+    backup: Path | None = None
+    if path.exists():
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(backup_dir, 0o700)
+        backup = backup_dir / f"{prefix}{now.strftime(BACKUP_STAMP)}.yaml"
+        _write_atomic(backup, path.read_text(encoding="utf-8"), ".backup-")
+        _prune_backups(backup_dir, now, prefix)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, text, f".{prefix}")
+    return backup
 
 
 def save_household(
@@ -118,14 +139,4 @@ def save_household(
     checked = validate_household(yaml.safe_load(text))
     if not checked.members:
         raise ProfileError("a household needs at least one member")
-    now = now or datetime.now(UTC)
-    backup: Path | None = None
-    if path.exists():
-        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(backup_dir, 0o700)
-        backup = backup_dir / f"household-{now.strftime(BACKUP_STAMP)}.yaml"
-        _write_atomic(backup, path.read_text(encoding="utf-8"), ".backup-")
-        _prune_backups(backup_dir, now)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _write_atomic(path, text, ".household-")
-    return backup
+    return write_with_backup(path, text, backup_dir, "household-", now or datetime.now(UTC))

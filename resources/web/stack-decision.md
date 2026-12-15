@@ -63,6 +63,15 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   ID), and the Mailbox page saves the mailbox settings there with
   `ManagedIdentityCredential`, after a connection check that logs in and leaves. No
   mail value passes through Terraform.
+- **Run page: requests, not starts.** The app starts no job and holds no Azure
+  management role on either job (no Container Apps Jobs Operator, Contributor or any
+  other). Azure's job start operation takes an execution-template override, so any
+  identity allowed to start a job could run any container under the job's identity,
+  which reads the mail vault and the data share; the web UI's identity is kept out of
+  that. The Run page's two buttons only write `run_requested_at` or
+  `inbox_requested_at` into the household's settings file on the share, and the cycle
+  job's `dbr scheduled`, every 15 minutes, honours them (see the container-apps stack
+  and `docs/DEPLOY.md`). The app gets no job IDs and needs no apply when a job changes.
 - **Secrets.** `DBR_WEB_SECRET`, `DBR_WEB_ALLOWED_PRINCIPAL_IDS` and the sign-in client
   secret are Container Apps secrets that reference version-less Key Vault secrets
   (`dbr-web-secret`, `dbr-web-allowed-principal-ids`, `dbr-web-auth-client-secret`).

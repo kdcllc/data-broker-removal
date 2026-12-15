@@ -3,9 +3,11 @@
 The agent runs as one Azure Container Apps job, with the owner's web UI as a
 scale-to-zero container app beside it. Terraform builds them from nine domain
 stacks under `resources/`, each with its own state file and workflow. Sending stays
-off: the job's `DBR_SENDING_ENABLED` is fixed to `false`, and it runs `dbr check`
-(reads your household file and the catalog, contacts no broker) until the browser
-worker can search broker sites.
+off: the job's `DBR_SENDING_ENABLED` is fixed to `false`. The job runs `dbr scheduled`
+every 15 minutes: it honours the requests you make on the web UI's **Run** page and
+follows the schedule you pick there, which is off until you choose weekly or monthly
+(see [Schedule and run now](#schedule-and-run-now)).
+While the bundled search flows are empty, a scheduled cycle visits no broker site.
 
 Everything below runs in **your** Azure subscription and GitHub repository settings.
 No subscription, tenant or client ID is ever committed; they live in GitHub secrets.
@@ -20,7 +22,7 @@ No subscription, tenant or client ID is ever committed; they live in GitHub secr
 | `container-registry` | `rg-kdcllc-dbr-acr-prod` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
 | `storage` | `rg-kdcllc-dbr-st-prod` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
 | `openai` | `rg-kdcllc-dbr-oai-prod` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
-| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual, no schedule; it reads only the IMAP settings) |
+| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job (`dbr scheduled`, every 15 minutes) and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual; it reads only the IMAP settings) |
 | `monitoring` | `rg-kdcllc-dbr-mon-prod` | An email action group, an alert on failed job runs, and a monthly cost budget (default $25) for the app's resource groups |
 | `web` | `rg-kdcllc-dbr-web-prod` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment (see [Web UI](#web-ui)) |
 
@@ -227,7 +229,9 @@ app password is used on both sides, so the IMAP document holds the very password
 sends mail anyway. The split keeps the inbox code from handling the SMTP settings; it
 is not a security boundary.
 
-Start the inbox job by hand when you want the replies read:
+The main job's check (`dbr scheduled`) reads the inbox once a UTC day while the
+schedule is weekly or monthly. To have it read now, press **Read the inbox** on the
+web UI's **Run** page (it starts within 15 minutes), or start the inbox job by hand:
 
 ```bash
 az containerapp job start --name caj-kdcllc-dbr-inbox-prod \
@@ -314,22 +318,110 @@ The job gets `AZURE_OPENAI_ENDPOINT` and the deployment name from the `openai` s
 Broker replies the rules cannot place (subject and up to 4,000 characters of text) are
 sent to the owner's Azure OpenAI deployment for classification.
 
-## Run the check
+## Schedule and run now
+
+The main job `caj-kdcllc-dbr-prod` runs `dbr scheduled` every 15 minutes
+(`cron_expression = "*/15 * * * *"` in `resources/container-apps/envs/prod.tfvars`).
+Each check reads the household's settings file on the data share,
+`/data/state/settings/<household id>.yaml`, which the web UI's **Run** page writes, so
+neither the schedule nor a request needs a Terraform change. Each check, in this order:
+
+1. drops a request that has waited more than two hours, or one dated more than five
+   minutes ahead of the job's clock (not valid), with a one-line note;
+2. reads the inbox, when the Run page asked for it, or when the schedule is weekly or
+   monthly and today's (UTC) read has not started yet; skipped, with a note, when no
+   mailbox is configured;
+3. runs a cycle, when the Run page asked for one, or when the schedule is due.
+
+The schedule:
+
+- **Off** (the default, and while no settings file exists): nothing runs by itself.
+- **Weekly**: the inbox is read once a UTC day, and a cycle runs at the first check at
+  least 7 days (UTC dates) after the last cycle started.
+- **Monthly**: the same with 30 days (a fixed count, not a calendar month).
+
+**A request is honoured even when the schedule is off**: you asked for it explicitly
+by pressing the button, so "off" means only that nothing runs by itself.
+
+The page's **Start a cycle** and **Read the inbox** only write a request time
+(`run_requested_at`, `inbox_requested_at`) into the settings file, at most once in 10
+minutes each and never over a request that is still waiting. The page says "Starts
+within 15 minutes" and shows a waiting request as "requested at ..., waiting for the
+next check". Before running anything, the check claims its work: it records the start
+times and clears the requests it honours in one write, holding a lock file next to the
+settings file (`<household id>.yaml.lock`, created exclusively, so it works on the SMB
+share where `flock` does not; a lock older than 60 seconds is taken over as left by a
+killed run). Work whose start time or request changed since the check's first read was
+claimed by another check and is dropped, so two overlapping checks never run the same
+cycle. If that write fails, nothing runs, so it can never fall into repeating work
+every 15 minutes. After each step the check records when it ended and its exit code,
+also when the step failed; an inbox step that raises is reported by its error's class
+name and the cycle still runs. The Run page shows "finished at ..., exit code ...", or
+"did not finish" when no end was recorded within the job's one-hour timeout. Only one
+inbox read runs at a time per household (`/data/state/inbox/<household id>.lock`): a
+`dbr inbox` started while another read holds it says so in one line and exits 0.
+
+**The web UI starts no job and holds no Azure role on the jobs.** Azure's job start
+accepts an execution-template override, so any identity allowed to start a job could
+run any container as the job's identity, which reads the mail vault and the data
+share. The web UI's identity is kept out of that: a compromise of the web app gets the
+web app's own rights (the settings file, the household file, the mailbox settings) and
+no more. Nothing typed on the page is stored or reaches a job.
+
+**A scheduled cycle visits no broker site** while the bundled search flows
+(`src/dbr/catalog/search_flows.yaml`) are empty: every broker is recorded as
+`no_flow`. A flow is added only after it is captured and verified against that
+broker's live site, and only with your yes. Sending stays off either way.
+
+**Cost (an estimate).** A check every 15 minutes is about 96 job runs a day, roughly
+2,900 a month. Most find nothing to do and exit within seconds (start-up of the image
+included, well under a minute). At the job's 0.5 vCPU and 1 GiB, about 30 seconds a
+run comes to some 45,000 vCPU-seconds and 90,000 GiB-seconds a month for a household
+this size, within the Container Apps consumption plan's free monthly grant (180,000
+vCPU-seconds and 360,000 GiB-seconds per subscription at the time of writing, shared
+with the web UI and anything else in the subscription), leaving the cycles themselves
+the main cost. Check your own usage in Cost Management; the monitoring
+stack's budget alert still applies.
+
+To start the main job by hand instead (it then runs only what is due or requested):
 
 ```bash
 az containerapp job start --name caj-kdcllc-dbr-prod \
   --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
 ```
 
-The job's log shows ids and counts only, for example
-`household my-family: 4 members, 3 may act` and `sending: off`.
+The job's log shows ids, dates and counts only, for example
+`household my-family · schedule weekly`, `inbox: not due (already read today)`,
+`cycle: not due; next on or after 2026-12-22` and `sending: off`. To run only
+`dbr check` once, start the job with `--args check` and the image, container name, CPU
+and memory as in [Alerts and budget](#alerts-and-budget).
+
+### On an existing deployment: adding the schedule and run requests
+
+Run these once, in this order, after this change is merged:
+
+1. **Image**, if the merge did not already start one, so the app and both jobs run this
+   commit's code (`dbr scheduled` and the Run page).
+2. **Terraform Container Apps**: switches the main job to `dbr scheduled` on a
+   15-minute cron. Changing a job's trigger from manual to scheduled makes Terraform
+   **replace** `caj-kdcllc-dbr-prod` (the plan shows it); the new job starts on
+   `dbr:latest`.
+3. **Terraform Web**: only a comment changed in that stack; apply it if you want state
+   and code to match. It grants nothing on the jobs.
+4. Open the Run page and pick a schedule (it is off until you do), or press a button
+   and watch the request clear within 15 minutes.
+
+`scripts/setup-azure.sh` does not need to be run again for this change.
 
 ## Web UI
 
 `ca-kdcllc-dbr-web-prod` serves `dbr web` from the same image, next to the job: the
-overview, family, brokers, inbox, history and settings pages (see the README). It never sends,
-searches, opens links or changes the send gate (`DBR_SENDING_ENABLED` is `false` here
-too, and the page only shows it). It scales to zero: when nobody has looked for a while
+overview, family, brokers, inbox, history, settings and run pages (see the README). It
+never starts a job, sends, searches, opens links or changes the send gate
+(`DBR_SENDING_ENABLED` is `false` here too, and the page only shows it); its Run page
+only writes requests for the main job's next check (see
+[Schedule and run now](#schedule-and-run-now)). It scales to zero: when nobody has
+looked for a while
 no replica runs and nothing is billed, and the first page after that takes a few
 seconds to start.
 
@@ -365,7 +457,8 @@ internet without sign-in.
 The app has its own identity, `id-kdcllc-dbr-web-prod`, with only AcrPull on the
 registry, Key Vault Secrets User on each of its three secrets (scoped to the secret,
 not the vault) and Key Vault Secrets Officer on the mail vault, where the Mailbox page
-saves the mailbox settings. It shares nothing with the job's identity.
+saves the mailbox settings. It holds no role on either job and shares nothing with the
+job's identity.
 
 ### One-time setup (yours: it is account security)
 

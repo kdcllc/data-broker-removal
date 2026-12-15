@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}Run{% endblock %}
+{% block content %}
+<h1>Run</h1>
+{% if saved %}<p class="ok">Saved. The next check follows the new schedule.</p>{% endif %}
+{% if requested == "cycle" %}<p class="ok">A cycle was requested. It starts within {{ check_minutes }} minutes, at the main job's next check; the Overview shows the results when it ends.</p>{% endif %}
+{% if requested == "inbox" %}<p class="ok">An inbox read was requested. It starts within {{ check_minutes }} minutes, at the main job's next check; the Inbox page shows what it read when it ends.</p>{% endif %}
+{% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
+{% if errors %}
+<div class="errors" role="alert"><p>Not done:</p>
+<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+
+{% if sending_enabled %}
+<section class="gate on"><h2>Sending is ON</h2>
+<p>A cycle may send removal requests. Only the owner changes this, outside this page.</p></section>
+{% else %}
+<section class="gate off"><h2>Sending is off</h2>
+<p>A cycle writes requests and holds them; nothing is sent. This page cannot change that.</p></section>
+{% endif %}
+{% if not ctx.flows %}
+<p class="small">No broker has a search flow yet, so a cycle visits no broker site: every
+broker is recorded as "no flow". Flows are added only after each is checked against the
+broker's own site, and only with your yes.</p>
+{% endif %}
+
+{% if ctx.household %}
+<dl class="facts">
+  {% for r in runs %}
+  <dt>{{ "Last cycle" if r.work == "cycle" else "Last inbox read" }}</dt>
+  <dd>{% if r.state == "never" %}never{% elif r.state == "invalid" %}started at {{ r.started }}: not valid (ahead of this clock), ignored{% else %}started at {{ r.started }}; {% if r.state == "finished" %}finished at {{ r.finished }}, exit code {{ r.exit }}{% elif r.state == "running" %}not finished yet{% else %}did not finish (no end recorded within {{ timeout_minutes }} minutes){% endif %}{% endif %}</dd>
+  {% endfor %}
+  <dt>Next scheduled cycle</dt><dd>{% if stored and stored.schedule != "off" %}{% if next_cycle %}at the first check on or after {{ next_cycle.isoformat() }} (UTC){% else %}at the next check{% endif %}{% else %}none (schedule off){% endif %}</dd>
+</dl>
+
+<h2>Start now</h2>
+{% if requests %}
+<ul class="requests">
+{% for r in requests %}
+  {% if r.state == "pending" %}
+  <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}, waiting for the next check.</li>
+  {% elif r.state == "invalid" %}
+  <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}: not valid (ahead of this clock); the next check drops it.</li>
+  {% else %}
+  <li>{{ "Cycle" if r.work == "cycle" else "Inbox read" }}: requested at {{ r.at }}, more than {{ request_hours }} hours ago; the next check drops it.</li>
+  {% endif %}
+{% endfor %}
+</ul>
+{% endif %}
+<form method="post" action="/run/cycle" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Start a cycle</button>
+</form>
+<form method="post" action="/run/inbox" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <button type="submit">Read the inbox</button>
+</form>
+<p><strong>Starts within {{ check_minutes }} minutes.</strong></p>
+<p class="small">Each button only records a request in this household's settings file, at
+most once in {{ interval_minutes }} minutes. The main job checks that file every
+{{ check_minutes }} minutes and honours a request whatever the schedule, even when it is
+off; a request still waiting after {{ request_hours }} hours is dropped. This page starts
+no job itself, and nothing you type here reaches a job.</p>
+{% if local %}
+<p class="notice">On this computer nothing checks for requests by itself: run
+<code>uv run dbr scheduled</code> to honour them.</p>
+{% endif %}
+
+<h2>Schedule</h2>
+<p class="small">The main job runs a check every {{ check_minutes }} minutes. The schedule
+decides whether a check reads the inbox (once a day) or runs a cycle by itself.</p>
+{% if stored %}
+<form method="post" action="/run/schedule">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <fieldset>
+    <legend>How often a cycle runs</legend>
+    {% for value, label, meaning in choices %}
+    <label class="choice"><input type="radio" name="schedule" value="{{ value }}" {% if stored.schedule == value %}checked{% endif %}>
+      {{ label }} <span class="small">({{ meaning }})</span></label>
+    {% endfor %}
+  </fieldset>
+  <p><button type="submit">Save schedule</button></p>
+</form>
+{% endif %}
+{% endif %}
+{% endblock %}

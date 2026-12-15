@@ -46,12 +46,18 @@ built-in sign-in is in place. See `docs/DEPLOY.md`.
 - **No live network calls in tests.** Use the fixture searcher, recording transport and a
   canned MAF chat client.
 - **No manual steps in the workflow.** Unsure matches are rechecked next cycle, not asked.
-- **The web UI never sends, searches, opens links or changes the send gate;** it is
-  owner-only behind Entra sign-in, or loopback-only locally (`dbr web --local`). It
-  writes only the household file (atomically, with a backup in the data directory) and
-  the mailbox settings, to the mail Key Vault only, after a check that logs in and
-  leaves. A mail password is never shown back, logged, written to disk or put in
-  Terraform; Terraform never creates a Key Vault secret.
+- **The web UI never starts jobs, sends, searches, opens links or changes the send
+  gate;** it is owner-only behind Entra sign-in, or loopback-only locally
+  (`dbr web --local`). It writes only the household file, the household's settings file
+  (`<data dir>/settings/<household id>.yaml`: the schedule, the Run page's requests and
+  run times), each atomically with a backup in the data directory, and the mailbox
+  settings, to the mail Key Vault only, after a check that logs in and leaves. Its Run
+  page's two buttons only write a request time (`run_requested_at`,
+  `inbox_requested_at`; nothing typed), at most once in ten minutes each; the main
+  job's `dbr scheduled`, every 15 minutes, honours it. The web identity holds no Azure
+  role on the jobs: starting a job allows a template override that would run any
+  container as the job's identity. A mail password is never shown back, logged,
+  written to disk or put in Terraform; Terraform never creates a Key Vault secret.
 - **No unverified broker flows.** No real broker flow is added without being captured and
   verified against that broker's live site; no CAPTCHA solving, one page per person per
   broker per cycle.
