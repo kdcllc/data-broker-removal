@@ -393,10 +393,43 @@ def test_inbox_job_exists_only_with_the_flag_and_gets_only_the_imap_secrets():
     assert re.search(r"secret_env\s*=\s*local\.imap_secret_env\b", inbox)
     assert "smtp" not in inbox.lower()
     imap = _block(main, "imap_secret_env = {")
-    assert "SMTP" not in imap and "IMAP_PASSWORD" in imap
+    assert "SMTP" not in imap and '"PASSWORD"' in imap
     cycle = _block(main, 'module "cycle_job"')
     assert "imap" not in cycle.lower()  # the cycle job never reads the mailbox secrets
     assert "local.smtp_secrets" in cycle
+
+
+def _secret_names(main: str, local: str, prefix: str) -> set[str]:
+    """Secret names a for-expression local builds: the settings list, lower-cased."""
+    body = _block(main, f"{local} = {{")
+    settings = re.search(r"for setting in \[([^\]]*)\]", body)
+    assert settings, local
+    assert f'"DBR_{prefix.upper()}_${{setting}}"' in body
+    assert f'"dbr-{prefix}-${{lower(replace(setting, "_", "-"))}}"' in body
+    return {
+        f"dbr-{prefix}-{name.strip().strip(chr(34)).lower().replace('_', '-')}"
+        for name in settings.group(1).split(",")
+    }
+
+
+def test_mail_secret_names_are_the_seven_documented_ones():
+    main = (CONTAINER_APPS / "main.tf").read_text()
+    built = _secret_names(main, "smtp_secret_env", "smtp") | _secret_names(
+        main, "imap_secret_env", "imap"
+    )
+    documented = {
+        "dbr-smtp-host",
+        "dbr-smtp-username",
+        "dbr-smtp-password",
+        "dbr-imap-host",
+        "dbr-imap-username",
+        "dbr-imap-password",
+        "dbr-imap-authserv-id",
+    }
+    assert built == documented
+    deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
+    for name in documented:
+        assert f"`{name}`" in deploy or name in deploy, name
 
 
 def test_workflows_pass_the_ready_flags_from_github_variables():

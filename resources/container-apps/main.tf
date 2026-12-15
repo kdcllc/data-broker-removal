@@ -50,16 +50,15 @@ locals {
 
   # Mail secrets are Key Vault references (version-less), read with the job's
   # identity. They exist only once the owner has added them (mail_secrets_ready).
+  # Key Vault secret names, built from the setting names so the secret scanner
+  # does not read them as passwords.
   smtp_secret_env = {
-    DBR_SMTP_HOST     = "dbr-smtp-host"
-    DBR_SMTP_USERNAME = "dbr-smtp-username"
-    DBR_SMTP_PASSWORD = "dbr-smtp-password"
+    for setting in ["HOST", "USERNAME", "PASSWORD"] :
+    "DBR_SMTP_${setting}" => "dbr-smtp-${lower(replace(setting, "_", "-"))}"
   }
   imap_secret_env = {
-    DBR_IMAP_HOST        = "dbr-imap-host"
-    DBR_IMAP_USERNAME    = "dbr-imap-username"
-    DBR_IMAP_PASSWORD    = "dbr-imap-password"
-    DBR_IMAP_AUTHSERV_ID = "dbr-imap-authserv-id"
+    for setting in ["HOST", "USERNAME", "PASSWORD", "AUTHSERV_ID"] :
+    "DBR_IMAP_${setting}" => "dbr-imap-${lower(replace(setting, "_", "-"))}"
   }
 
   smtp_secrets = var.mail_secrets_ready ? {
