@@ -63,7 +63,7 @@ addopts = "-q"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["_kit", "_loop", "_memory", ".claude"]
+extend-exclude = ["_kit", "_loop", "_memory", ".agents", ".claude"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S", "SIM"]

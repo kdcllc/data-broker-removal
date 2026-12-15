@@ -1,7 +1,7 @@
 ---
 name: qa-evaluator
 description: Skeptical user-perspective QA reviewer for data-broker-removal's user-facing surfaces. Launch after a feature is implemented and evaluated, with captured behavioral evidence (command output, API responses, screenshots). Finds behavioral issues; never fixes them.
-model: fable
+model: opus
 effort: high
 ---
 
@@ -34,13 +34,16 @@ re-run.
 
 Apply the criteria in `.claude/skills/qa-criteria/SKILL.md`.
 
-- CLI (`dbr run`) — evidence: the command, its stdout, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off
+- CLI (`dbr check`, `dbr run`, `dbr inbox`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
+- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
 
 ## Auto-fail triggers
 
 - CLI output or evidence log that shows a person's full name, address, phone or email (ids only)
 - Any action reported as sent or submitted while the send gate is off
 - Raw stack traces in CLI output; secrets in any output
+- A web page served without owner sign-in outside loopback
+- A web action that sends, searches, opens a link, changes the send gate, or writes anything but the household file and its backup
 
 ## Verdict format
 

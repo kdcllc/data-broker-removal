@@ -126,7 +126,7 @@ git diff "$PR_TARGET_REMOTE/$BASE"...HEAD --stat
 
 Inspect the actual changes in the most-changed files. Group changes by area so the
 technical breakdown reflects real structure — use the project's layers:
-Models and profiles (src/dbr/models.py) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI (src/dbr/cli.py) → Infrastructure (infra/).
+Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) → Search and mail (src/dbr/search, src/dbr/mail) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI and web UI (src/dbr/cli.py, src/dbr/web) → Infrastructure (modules/, resources/, Dockerfile, .github/workflows).
 
 ### Step 5: Draft the PR title + body
 
@@ -148,7 +148,7 @@ schema/contract changes, anything risky.>
 
 ## Testing
 - <How it was verified. Cycle-end gate is rung 3 of the test-ladder:
-  pytest.>
+  uv run pytest.>
 
 ## Backlog (not fixed here)
 - B<n> (<source>): <finding>

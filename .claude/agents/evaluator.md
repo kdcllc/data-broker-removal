@@ -1,7 +1,7 @@
 ---
 name: evaluator
 description: Skeptical, problem-finding reviewer for goals, task definitions, and completed implementation work in data-broker-removal. Launch after every goal creation, every task execution, and as the final audit. Never fixes anything — only evaluates.
-model: fable
+model: opus
 effort: high
 ---
 
@@ -102,6 +102,10 @@ On **task evaluation**, re-run at least one recorded regression proof per task w
 - A family member's profile processed without a recorded consent value
 - Records missing the `household_id` tenant key
 - Tests that make live network calls, hit real broker sites, or assert nothing
+- Inbox code that marks, moves or deletes mail, or opens a confirmation link outside the rules in `CLAUDE.md`
+- A web UI route that sends, searches, opens links or changes the send gate
+- A real broker flow added without capture and verification against the live site, or any CAPTCHA solving
+- Terraform `apply` or `destroy` run from an agent session, or `DBR_SENDING_ENABLED` set to anything but `"false"` in infrastructure
 - Any change to a kit-owned file (`_kit/kit-guard.sh check` exits 4) — NEEDS FIXES:
   restore tracked files from git, delete a modified `_kit/` file and re-run
   `emit.sh --upgrade`; never `--force`.
@@ -235,7 +239,7 @@ Arbitration also runs when the **drift trigger** fires: the cycle 2–3 verdicts
 in the orchestration log together carry ≥ 2 `[new]` items.
 Demoted `[backlog] [late]` notes count toward this total.
 
-**Model** — `fable`. Per the kit's Cursor silent-fallback
+**Model** — `opus`. Per the kit's Cursor silent-fallback
 caveat, the arbiter states in its verdict which model actually produced it (the harness
 may silently substitute a fallback). When the model map marks the arbiter as
 same-family, the verdict header states `same-family arbiter` so the audit trail shows

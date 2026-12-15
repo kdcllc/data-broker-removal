@@ -19,13 +19,13 @@ test is a failed task.
 - **Assert outcomes.** A test must fail if the behavior regresses. Asserting "no
   exception was raised" or mocking the unit under test itself are auto-fails.
 - **Mock all external services.** No test may hit the network or a live service.
-Mock at the protocols: `SiteSearcher` (use `FixtureSearcher` with JSON under `tests/fixtures/`), `EmailTransport` (use `RecordingTransport`), and the MAF chat client (subclass `agent_framework.BaseChatClient` returning canned JSON). Write data only to `tmp_path`. Never call real broker sites, Azure, or a mailbox from tests, and never use real people's details.
+Mock at the protocols: `SiteSearcher` (use `FixtureSearcher` with JSON under `tests/fixtures/search/`), `PageFetcher` (use `SavedPageFetcher` with `tests/fixtures/pages/`), `EmailTransport` (use `RecordingTransport`), `MailboxReader` (use `DirectoryMailbox` with `tests/fixtures/mail/`), `LinkTransport` (a recording fake), and the MAF chat client (subclass `agent_framework.BaseChatClient` returning canned JSON). Test the web UI with FastAPI's `TestClient`. Write data only to `tmp_path`. Never call real broker sites, Azure, or a mailbox from tests, and never use real people's details.
 - **Follow the project's test conventions.** Read existing tests first and match their
   structure, naming, and fixture usage. Test framework(s): pytest with pytest-asyncio.
 - **Use the file-read tool.** Where your harness has a file-read tool, read files with it rather than `cat`/`head`/`sed` through the shell (running a criterion's or test's command is still fine); at least one harness loads path-scoped rules only on file-read tool reads.
 - **Rules before placement.** Before creating or moving a file, read every path-scoped rule file in "Files to Read" whose globs match it; if no listed rule covers an area where you create files, say so in your report.
 - **Run what you write.** Climb rungs 1–2 of the `test-ladder` skill only
-  (`pytest tests/test_<name>.py`-style runs); rung 3 (full suites) runs at cycle end,
+  (`uv run pytest tests/test_<name>.py`-style runs); rung 3 (full suites) runs at cycle end,
   not here. Every test you deliver must be green. For a noisy Bash or PowerShell
   command whose raw output you do not need, spawn `terminal` with the exact
   command and the result you want back (where the harness lets this agent spawn —

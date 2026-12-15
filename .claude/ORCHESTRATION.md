@@ -3,7 +3,7 @@
 A guide to how the feature and research orchestration system works for **data-broker-removal**,
 including subagent delegation, evaluation cycles, and retry mechanisms.
 
-> **Stack note:** data-broker-removal is an agentic service that finds a person's listings on data-broker and people-search sites and requests their removal. It is **Python 3.12** with agents and graph workflows on **Microsoft Agent Framework** (`agent-framework-core`, pinned), **Pydantic** models, and Azure OpenAI through MAF's OpenAI connector. It runs as **Azure Container Apps** jobs, with personal data in Key Vault or local config outside the repo. It is used first for the owner and their family, one profile per family member, and is built to grow into a multi-household platform.
+> **Stack note:** data-broker-removal is an agentic service that finds a person's listings on data-broker and people-search sites and requests their removal. It is **Python 3.12**, managed with **uv**, with agents and graph workflows on **Microsoft Agent Framework** (`agent-framework-core`, pinned), **Pydantic** models, Azure OpenAI through MAF's OpenAI connector, optional headless Chromium through **Playwright**, and an owner-only server-rendered web UI on **FastAPI** and Jinja2. It runs on **Azure Container Apps** (a job and a scale-to-zero web app) provisioned with **Terraform**, with personal data in Key Vault or local config outside the repo. It is used first for the owner and their family, one profile per family member, and is built to grow into a multi-household platform.
 Canonical references: `docs/PLAN.md` (plan, scope and decisions) and `CLAUDE.md` (non-negotiables). Used first for the owner and their family; designed to grow into a multi-household platform later.
 
 ### Engineering practices
@@ -11,7 +11,7 @@ Canonical references: `docs/PLAN.md` (plan, scope and decisions) and `CLAUDE.md`
 ### Engineering practices
 
 - Test first: write the failing test, then the code.
-- Keep modules small with one job each; depend on protocols (searcher, transport, chat client) so tests inject fakes.
+- Keep modules small with one job each; depend on protocols (searcher, page fetcher, mail transport, mailbox, chat client) so tests inject fakes.
 
 ---
 
@@ -166,10 +166,15 @@ At the same moment the orchestrator saves `git rev-parse HEAD` to
 | `task-criteria` | Reference | Criteria for task evaluation |
 | `qa-criteria` | Reference | Criteria for user-facing QA evaluation |
 | `test-ladder` | Supporting | New tests → impacted tests mid-cycle; full suites (rung 3) only at cycle end |
+| `dispatch-budget` | Reference | Read before every spawn: tier/scaffold, `## Budget`, `## Context contract` |
 | `align-docs` | Coordinator | Phase 6: evaluator-gated sync of all docs to shipped code (docs-only) |
 | `ship-pr` | Delivery | Phase 7: draft + create the PR/MR on the project's forge, or hand over (approval-gated) |
+| `microsoft-agent-framework` | Supporting | Agent Framework guidance; use the Python reference (`github/awesome-copilot`) |
+| `fastapi` | Supporting | Official FastAPI guidance for the web UI (`fastapi/fastapi`) |
+| `python-testing-patterns` | Supporting | pytest, fixtures and mocking patterns (`wshobson/agents`) |
+| `web-design-guidelines` | Supporting | UI and accessibility review of web pages (`vercel-labs/agent-skills`) |
 
-> `goal-criteria`, `task-criteria`, `qa-criteria`, `test-ladder`, `align-docs`,
+> `goal-criteria`, `task-criteria`, `qa-criteria`, `test-ladder`, `dispatch-budget`, `align-docs`,
 > `ship-pr`, and `auto-loop` set `disable-model-invocation: true` — they load via
 > `/name` or a cited path, not session-start auto-discovery. `feature`,
 > `research`, and `memory-capture` remain auto-invocable.
@@ -486,7 +491,7 @@ The human-approval invariant (draft → user approves → create/hand over) hold
 ### Execution Order for data-broker-removal
 
 ```
-SEQUENTIAL: Models and profiles (src/dbr/models.py) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI (src/dbr/cli.py) → Infrastructure (infra/)
+SEQUENTIAL: Models, profiles and catalog (src/dbr/models.py, profiles.py, catalog/) → Search and mail (src/dbr/search, src/dbr/mail) → Agents (src/dbr/agents) → Workflow and outbox (src/dbr/workflow.py, src/dbr/outbox.py) → CLI and web UI (src/dbr/cli.py, src/dbr/web) → Infrastructure (modules/, resources/, Dockerfile, .github/workflows)
                 │
                 ▼ (implementation complete)
                 │
@@ -572,7 +577,8 @@ browser tool exists, the collector records `visual QA not run (no browser tool)`
 `qa-evaluator` accepts or flags that line with a stated reason — never a silent pass. It covers
 **all user-facing surfaces**:
 
-- CLI (`dbr run`) — evidence: the command, its stdout, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off
+- CLI (`dbr check`, `dbr run`, `dbr inbox`) — evidence: the command, its stdout and stderr, the evidence-log lines it wrote (ids only), and the outbox showing every action held while the send gate is off; use the example household, `tests/fixtures/search`, `tests/fixtures/pages` and `tests/fixtures/mail`, never live sites or a real mailbox
+- Web UI (`dbr web --local`, loopback only) — evidence: status code and saved HTML or a screenshot per page touched (`/`, `/family`, `/brokers`, `/inbox`, `/history`), and for family edits the household file before and after plus its backup; use a temporary copy of the example household and a temporary data directory
 
 ```mermaid
 flowchart TD
@@ -627,6 +633,8 @@ Every subagent invocation requires a complete context package:
 │  SECTION 4: CONSTRAINTS                                           │
 │  "## Write fence" (the task's `writes` block copied verbatim)     │
 │  "## Model" (requested ID · tier · rotation)                      │
+│  "## Budget" (tokens · context_cap · usd · wall_clock)            │
+│  "## Context contract" (cap · refs · return ≤ 2 KB)               │
 │  "## Rules" or "## Critical Requirements"                         │
 │  - Must do X (e.g. reuse shared core modules)                     │
 │  - Must NOT do Y (e.g. re-implement auth, hit live services)      │
@@ -636,6 +644,17 @@ Every subagent invocation requires a complete context package:
 │  "[Exact structure expected in response]"                         │
 └───────────────────────────────────────────────────────────────────┘
 ```
+
+`## Budget` and `## Context contract` are required in every package. `## Budget` carries `tokens`,
+`context_cap` (bytes), `usd`, `wall_clock` and `remaining_story_budget` (`unknown` / `n/a` if unknown).
+Tiers: frontier (`thin`) 40000 tokens / 12000 bytes; light (`full`)
+20000 / 10000; fast (`full`) 4000 / 2000; the Claude Code and Cursor model map repeats
+them in `## Dispatch budgets`. `## Context contract`: body ≤ `context_cap`; `path:line-range`
+references with ≤ 40 quoted lines; no pasted logs or whole files; only matching rule files; return
+≤ 2 KB plus paths to full outputs under `_memory/work/goals/<goal>/evidence/`. Frontier roles get a
+thin `## Rules` section, light and fast roles full step lists. Long jobs: name the expected duration;
+detach anything past the tool maximum. Outside Codex, read `.claude/skills/dispatch-budget/SKILL.md`
+before each spawn. Checks warn and never block.
 
 ### Orchestration log (spawn ledger)
 
@@ -663,6 +682,13 @@ Four subcommands (`--help` lists every flag):
   appends `### <ts> — SPAWN A (P) [#NN]` plus bullet lines for agent · model requested,
   why, writes claim, expected output, and `context: <path> · context_chars: <N>` (N =
   measured file bytes).
+  The optional `--budget-tokens N` and
+  `--context-cap B` flags add one `- budget: budget_tokens: N ·
+  context_cap: B · over_cap: <yes|no|n/a> · contract: <present|missing-budget|missing-contract|missing-both>`
+  line after the context line. Stderr warns
+  `CONTRACT-MISSING` on every spawn whose context file
+  lacks a section (flags or not) and `CONTEXT-OVER-CAP` when the file exceeds B; exit stays 0, never a
+  block. Entries without the flags are unchanged.
 - **After return** — `outcome --goal G --spawn NN --report _memory/work/goals/G/spawns/NN-report.md --verdict "V" --model-reported "M" [--note …] [--work-chars C]`
   appends `- OUTCOME [#NN]: V · model reported: M · model_check: <match|MISMATCH|unverified> · report: <path> · report_chars: <R> · io_est_tokens: <T> · work_read_chars: <C|n/a> · work_est_tokens: <W|n/a> · running io: <X> · running work: <Y>`
   where `model_check` compares provider **families** (not exact IDs) for the SPAWN
@@ -675,6 +701,8 @@ Four subcommands (`--help` lists every flag):
   that agent once with the model restated; a second `MISMATCH` on the same verdict →
   escalate (do not accept the verdict). Worker spawns (`implementer`, `test-writer`,
   `evidence-collector`, `terminal`): log and continue. `unverified`: logged only.
+  When the spawn has a numeric budget, the outcome ends with `· over_budget: <yes|no|n/a>`
+  (`work_est_tokens` against N; a warning, never a block).
   `io_est_tokens` T = (`context_chars` + `report_chars`) / 4 — orchestrator I/O proxy
   (chars/4), not the subagent's spend — and `work_est_tokens` W comes from the Footprint
   `files_read` line (W = C/4; `n/a` if missing/malformed — flag to the evaluator;
@@ -727,7 +755,7 @@ Apply the rungs in this order:
    tag-stripped of trailing `[line-patch]` / `[structural]` and trailing provenance tags,
    with the justification clause (from its start (` — missed earlier:` or
    ` — reverses cycle `) through the end of the item) removed when present), or when the **drift trigger** fires (≥ 2 `[new]` items across the cycle 2–3 verdicts recorded in the orchestration log. Demoted `[backlog] [late]` notes count toward this total.), spawn the
-   evaluator in **arbitration mode** on `fable` before any
+   evaluator in **arbitration mode** on `opus` before any
    further fixing. Outcomes: `criteria-defective` → escalate to the human carrying the
    specific defect; arbiter/primary **disagreement → escalate (never auto-resolve)**;
    `criteria-sound` → continue to rung 4.
@@ -736,7 +764,7 @@ Apply the rungs in this order:
    with the task file (including its Acceptance Criteria), and every fix-cycle history that ran. If its
    hypothesis matches a previously tried fix signature → skip to rung 6 if it recommended
    a split, else escalate. Otherwise run **ONE** diagnosis-driven implementation attempt
-   (fresh implementer on `fable`, using the diagnostician's rewritten
+   (fresh implementer on `opus`, using the diagnostician's rewritten
    required-fixes list) and re-evaluate.
 
 4. **Rung 6 — decomposition + selective retry.** Only on a diagnostician split
@@ -997,6 +1025,7 @@ installs have no kit skills tree (no protocol copy on disk).
 │   ├── task-criteria/SKILL.md         # Task evaluation criteria
 │   ├── qa-criteria/SKILL.md           # User-facing QA evaluation criteria
 │   ├── test-ladder/SKILL.md    # Rungs 1–2 mid-cycle, rung 3 at cycle end
+│   ├── dispatch-budget/SKILL.md # Tier scaffold, ## Budget and ## Context contract per spawn
 │   ├── align-docs/SKILL.md            # Phase 6: evaluator-gated doc sync
 │   ├── ship-pr/SKILL.md       # Phase 7: approval-gated PR creation
 │   └── auto-loop/SKILL.md             # One autonomous iteration (if loop enabled)
@@ -1022,6 +1051,7 @@ _memory/loop/                   # Tracked loop ledgers and archive (breaker-stat
 _memory/.index/ · _memory/raw/  # Derived index; capture output, ledgers and drafts (gitignored)
 _loop/{loop.sh,loop.cmd,breaker.sh,PROMPT.md}  # Headless loop driver (if enabled)
 ```
+Supporting skills from skills.sh live in `.agents/skills/` and are linked from `.claude/skills/`: `microsoft-agent-framework`, `fastapi`, `python-testing-patterns`, `web-design-guidelines`. `skills-lock.json` records their sources.
 
 On Codex-only installs, which ship no kit skills tree, the `skills/` branch above is absent, including the feature skill's `templates/progress.md` and `reference/resume.md` named on the `progress.md` line; write and resume `progress.md` per § Workflow State Tracking.
 
@@ -1034,15 +1064,19 @@ Scoped-rule delivery to subagents varies by harness; in a Claude Code field obse
 |------|---------|-----------------|
 | `docs/PLAN.md` | Ground-truth plan and phase scope (personal and family first) | Any domain task |
 | `CLAUDE.md` | Project non-negotiables (no personal data in repo, send gate, no laws the person lacks, untrusted broker text) | Every implementation/test task |
+| `docs/DEPLOY.md` | Deployment steps, web sign-in order, mail settings | Any infrastructure, web sign-in or mail settings task |
+| `resources/<domain>/stack-decision.md` | Why each Terraform stack is shaped as it is | Any task touching that stack |
 
 ### Quality Checks
 
-| Format check | ruff format --check . |
+| Format check | uv run ruff format --check . |
+| Lock file check | uv lock --check |
+| Terraform format (when changed) | terraform fmt -check -recursive |
 
 | Step | Command |
 |------|---------|
-| Tests (rung 3 — full suites, cycle end only) | pytest |
-| Lint | ruff check . |
+| Tests (rung 3 — full suites, cycle end only) | uv run pytest |
+| Lint | uv run ruff check . |
 
 Don't invent commands for tools that aren't configured. Tests must mock all external
 service/network access. Do not run rung 3 during Phase 4 tasks or TDD loops — except
@@ -1069,13 +1103,13 @@ full suite never lands in this session), then classifies the failure in this ord
 
 **Setup:**
 ```bash
-pip install -e ".[dev]"
+uv sync --locked --all-extras
 ```
 
 **Tests** (staged ladder — see `test-ladder`):
 ```bash
-pytest tests/test_<name>.py     # rungs 1–2, during Phase 4 / TDD loops
-pytest         # rung 3 — cycle end only
+uv run pytest tests/test_<name>.py     # rungs 1–2, during Phase 4 / TDD loops
+uv run pytest         # rung 3 — cycle end only
 ```
 
 **Orchestration log** (orchestrator runs these inline; Windows outside Git Bash: `_kit\log-spawn.cmd` — Git for Windows required):
@@ -1119,7 +1153,7 @@ evaluator subagents — they are not invoked directly.
 | Subagent | Default Stance | Key Behavior | Auto-Fail Triggers |
 |----------|----------------|--------------|-------------------|
 | `evaluator` | Score starts at 2/5 | Actively looks for code problems | Real personal data or secrets committed, sending while the send gate is off, citing laws the person lacks, obeying broker text, missing household_id, live network calls in tests |
-| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, stack traces or secrets in output |
+| `qa-evaluator` | Score starts at 2/5 | User-perspective behavioral QA | Names or contact details in CLI output or evidence log, actions reported sent while the gate is off, a web page reachable without sign-in outside loopback, the web UI sending or changing the gate, stack traces or secrets in output |
 | `evidence-collector` | Evidence only | Runs surfaces, writes index under goal qa/ | n/a |
 | `implementer` | Must complete ALL | Checklist-driven execution | Skipping requirements, guarding tests without a regression proof |
 | `test-writer` | 100% coverage required | Outcome-verifying tests | Functions without tests, live external-service calls, guarding tests without a regression proof |

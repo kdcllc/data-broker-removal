@@ -21,9 +21,9 @@ guessing.
   skills before touching code. Match the existing patterns you find there.
 - **Use the file-read tool.** Where your harness has a file-read tool, read files with it rather than `cat`/`head`/`sed` through the shell (running a criterion's or test's command is still fine); at least one harness loads path-scoped rules only on file-read tool reads.
 - **Rules before placement.** Before creating or moving a file, read every path-scoped rule file in "Files to Read" whose globs match it; if no listed rule covers an area where you create files, say so in your report.
-- **Reuse shared infrastructure.** data-broker-removal has shared modules: `dbr.models` (all records), `dbr.outbox` (the only way anything leaves), `dbr.evidence` (append-only log), `dbr.legal` (legal basis per state), `dbr.config` (settings) — build on them.
+- **Reuse shared infrastructure.** data-broker-removal has shared modules: `dbr.models` (all records), `dbr.outbox` (the only way anything leaves), `dbr.evidence` (append-only log), `dbr.legal` (legal basis per state), `dbr.config` (settings), `dbr.profiles` (household loading), `dbr.mail.links` (the only confirmation-link rules) — build on them.
 - **Verify as you go.** Climb rungs 1–2 of the `test-ladder` skill: new tests
-  first, then impacted tests (`pytest tests/test_<name>.py`-style runs). Never run
+  first, then impacted tests (`uv run pytest tests/test_<name>.py`-style runs). Never run
   rung 3 (the full suites) — that runs once at cycle
   end, after the final audit. For a noisy Bash or PowerShell command whose raw
   output you do not need, spawn `terminal` with the exact command and the result

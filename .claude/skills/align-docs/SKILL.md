@@ -39,10 +39,13 @@ Doc buckets and code-area → doc mapping:
 
 | Code area shipped | Affected docs |
 |-------------------|---------------|
-| Agents and workflow (src/dbr) | `README.md`, `docs/PLAN.md` (implemented decisions only) |
-| Broker catalog (src/dbr/catalog) | `README.md` |
-| Infrastructure (infra/) | `README.md`, `docs/PLAN.md` |
-| Project conventions / workflow | `CLAUDE.md`, `.claude` skill/agent files |
+| Agents and workflow (src/dbr/agents, workflow.py, outbox.py) | `README.md`, `docs/PLAN.md` (implemented decisions only) |
+| Broker catalog and search (src/dbr/catalog, src/dbr/search) | `README.md` |
+| Email and inbox (src/dbr/mail, agents/inbox.py) | `README.md` § Email, `docs/DEPLOY.md` § Mail settings, `.env.example` |
+| Web UI (src/dbr/web) | `README.md` § Web UI, `docs/PLAN.md` § Web UI, `docs/DEPLOY.md` § Web UI |
+| Infrastructure (modules/, resources/, Dockerfile, .github/workflows) | `docs/DEPLOY.md`, the stack's `stack-decision.md`, `README.md` |
+| Settings (src/dbr/config.py, src/dbr/web/settings.py) | `.env.example`, `README.md` |
+| Project conventions / workflow | `CLAUDE.md` |
 
 ## Subagents
 

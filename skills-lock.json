@@ -1,0 +1,47 @@
+{
+  "skills": {
+    "agent-kit": {
+      "commit": "70c59b928dfe9fcfe8a1912fc046b65c388a5ba2",
+      "computedHash": "e0a2463b4e5097b56d69fec2dee86ab2736fb3140e10a763857ec42e61598a7b",
+      "skillPath": "skills/agent-kit/SKILL.md",
+      "source": "kdcllc/skills",
+      "sourceType": "github"
+    },
+    "autonomous-parallel-delivery": {
+      "commit": "70c59b928dfe9fcfe8a1912fc046b65c388a5ba2",
+      "computedHash": "3363a7e957528c4cb2660c2015a285a9596bf9458a0db75ec925414a667228c9",
+      "skillPath": "skills/autonomous-parallel-delivery/SKILL.md",
+      "source": "kdcllc/skills",
+      "sourceType": "github"
+    },
+    "fastapi": {
+      "commit": "fa942656050bc6f5db4b0191f8edb54cabc8a7af",
+      "computedHash": "c22b192682fb559a76c5b74d5eb491754d8d381707b7f6964111b910ffc0ea1b",
+      "skillPath": "fastapi/.agents/skills/fastapi/SKILL.md",
+      "source": "fastapi/fastapi",
+      "sourceType": "github"
+    },
+    "microsoft-agent-framework": {
+      "commit": "ecb02268b515947916b88e818aa253de7cab48e0",
+      "computedHash": "7ae3afc8cb4d054b8c1757d5b60be205b76a66127f04cf0c5819eadcb0df10b2",
+      "skillPath": "skills/microsoft-agent-framework/SKILL.md",
+      "source": "github/awesome-copilot",
+      "sourceType": "github"
+    },
+    "python-testing-patterns": {
+      "commit": "ec7a90c03fcb6a453bf79e14de611b23d04c1c53",
+      "computedHash": "8113c05a831d4872c9294b0df26a335c09af423ee2e23d8b9b6817b300d96796",
+      "skillPath": "plugins/python-development/skills/python-testing-patterns/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "web-design-guidelines": {
+      "commit": "18e8440f8e9eebe072fe1617bf19af957e942a97",
+      "computedHash": "5994e4cfd86144903d2ba750f862b9e36af15e3297aac983679e347b99f6cb71",
+      "skillPath": "skills/web-design-guidelines/SKILL.md",
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
