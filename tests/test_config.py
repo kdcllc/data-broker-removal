@@ -76,3 +76,22 @@ def test_usernames_never_in_repr_or_str():
     assert s.smtp_username == "removals@example.test"
     for text in (repr(s), str(s)):
         assert "removals@example.test" not in text and "reader-x@example.test" not in text
+
+
+def test_gmail_settings_need_only_host_address_and_app_password():
+    """A new Gmail mailbox: smtp.gmail.com STARTTLS on 587, imap.gmail.com TLS on 993,
+    one app password for both. The defaults already fit, so no port has to be set."""
+    s = Settings.from_env(
+        {
+            "DBR_SMTP_HOST": "smtp.gmail.com",
+            "DBR_SMTP_USERNAME": "removals@example.test",
+            "DBR_SMTP_PASSWORD": "app-password-test",
+            "DBR_IMAP_HOST": "imap.gmail.com",
+            "DBR_IMAP_AUTHSERV_ID": "mx.google.com",
+        }
+    )
+    assert (s.smtp_host, s.smtp_port) == ("smtp.gmail.com", 587)
+    assert (s.imap_host, s.imap_port) == ("imap.gmail.com", 993)
+    assert s.imap_username == "removals@example.test"
+    assert s.imap_password == "app-password-test"
+    assert s.imap_authserv_id == "mx.google.com"

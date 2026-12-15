@@ -218,3 +218,18 @@ async def test_outbox_with_smtp_and_gate_off_sends_nothing(tmp_path):
     assert "@" not in res.status_reason and "example.test" not in res.status_reason
     lines = EvidenceLog(tmp_path, "h").read()
     assert all("@" not in str(x.get("status_reason")) for x in lines)
+
+
+async def test_gmail_settings_send_over_starttls_on_587(household):
+    env = {
+        "DBR_SMTP_HOST": "smtp.gmail.com",
+        "DBR_SMTP_USERNAME": "removals@example.test",
+        "DBR_SMTP_PASSWORD": PASSWORD,
+    }
+    t = from_settings(Settings.from_env(env), household)
+    assert t is not None
+    await send(t)
+    (smtp,) = FakeSMTP.instances
+    assert type(smtp) is FakeSMTP and (smtp.host, smtp.port) == ("smtp.gmail.com", 587)
+    assert smtp.calls.index("starttls") < smtp.calls.index("login") < smtp.calls.index("send")
+    assert smtp.starttls_context.verify_mode is ssl.CERT_REQUIRED
