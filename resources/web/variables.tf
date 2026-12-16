@@ -78,4 +78,11 @@ variable "dns_zone_resource_group_name" {
 variable "web_subdomain" {
   description = "Subdomain of the zone for the web UI; the hostname is <web_subdomain>.<dns_zone_name>"
   type        = string
+
+  # One plain label: "@" or "*" would write the zone's own address or its wildcard,
+  # which serve the owner's other sites.
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.web_subdomain))
+    error_message = "Use one DNS label of lowercase letters, digits and hyphens, such as dbr; never @ or *."
+  }
 }

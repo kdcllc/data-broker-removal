@@ -265,10 +265,9 @@ mixed with vault values.
 ### Old mail settings
 
 The `MAIL_SECRETS_READY` GitHub variable is no longer read; you may delete it. Mail
-secrets added by hand to a main vault are no longer read either; the Mailbox page is
-the only place to set them. A new role can take a few minutes
-to reach Key Vault; if the Mailbox page says the vault could not be read, wait and try
-again.
+secrets added by hand to a main vault are no longer read either; on Azure the Mailbox
+page is the only place to set them. A new role can take a few minutes to reach Key
+Vault; if the Mailbox page says the vault could not be read, wait and try again.
 
 ### Using a Gmail mailbox
 
@@ -633,16 +632,17 @@ keeps its name reserved for the same reason.
 1. Merge the pull request. Nothing deploys by itself; leave the Image run the merge may
    start waiting for your approval. Check that the DNS zone `moedim.dev` is in
    `moedim-rg` in the deployment's subscription. Check too that the zone has no `dbr`
-   or `asuid.dbr` record (it would make the create fail) and no CAA record
-   that stops the certificate's issuer (check which authority issues Azure's managed
-   certificates and that any CAA record allows it).
+   or `asuid.dbr` record (it would make the create fail) and no CAA record that keeps
+   out DigiCert, which issues Azure's managed certificates.
 2. Stop the old scheduled job for good, and leave the web UI alone, so nothing changes
-   after the copy. `az containerapp job stop` is not enough: it ends one run, and the
-   schedule starts the next within 15 minutes. Delete the job `caj-kdcllc-dbr-prod`
-   (`az containerapp job delete`; it holds no data), and check that no inbox job run is
-   in progress. Then back up the household file and the `state` folder from the share to a new
-   dated folder under `~/.local/share/dbr/` with owner-only permissions (`chmod 700`),
-   and check the copy: file count, sizes and hashes.
+   after the copy. First check that no run of either job is in progress
+   (`az containerapp job execution list`), because deleting a job can cut off a write.
+   `az containerapp job stop` is not enough: it ends one run, and the schedule starts
+   the next within 15 minutes. Delete the job `caj-kdcllc-dbr-prod`
+   (`az containerapp job delete`; it holds no data). Then back up the household file and
+   the `state` folder from the share to a new dated folder under `~/.local/share/dbr/`
+   with owner-only permissions (`chmod 700`), and check the copy: file count, sizes and
+   hashes.
 3. Set the `prod` environment variable `WEB_SECRETS_READY` to `false`. No script resets
    it, and the first Key Vaults apply would otherwise grant roles on secrets that do
    not exist yet.
