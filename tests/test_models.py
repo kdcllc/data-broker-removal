@@ -6,6 +6,8 @@ from dbr.catalog import load_catalog
 from dbr.models import Consent, InboxResult, Listing, RemovalAction
 from dbr.profiles import ProfileError, load_household
 
+from .test_catalog import role_rank
+
 
 def test_example_household_loads_one_profile_per_member(household):
     assert [m.id for m in household.members] == ["parent-1", "parent-2", "child-1"]
@@ -43,10 +45,12 @@ def test_listing_key_is_stable_and_hides_text():
     assert a.key == b.key and len(a.key) == 16 and "N M" not in a.key
 
 
-def test_bundled_catalog_loads_without_guessed_contacts():
+def test_every_catalog_email_is_a_role_mailbox():
     brokers = load_catalog()
     assert len(brokers) >= 10
-    assert all(b.privacy_email is None for b in brokers)  # filled by import, never guessed
+    emails = [b.privacy_email for b in brokers if b.privacy_email]
+    assert emails
+    assert all(role_rank(e.split("@")[0]) is not None for e in emails)
 
 
 def _broker(**kw):
