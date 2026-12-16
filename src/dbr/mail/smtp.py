@@ -13,6 +13,7 @@ alias address or domain never reaches the Outbox's status or the evidence log.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import smtplib
 import ssl
@@ -22,7 +23,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from typing import TYPE_CHECKING
 
-from dbr.mail import MailError, has_line_break
+from dbr.mail import MailboxUnavailable, MailError, NotSent, has_line_break
 
 if TYPE_CHECKING:
     from dbr.config import Settings
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 IMPLICIT_TLS_PORT = 465
 
 
-class StartTlsMissing(MailError):
+class StartTlsMissing(MailboxUnavailable):
     """The server offers no STARTTLS on a non-465 port: nothing is sent or logged in."""
 
 
@@ -88,21 +89,49 @@ class SmtpTransport:
         return opaque_id(str(msg["Message-ID"]))
 
     def _send_blocking(self, msg: EmailMessage) -> None:
-        failure: str | None = None
-        try:
-            self._deliver(msg)
-        except MailError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - server text can echo credentials
-            failure = type(exc).__name__
-        if failure is not None:
-            # Raised outside the handler, so the server's error (and its text) is not
+        cls, text = self._attempt(msg)
+        if cls is not None:
+            # Raised outside any handler, so the server's error (and its text) is not
             # even kept as this error's context.
-            raise MailError(f"smtp send failed ({failure})")
+            raise cls(text)
 
-    def _deliver(self, msg: EmailMessage) -> None:
-        with logged_in(self.host, self.port, self.username, self._password, self.timeout_s) as smtp:
+    def _attempt(self, msg: EmailMessage) -> tuple[type[MailError] | None, str]:
+        """One try, no retry. Returns how it ended, never an exception object:
+        MailboxUnavailable (nothing reached the server), NotSent (the server refused
+        sender, recipient or data), MailError (anything once DATA began: uncertain), or
+        None (the server accepted the message; a failing QUIT after that is success)."""
+        session = logged_in(self.host, self.port, self.username, self._password, self.timeout_s)
+        try:
+            smtp = session.__enter__()
+        except StartTlsMissing as exc:
+            return StartTlsMissing, str(exc)
+        except Exception as exc:  # noqa: BLE001 - server text can echo credentials
+            return MailboxUnavailable, f"smtp mailbox unavailable ({type(exc).__name__})"
+        result: tuple[type[MailError] | None, str] = (None, "")
+        failed: BaseException | None = None
+        try:
             smtp.send_message(msg)
+        except (
+            smtplib.SMTPRecipientsRefused,
+            smtplib.SMTPSenderRefused,
+            smtplib.SMTPDataError,
+        ) as exc:
+            failed = exc
+            if isinstance(exc, smtplib.SMTPDataError) and not 400 <= exc.smtp_code <= 599:
+                # Not a refusal (another 2xx, an unreadable answer): it may have gone.
+                result = (MailError, f"smtp send failed ({type(exc).__name__})")
+            else:
+                result = (NotSent, f"smtp server refused the message ({type(exc).__name__})")
+        except Exception as exc:  # noqa: BLE001 - timeout or drop: it may have gone
+            failed = exc
+            result = (MailError, f"smtp send failed ({type(exc).__name__})")
+        # QUIT after the server's answer changes nothing.
+        with contextlib.suppress(Exception):
+            if failed is None:
+                session.__exit__(None, None, None)
+            else:
+                session.__exit__(type(failed), failed, failed.__traceback__)
+        return result
 
 
 @contextmanager
