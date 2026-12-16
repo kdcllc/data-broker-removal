@@ -1,8 +1,9 @@
 # Plan
 
-Ground truth for scope and decisions. The longer research (16 open source projects,
-paid services, legal routes, costs) lives in the owner's plan document, "Removing your
-data from brokers: open source tools and an Azure agent plan" (2026-12-14).
+Ground truth for scope and decisions. The research behind it (16 open source projects,
+paid services, legal routes, costs) is the curated brief
+[_memory/research/data-broker-removal-options.md](../_memory/research/data-broker-removal-options.md)
+(2026-12-14), listed in [_memory/research/README.md](../_memory/research/README.md).
 
 ## Who it is for, and in what order
 
