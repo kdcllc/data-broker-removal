@@ -81,9 +81,12 @@ Decision gate: multiple approaches → present tradeoffs and **wait**.
 | CLI (src/dbr/cli.py) | — | `CLAUDE.md` |
 | Web UI (src/dbr/web/) | `fastapi`, `web-design-guidelines` | `CLAUDE.md` |
 | Infrastructure (modules/, resources/) | `kdcllc-azure:terraform-azure` | `CLAUDE.md`, the stack's `stack-decision.md` |
-| Tests (tests/) | `python-testing-patterns` | `CLAUDE.md` |
+| Container image (Dockerfile) | `multi-stage-dockerfile` | `CLAUDE.md` |
+| Tests (tests/) | `python-testing-patterns`, `pytest-coverage` | `CLAUDE.md` |
 
 Plus `docs/PLAN.md` for any domain task. Where a skill conflicts with `CLAUDE.md` or the pinned versions in `pyproject.toml`, the project wins: dependencies change through `uv add`, not `pip install`.
+
+Measure coverage with `COVERAGE_FILE=/tmp/dbr.coverage uv run pytest --cov=dbr --cov-report=term-missing`, which leaves no files in the repo. Use it to find untested behavior, not to chase 100%: tests must still assert outcomes.
 
 ## Phase 3 — Goal evaluation (loop until PASS)
 

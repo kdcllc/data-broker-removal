@@ -76,7 +76,7 @@ No subagent inherits the fatigue, sunk cost, or drifted assumptions of the sessi
 spawned it. The orchestrator itself is still one long session, which is why its state
 lives in files rather than in the conversation.
 
-Exception for re-checks: the evaluator is resumed with a delta prompt listing the applied fixes (Phase 4/5 deltas list the applied fixes plus every earlier required-fixes list); Phase 3 deltas quote newly written passages and Phase 3 attempt 3 is a fresh spawn per `reference/goal-revisions.md`. The implementer may be resumed for fix cycle 1 only (cycles 2–3
+Exception for re-checks: the evaluator is resumed with a delta prompt listing the applied fixes (Phase 4/5 deltas list the applied fixes plus every earlier required-fixes list); Phase 3 deltas quote newly written passages and Phase 3 attempt 3 is a fresh spawn per `reference/goal-revisions.md`. Delta prompts still carry `## Budget` and `## Context contract`. The implementer may be resumed for fix cycle 1 only (cycles 2–3
 are fresh spawns) except a line-patch-only NEEDS FIXES verdict (every required fix
 tagged `[line-patch]`) resumes the same executor (`implementer`/`test-writer`) in
 apply-verbatim mode on any cycle without model rotation, still counting toward the
@@ -173,6 +173,8 @@ At the same moment the orchestrator saves `git rev-parse HEAD` to
 | `fastapi` | Supporting | Official FastAPI guidance for the web UI (`fastapi/fastapi`) |
 | `python-testing-patterns` | Supporting | pytest, fixtures and mocking patterns (`wshobson/agents`) |
 | `web-design-guidelines` | Supporting | UI and accessibility review of web pages (`vercel-labs/agent-skills`) |
+| `multi-stage-dockerfile` | Supporting | Multi-stage Dockerfile guidance for the container image (`github/awesome-copilot`) |
+| `pytest-coverage` | Supporting | Find lines the tests miss (`github/awesome-copilot`) |
 
 > `goal-criteria`, `task-criteria`, `qa-criteria`, `test-ladder`, `dispatch-budget`, `align-docs`,
 > `ship-pr`, and `auto-loop` set `disable-model-invocation: true` — they load via
@@ -647,12 +649,12 @@ Every subagent invocation requires a complete context package:
 
 `## Budget` and `## Context contract` are required in every package. `## Budget` carries `tokens`,
 `context_cap` (bytes), `usd`, `wall_clock` and `remaining_story_budget` (`unknown` / `n/a` if unknown).
-Tiers: frontier (`thin`) 40000 tokens / 12000 bytes; light (`full`)
-20000 / 10000; fast (`full`) 4000 / 2000; the Claude Code and Cursor model map repeats
+Tiers: frontier (`full`) 40000 tokens / 6000 bytes; light (`full`)
+20000 / 15000; fast (`full`) 4000 / 2000; the Claude Code and Cursor model map repeats
 them in `## Dispatch budgets`. `## Context contract`: body ≤ `context_cap`; `path:line-range`
 references with ≤ 40 quoted lines; no pasted logs or whole files; only matching rule files; return
 ≤ 2 KB plus paths to full outputs under `_memory/work/goals/<goal>/evidence/`. Frontier roles get a
-thin `## Rules` section, light and fast roles full step lists. Long jobs: name the expected duration;
+full step list by default (thin `## Rules` is the opt-in), as do light and fast roles. Long jobs: name the expected duration;
 detach anything past the tool maximum. Outside Codex, read `.claude/skills/dispatch-budget/SKILL.md`
 before each spawn. Checks warn and never block.
 
@@ -1043,6 +1045,7 @@ _memory/loop/attempts/                # Attempt dossiers per story (runtime, git
 _kit/{log-spawn.sh,log-spawn.cmd}  # Single-copy tools: orchestration-log writer + Windows launcher
 _kit/{memory.sh,memory.cmd}  # Single-copy tools: memory store (add / index / search / show / redact / check / rm / capture / backfill / prune)
 _kit/{trace-lint.sh,trace-lint.cmd}  # Single-copy tools: consumer-trace lint + Windows launcher
+_kit/{budget-stats.sh,budget-stats.cmd}  # Single-copy tools: dispatch-budget statistics + Windows launcher
 _kit/{kit-guard.sh,kit-guard.cmd}  # Single-copy tools: kit-file guard (check / hook) + Windows launcher
 _memory/records/ · _memory/quarantine/  # Tracked memory records (immutable, one per file) — see _memory/README.md
 _memory/research/               # Tracked research briefs (<topic>.md) + README.md status index (orchestrator-owned)
@@ -1051,7 +1054,7 @@ _memory/loop/                   # Tracked loop ledgers and archive (breaker-stat
 _memory/.index/ · _memory/raw/  # Derived index; capture output, ledgers and drafts (gitignored)
 _loop/{loop.sh,loop.cmd,breaker.sh,PROMPT.md}  # Headless loop driver (if enabled)
 ```
-Supporting skills from skills.sh live in `.agents/skills/` and are linked from `.claude/skills/`: `microsoft-agent-framework`, `fastapi`, `python-testing-patterns`, `web-design-guidelines`. `skills-lock.json` records their sources.
+Supporting skills from skills.sh live in `.agents/skills/` and are linked from `.claude/skills/`: `microsoft-agent-framework`, `fastapi`, `python-testing-patterns`, `web-design-guidelines`, `multi-stage-dockerfile`, `pytest-coverage`. `skills-lock.json` records their sources.
 
 On Codex-only installs, which ship no kit skills tree, the `skills/` branch above is absent, including the feature skill's `templates/progress.md` and `reference/resume.md` named on the `progress.md` line; write and resume `progress.md` per § Workflow State Tracking.
 

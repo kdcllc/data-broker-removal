@@ -1,8 +1,8 @@
 {
   "skills": {
     "agent-kit": {
-      "commit": "70c59b928dfe9fcfe8a1912fc046b65c388a5ba2",
-      "computedHash": "e0a2463b4e5097b56d69fec2dee86ab2736fb3140e10a763857ec42e61598a7b",
+      "commit": "187c1fbbac5db6c9d710e8f7eed26b30f373fed5",
+      "computedHash": "34964f6a082b141e7bc9a20d531771302d4dce80710a55d40935cd6c4253f874",
       "skillPath": "skills/agent-kit/SKILL.md",
       "source": "kdcllc/skills",
       "sourceType": "github"
@@ -25,6 +25,20 @@
       "commit": "ecb02268b515947916b88e818aa253de7cab48e0",
       "computedHash": "7ae3afc8cb4d054b8c1757d5b60be205b76a66127f04cf0c5819eadcb0df10b2",
       "skillPath": "skills/microsoft-agent-framework/SKILL.md",
+      "source": "github/awesome-copilot",
+      "sourceType": "github"
+    },
+    "multi-stage-dockerfile": {
+      "commit": "09282f29d6d8c7d54a4b503fb9aa02b606f49cf4",
+      "computedHash": "c74ad7dbfdc563e9a95308b7ff812882fa79872a097a2950c4f8346c815bdab6",
+      "skillPath": "skills/multi-stage-dockerfile/SKILL.md",
+      "source": "github/awesome-copilot",
+      "sourceType": "github"
+    },
+    "pytest-coverage": {
+      "commit": "09282f29d6d8c7d54a4b503fb9aa02b606f49cf4",
+      "computedHash": "a36779af44e3eadd400df0aea3437e32282414e34f10890a88d129baf2b07542",
+      "skillPath": "skills/pytest-coverage/SKILL.md",
       "source": "github/awesome-copilot",
       "sourceType": "github"
     },
