@@ -21,6 +21,11 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     sending_requested_by: owner      # "owner" (local) or a hash of the signed-in id
     sending_fingerprint: 0123abcd...   # the letters' fingerprint when it was turned on
     disabled_brokers: [radaris]      # catalog brokers turned off for this household
+    enabled_brokers: [acme]          # opt-ins for catalog brokers that are off by default
+    letter_mode: matched             # matched | direct (letters that name no listing)
+    last_letters_started_at: ...     # the daily letters pass, as for a cycle
+    last_letters_finished_at: ...
+    last_letters_exit: 0
     letter_intro: ...                # the owner's own words in each letter (dbr.letters)
     letter_closing: ...
 
@@ -100,7 +105,7 @@ from pydantic import (
 
 from dbr.letters import LetterWording, check_text
 from dbr.locks import LockHeld, exclusive
-from dbr.models import Slug
+from dbr.models import Broker, LetterMode, Slug
 from dbr.profiles import write_with_backup
 
 
@@ -137,7 +142,7 @@ SENDING_FIELDS = (
     "sending_requested_by",
     "sending_fingerprint",
 )
-BROKER_FIELDS = ("disabled_brokers",)
+BROKER_FIELDS = ("disabled_brokers", "enabled_brokers", "letter_mode")
 LETTER_FIELDS = ("letter_intro", "letter_closing")
 # Who turned sending on: "owner" (loopback, no sign-in) or 12 hex characters of a hash
 # of the signed-in principal id (never the id itself).
@@ -146,17 +151,24 @@ RequestedBy = Annotated[str, StringConstraints(pattern=r"^(?:owner|[0-9a-f]{12})
 Fingerprint = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{16}$")]
 BACKUP_PREFIX = "settings-"
 # The request field and the start-time field of each kind of work.
-Work = Literal["cycle", "inbox"]
+Work = Literal["cycle", "inbox", "letters"]
+# The letters pass has no request button, so no request field.
 REQUEST_FIELD: dict[str, str] = {"cycle": "run_requested_at", "inbox": "inbox_requested_at"}
 STARTED_FIELD: dict[str, str] = {
     "cycle": "last_cycle_started_at",
     "inbox": "last_inbox_started_at",
+    "letters": "last_letters_started_at",
 }
 FINISHED_FIELD: dict[str, str] = {
     "cycle": "last_cycle_finished_at",
     "inbox": "last_inbox_finished_at",
+    "letters": "last_letters_finished_at",
 }
-EXIT_FIELD: dict[str, str] = {"cycle": "last_cycle_exit", "inbox": "last_inbox_exit"}
+EXIT_FIELD: dict[str, str] = {
+    "cycle": "last_cycle_exit",
+    "inbox": "last_inbox_exit",
+    "letters": "last_letters_exit",
+}
 RequestState = Literal["pending", "stale", "invalid"]
 RunState = Literal["never", "running", "finished", "did_not_finish", "invalid"]
 
@@ -202,11 +214,16 @@ class HouseholdSettings(BaseModel):
     last_inbox_started_at: AwareDatetime | None = None
     last_inbox_finished_at: AwareDatetime | None = None
     last_inbox_exit: int | None = None
+    last_letters_started_at: AwareDatetime | None = None
+    last_letters_finished_at: AwareDatetime | None = None
+    last_letters_exit: int | None = None
     sending_requested: bool = False
     sending_requested_at: AwareDatetime | None = None
     sending_requested_by: RequestedBy | None = None
     sending_fingerprint: Fingerprint | None = None
     disabled_brokers: list[Slug] = Field(default_factory=list)
+    enabled_brokers: list[Slug] = Field(default_factory=list)
+    letter_mode: LetterMode = LetterMode.MATCHED
     letter_intro: str | None = None
     letter_closing: str | None = None
     # Which lenient fields were not valid in the file and were read as their default
@@ -228,7 +245,8 @@ class HouseholdSettings(BaseModel):
         return hashlib.sha256(json.dumps(owned, sort_keys=True).encode()).hexdigest()[:16]
 
     def requested_at(self, work: Work) -> datetime | None:
-        return getattr(self, REQUEST_FIELD[work])
+        field = REQUEST_FIELD.get(work)
+        return getattr(self, field) if field else None
 
     def started_at(self, work: Work) -> datetime | None:
         return getattr(self, STARTED_FIELD[work])
@@ -286,6 +304,24 @@ class HouseholdSettings(BaseModel):
             return "daily"
         return None
 
+    def letters_reason(self, now: datetime) -> str | None:
+        """Why a check should run the letters pass now (``daily``), or None: due once a
+        UTC day, only while the schedule is not off."""
+        if self.schedule is Schedule.OFF:
+            return None
+        last = valid(self.last_letters_started_at, now)
+        if last is None or last.astimezone(UTC).date() < now.astimezone(UTC).date():
+            return "daily"
+        return None
+
+    def brokers_off(self, brokers: Collection[Broker]) -> set[str]:
+        """The brokers that are off: ``disabled_brokers``, and each ``default_off`` broker
+        the owner has not opted into (``enabled_brokers``)."""
+        opted_in = set(self.enabled_brokers)
+        return set(self.disabled_brokers) | {
+            i for i in default_off_ids(brokers) if i not in opted_in
+        }
+
     def next_cycle_on(self, now: datetime) -> date | None:
         """The UTC date from which the schedule runs the next cycle; None when it is off
         or no cycle has run yet, or the last start is not valid (the next check then
@@ -294,6 +330,12 @@ class HouseholdSettings(BaseModel):
         if self.schedule is Schedule.OFF or started is None:
             return None
         return started.astimezone(UTC).date() + timedelta(days=INTERVAL_DAYS[self.schedule])
+
+
+def default_off_ids(brokers: Collection[Broker]) -> set[str]:
+    """Ids of the brokers that are off until the owner opts in; what is off with no
+    settings file at all."""
+    return {b.id for b in brokers if b.default_off}
 
 
 def settings_path(data_dir: Path, household_id: str) -> Path:
@@ -306,6 +348,8 @@ _LENIENT: dict[str, TypeAdapter[Any]] = {
     "sending_requested_by": TypeAdapter(RequestedBy | None),
     "sending_fingerprint": TypeAdapter(Fingerprint | None),
     "disabled_brokers": TypeAdapter(list[Slug]),
+    "enabled_brokers": TypeAdapter(list[Slug]),
+    "letter_mode": TypeAdapter(LetterMode),
     "letter_intro": TypeAdapter(str | None),
     "letter_closing": TypeAdapter(str | None),
 }

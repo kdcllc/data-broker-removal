@@ -95,3 +95,33 @@ def test_subject_carries_a_reference_token_and_no_name(household, brokers):
     assert a.subject == f"Personal information deletion request (Spokeo) [ref {m.listing.key[:10]}]"
     assert parse_ref(a.subject) == m.listing.key[:10]
     assert "Avery" not in a.subject
+
+
+def test_a_letter_that_cites_a_law_records_the_state(household, brokers):
+    from .test_letters import _in
+
+    spokeo = next(b for b in brokers if b.id == "spokeo")
+    va = _in(household, "VA")
+    a = RequestAgent().compose(va, spokeo, match_for(va, "parent-1", "spokeo"))
+    assert a.law_state == "VA" and a.legal_basis is LegalBasis.STATE_PRIVACY_LAW
+    assert "Virginia Consumer Data Protection Act" in a.body and "resident of Virginia" in a.body
+    nc = RequestAgent().compose(household, spokeo, match_for(household, "parent-1", "spokeo"))
+    assert nc.law_state is None and nc.letter == "listing"
+    assert nc.listing_url == "https://example.test/listing/1"
+
+
+def test_the_agent_composes_direct_letters_and_follow_ups(household, brokers):
+    from datetime import UTC, datetime
+
+    from dbr.letters import LetterWording, ThreadFacts
+    from dbr.models import LetterKind
+
+    spokeo = next(b for b in brokers if b.id == "spokeo")
+    agent = RequestAgent(LetterWording("Hi there.", None))
+    direct = agent.compose_direct(household, spokeo, "parent-1")
+    assert direct.letter is LetterKind.DIRECT and "Hi there." in direct.body
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    f = agent.compose_followup(
+        LetterKind.REMINDER, household, spokeo, ThreadFacts("parent-1", direct.listing_key, at), at
+    )
+    assert f.subject == "Re: " + direct.subject and "Hi there." not in f.body

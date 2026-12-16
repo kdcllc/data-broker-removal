@@ -12,8 +12,16 @@ closing around it, checked there.
 
 from __future__ import annotations
 
-from dbr.letters import LetterWording, compose_request
-from dbr.models import Broker, Household, MatchResult, RemovalAction
+from datetime import datetime
+
+from dbr.letters import (
+    LetterWording,
+    ThreadFacts,
+    compose_direct,
+    compose_followup,
+    compose_request,
+)
+from dbr.models import Broker, Household, LetterKind, MatchResult, RemovalAction
 
 
 class RequestAgent:
@@ -22,3 +30,16 @@ class RequestAgent:
 
     def compose(self, household: Household, broker: Broker, match: MatchResult) -> RemovalAction:
         return compose_request(household, broker, match, self.wording)
+
+    def compose_direct(self, household: Household, broker: Broker, person_id: str) -> RemovalAction:
+        return compose_direct(household, broker, person_id, self.wording)
+
+    def compose_followup(
+        self,
+        kind: LetterKind,
+        household: Household,
+        broker: Broker,
+        facts: ThreadFacts,
+        now: datetime,
+    ) -> RemovalAction:
+        return compose_followup(kind, household, broker, facts, now)
