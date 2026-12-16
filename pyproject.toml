@@ -39,7 +39,7 @@ web = [
 # Installed by `uv sync` by default; left out of the image with `--no-dev`.
 dev = [
   "httpx==0.29.0",  # FastAPI's TestClient
-  "pytest>=8,<9",
+  "pytest>=8,<10",
   "pytest-asyncio>=0.23,<2",
   "ruff==0.17.7",
 ]
