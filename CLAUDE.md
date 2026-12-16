@@ -22,7 +22,9 @@ GitHub apply workflows when the owner asks, each waiting for the owner's approva
 the `prod` environment. The job's (and the web
 app's) `DBR_SENDING_ENABLED` stays `"false"`. The web UI lives in its own stack,
 `resources/web`, and its container app is created internal and made external only after
-built-in sign-in is in place. See `docs/DEPLOY.md`.
+built-in sign-in is in place. All app resources live in one resource group,
+`rg-dbr-prod`, created by the identity stack and read by the others with a `data` block;
+the Terraform state group stays separate. See `docs/DEPLOY.md`.
 
 ## Non-negotiables
 

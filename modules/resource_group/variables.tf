@@ -1,8 +1,3 @@
-variable "organization_name" {
-  description = "The organization/project/company identifier used in resource naming"
-  type        = string
-}
-
 variable "resource" {
   description = "The logical resource name segment used in naming (the workload)"
   type        = string
@@ -16,12 +11,6 @@ variable "environment" {
 variable "location" {
   description = "The Azure region where the resource will be created"
   type        = string
-}
-
-variable "name_segment" {
-  description = "rg_segment of the owning domain in the per-type layout (e.g. kv). Leave empty for the single layout."
-  type        = string
-  default     = ""
 }
 
 variable "tags" {

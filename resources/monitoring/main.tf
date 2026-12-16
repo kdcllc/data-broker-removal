@@ -1,10 +1,9 @@
 locals {
-  # Segments of this app's resource groups, plus the shared state group.
-  rg_segments = ["id", "obs", "kv", "acr", "st", "oai", "aca", "mon", "web"]
-  budget_resource_groups = concat(
-    [for s in local.rg_segments : "rg-${var.organization_name}-${var.resource}-${s}-${var.environment}"],
-    ["rg-${var.organization_name}-tfstate-${var.environment}"],
-  )
+  # The app's one group, plus the shared state group.
+  budget_resource_groups = [
+    data.azurerm_resource_group.this.name,
+    "rg-${var.organization_name}-tfstate-${var.environment}",
+  ]
 
   job_prefix = "caj-${var.organization_name}-${var.resource}"
 
@@ -24,24 +23,13 @@ locals {
   QUERY
 }
 
-module "resource_group" {
-  source = "../../modules/resource_group"
-
-  organization_name = var.organization_name
-  resource          = var.resource
-  environment       = var.environment
-  location          = var.location
-  name_segment      = "mon"
-  tags              = var.tags
-}
-
 module "action_group" {
   source = "../../modules/monitor_action_group"
 
   organization_name   = var.organization_name
   resource            = var.resource
   environment         = var.environment
-  resource_group_name = module.resource_group.resource_group.name
+  resource_group_name = data.azurerm_resource_group.this.name
   email_address       = var.alert_email
   tags                = var.tags
 }
@@ -51,7 +39,7 @@ module "failed_job_alert" {
 
   name                = "alert-${var.organization_name}-${var.resource}-job-failed-${var.environment}"
   location            = var.location
-  resource_group_name = module.resource_group.resource_group.name
+  resource_group_name = data.azurerm_resource_group.this.name
   workspace_id        = data.azurerm_log_analytics_workspace.this.id
   description         = "A job run of this app failed"
   query               = local.failed_job_query

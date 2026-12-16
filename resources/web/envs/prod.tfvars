@@ -9,6 +9,10 @@ resource          = "dbr"
 environment       = "prod"
 location          = "eastus"
 
+dns_zone_name                = "moedim.dev"
+dns_zone_resource_group_name = "moedim-rg"
+web_subdomain                = "dbr"
+
 tags = {
   managed_by = "terraform"
   workload   = "data-broker-removal"

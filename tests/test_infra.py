@@ -273,7 +273,6 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
     # was. Both get one role on the mail vault (see the mail vault test).
     roles = re.findall(r'module "(\w+)"', vault)
     assert roles == [
-        "resource_group",
         "key_vault",
         "job_reads_secrets",
         "web_reads_its_secrets",
@@ -738,3 +737,184 @@ def test_the_run_page_job_timeout_matches_the_jobs():
     assert default and int(default.group(1)) == JOB_TIMEOUT.total_seconds()
     for f in (ROOT / "resources").rglob("*.tf*"):
         assert "replica_timeout_in_seconds" not in f.read_text(), f
+
+
+# --- the single resource group, the app vault name and the web custom domain ---------
+
+KV_KEYS = ("organization_name", "resource", "environment")
+GROUP_NAME = "rg-${var.resource}-${var.environment}"
+DOMAIN_MODULE = ROOT / "modules" / "container_app_custom_domain"
+
+
+def test_only_the_identity_stack_creates_the_group_and_the_others_read_it():
+    callers = [
+        f.parent.name
+        for f in (ROOT / "resources").rglob("*.tf")
+        if "modules/resource_group" in _code(f)
+    ]
+    assert callers == ["identity"]
+    for stack in STACKS:
+        if stack.name == "identity":
+            continue
+        data = _block((stack / "data.tf").read_text(), 'data "azurerm_resource_group" "this"')
+        assert re.search(rf'name\s*=\s*"{re.escape(GROUP_NAME)}"', data), stack.name
+        assert 'resource "azurerm_resource_group"' not in _tf(stack), stack.name
+    module = _code(ROOT / "modules" / "resource_group" / "main.tf")
+    assert re.search(rf'name\s*=\s*"{re.escape(GROUP_NAME)}"', module)
+    assert "organization_name" not in module
+
+
+def test_every_stack_decision_names_the_one_group_and_no_old_group_name_is_left():
+    for stack in STACKS:
+        decision = (stack / "stack-decision.md").read_text()
+        assert "resource_group_name: rg-dbr-prod" in decision, stack.name
+    files = [
+        *(ROOT / "resources").rglob("*"),
+        *(ROOT / "modules").rglob("*"),
+        *(ROOT / "scripts").glob("*"),
+        *WORKFLOWS.glob("*"),
+    ]
+    for f in files:
+        if f.is_file():
+            assert "rg-kdcllc-dbr" not in f.read_text(), f
+
+
+def test_the_image_workflow_rolls_every_app_and_job_in_the_one_group():
+    rolls = re.findall(r"(?m)^\s*roll (?:job|app) .*$", (WORKFLOWS / "image.yaml").read_text())
+    assert len(rolls) == 3
+    for line in rolls:
+        assert line.endswith(' "rg-${WORKLOAD}-${ENVIRONMENT}"'), line
+
+
+def test_the_budget_counts_exactly_the_apps_group_and_the_state_group():
+    text = (MONITORING / "main.tf").read_text()
+    groups = re.search(r"budget_resource_groups = \[(.*?)\]", text, re.S).group(1)
+    names = [x.strip() for x in groups.replace("\n", " ").split(",") if x.strip()]
+    assert names == [
+        "data.azurerm_resource_group.this.name",
+        '"rg-${var.organization_name}-tfstate-${var.environment}"',
+    ]
+    budget = _block((MONITORING / "main.tf").read_text(), 'module "budget"')
+    assert "resource_group_names = local.budget_resource_groups" in budget
+
+
+def test_the_app_vault_has_one_name_in_terraform_and_in_the_sign_in_script():
+    vault = (ROOT / "resources" / "key-vaults" / "main.tf").read_text()
+    main = _block(vault, 'module "key_vault"')
+    assert re.search(r'name_segment\s*=\s*"app"', main)
+    pattern = r"kv-\$\{(?:var\.)?(\w+)\}-\$\{(?:var\.)?(\w+)\}-app-\$\{(?:var\.)?(\w+)\}"
+    for path in (
+        ROOT / "resources" / "container-apps" / "data.tf",
+        WEB / "data.tf",
+        ROOT / "scripts" / "setup-web-auth.sh",
+    ):
+        found = re.findall(pattern, path.read_text())
+        assert found, path.name
+        assert set(found) <= {
+            ("organization_name", "resource", "environment"),
+            ("ORG", "APP", "ENVIRONMENT"),
+        }, path
+    assert (
+        'VAULT="kv-${ORG}-${APP}-app-${ENVIRONMENT}"'
+        in (ROOT / "scripts" / "setup-web-auth.sh").read_text()
+    )
+    # The name built from the stack's own values fits Key Vault's 24 characters.
+    tfvars = _code(ROOT / "resources" / "key-vaults" / "envs" / "prod.tfvars")
+    parts = [re.search(rf'(?m)^{k}\s*=\s*"([^"]+)"', tfvars).group(1) for k in KV_KEYS]
+    name = "-".join(["kv", parts[0], parts[1], "app", parts[2]])
+    assert name == "kv-kdcllc-dbr-app-prod" and len(name) <= 24
+
+
+def _resource_headers(text: str) -> list[str]:
+    return [f"{a}.{b}" for a, b in re.findall(r'(?m)^resource "(\w+)" "(\w+)"', text)]
+
+
+def test_the_custom_domain_goes_records_then_hostname_then_certificate_then_binding():
+    text = (DOMAIN_MODULE / "main.tf").read_text()
+    order = _resource_headers(text)
+    assert order[:2] == ["azurerm_dns_txt_record.verification", "azurerm_dns_cname_record.this"]
+    assert order[2:] == [
+        "azurerm_container_app_custom_domain.this",
+        "azurerm_container_app_environment_managed_certificate.this",
+        "azapi_resource_action.bind_certificate",
+        "azapi_resource_action.unbind_before_certificate_goes",
+    ]
+    domain = _block(text, 'resource "azurerm_container_app_custom_domain" "this"')
+    assert "azurerm_dns_txt_record.verification" in domain
+    assert "azurerm_dns_cname_record.this" in domain
+    cert = _block(text, 'resource "azurerm_container_app_environment_managed_certificate" "this"')
+    assert re.search(r"depends_on\s*=\s*\[azurerm_container_app_custom_domain\.this\]", cert)
+    assert re.search(r'domain_control_validation\s*=\s*"CNAME"', cert)
+
+
+def test_the_custom_domain_has_one_apply_and_one_destroy_action_sending_only_the_domains():
+    text = _code(DOMAIN_MODULE / "main.tf")
+    actions = re.findall(r'(?m)^resource "azapi_resource_action" "(\w+)"', text)
+    assert len(actions) == 2
+    bodies = {}
+    for name in actions:
+        block = _block(text, f'resource "azapi_resource_action" "{name}"')
+        assert re.search(r'method\s*=\s*"PATCH"', block)
+        when = re.search(r'when\s*=\s*"(\w+)"', block)
+        assert when
+        bodies[when.group(1)] = _block(block, "body = {")
+        if when.group(1) == "destroy":
+            assert re.search(
+                r"depends_on\s*=\s*\[azurerm_container_app_environment_managed_certificate\.this\]",
+                block,
+            )
+    assert sorted(bodies) == ["apply", "destroy"]
+    for when, body in bodies.items():
+        ingress = _block(body, "ingress = {")
+        keys = re.findall(r"(?m)^\s*(\w+)\s*=", ingress)
+        assert keys == ["ingress", "customDomains", "name", "bindingType"] + (
+            ["certificateId"] if when == "apply" else []
+        ), when
+        outer = re.findall(r"(?m)^\s*(\w+)\s*=", body.replace(ingress, ""))
+        assert outer == ["body", "properties", "configuration"], when
+    assert '"SniEnabled"' in bodies["apply"] and '"Disabled"' in bodies["destroy"]
+    assert "managed_certificate.this.id" in bodies["apply"]
+
+
+def test_the_web_stack_adds_the_domain_only_after_sign_in_and_the_module_has_no_provider():
+    main = (WEB / "main.tf").read_text()
+    call = _block(main, 'module "web_custom_domain"')
+    assert '"../../modules/container_app_custom_domain"' in call
+    assert re.search(r"(?m)^\s*depends_on\s*=\s*\[module\.web_auth\]\s*$", call)
+    for f in DOMAIN_MODULE.glob("*.tf"):
+        assert not re.search(r'(?m)^\s*provider\s+"', _code(f)), f.name
+
+
+def test_no_stack_or_module_creates_a_dns_zone_and_the_only_records_are_the_two_of_the_domain():
+    records = []
+    for f in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
+        code = _code(f)
+        assert not re.search(r'resource\s+"azurerm_dns_zone"', code), f
+        for kind, label in re.findall(r'(?m)^resource "(azurerm_dns_\w+_record)" "(\w+)"', code):
+            block = _block(code, f'resource "{kind}" "{label}"')
+            name = re.search(r"(?m)^\s*name\s*=\s*(.+)$", block).group(1)
+            records.append((f.parent.name, kind, name))
+    assert sorted(records) == [
+        ("container_app_custom_domain", "azurerm_dns_cname_record", "var.subdomain"),
+        ("container_app_custom_domain", "azurerm_dns_txt_record", '"asuid.${var.subdomain}"'),
+    ]
+    assert 'data "azurerm_dns_zone"' in (WEB / "data.tf").read_text()
+
+
+def test_the_hostname_in_tfvars_the_script_and_the_outputs_agree():
+    tfvars = _code(WEB / "envs" / "prod.tfvars")
+    zone = re.search(r'(?m)^dns_zone_name\s*=\s*"([^"]+)"', tfvars).group(1)
+    sub = re.search(r'(?m)^web_subdomain\s*=\s*"([^"]+)"', tfvars).group(1)
+    host = f"{sub}.{zone}"
+    assert host == "dbr.moedim.dev"
+    script = (ROOT / "scripts" / "setup-web-auth.sh").read_text()
+    assert f'WEB_HOST="{host}"' in script
+    assert 'REDIRECT="https://${WEB_HOST}/.auth/login/aad/callback"' in script
+    outputs = (WEB / "outputs.tf").read_text()
+    url = _block(outputs, 'output "web_url"')
+    redirect = _block(outputs, 'output "web_auth_redirect_uri"')
+    assert 'value       = "https://${var.web_subdomain}.${var.dns_zone_name}"' in url
+    assert (
+        'value       = "https://${var.web_subdomain}.${var.dns_zone_name}/.auth/login/aad/callback"'
+        in redirect
+    )

@@ -64,3 +64,18 @@ variable "web_auth_client_secret_kv_name" {
   type        = string
   default     = "dbr-web-auth-client-secret"
 }
+
+variable "dns_zone_name" {
+  description = "The existing DNS zone the web UI's hostname lives in (only read, never changed)"
+  type        = string
+}
+
+variable "dns_zone_resource_group_name" {
+  description = "Resource group of that DNS zone"
+  type        = string
+}
+
+variable "web_subdomain" {
+  description = "Subdomain of the zone for the web UI; the hostname is <web_subdomain>.<dns_zone_name>"
+  type        = string
+}

@@ -9,18 +9,18 @@ subscription_id: "from the AZURE_SUBSCRIPTION_ID secret of the prod GitHub envir
 region_in_path: false
 region_in_name: false
 region_in_key: false
-resource_group_layout: per-type
-resource_group_name: rg-kdcllc-dbr-st-prod
+resource_group_layout: single
+resource_group_name: rg-dbr-prod
 working_directory: resources/storage
 tfvars:
   prod: envs/prod.tfvars
 state_keys:
   prod: tfstate.dbr.storage.prod
 module_sources:
-  - ../../modules/resource_group
   - ../../modules/storage_account
   - ../../modules/storage_share
-upstream_domains: []
+upstream_domains:
+  - identity
 ---
 # Stack decision record: storage
 

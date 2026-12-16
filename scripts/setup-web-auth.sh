@@ -10,6 +10,7 @@ ORG="kdcllc"
 APP="dbr"
 ENVIRONMENT="prod"
 AUTH_APP="dbr-web"
+WEB_HOST="dbr.moedim.dev"
 ROTATE=0
 DRY=0
 YES=0
@@ -20,13 +21,14 @@ usage() {
   cat <<USAGE
 Usage: scripts/setup-web-auth.sh [options]
 
-Run after Terraform container-apps has been applied.
+Run after Terraform Key Vaults has been applied.
 
   --repo OWNER/NAME        GitHub repository (default ${REPO})
   --org NAME               organization in resource names (default ${ORG})
   --app NAME               application in resource names (default ${APP})
   --environment NAME       environment (default ${ENVIRONMENT})
   --auth-app NAME          app registration name (default ${AUTH_APP})
+  --web-host NAME          web UI host name for sign-in (default ${WEB_HOST})
   --rotate-client-secret   make a new client secret (default: keep the existing one)
   --yes                    do not ask for confirmation
   --dry-run                print each change, make none
@@ -45,6 +47,7 @@ while [ $# -gt 0 ]; do
     --app) APP="${2:?--app needs a value}"; shift 2 ;;
     --environment) ENVIRONMENT="${2:?--environment needs a value}"; shift 2 ;;
     --auth-app) AUTH_APP="${2:?--auth-app needs a value}"; shift 2 ;;
+    --web-host) WEB_HOST="${2:?--web-host needs a value}"; shift 2 ;;
     --rotate-client-secret) ROTATE=1; shift ;;
     --yes) YES=1; shift ;;
     --dry-run) DRY=1; shift ;;
@@ -53,10 +56,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-CAE_RG="rg-${ORG}-${APP}-aca-${ENVIRONMENT}"
-CAE_NAME="cae-${ORG}-${APP}-${ENVIRONMENT}"
-WEB_APP="ca-${ORG}-${APP}-web-${ENVIRONMENT}"
-VAULT="kv-${ORG}-${APP}-${ENVIRONMENT}"
+VAULT="kv-${ORG}-${APP}-app-${ENVIRONMENT}"
 APP_ROLE_DEFAULT="00000000-0000-0000-0000-000000000000"
 
 for tool in az gh jq openssl; do
@@ -113,11 +113,7 @@ if [ "${YES}" != 1 ] && [ "${DRY}" != 1 ]; then
   [ "${answer}" = "yes" ] || die "not confirmed"
 fi
 
-# ----------------------------------------------------- container apps env
-DOMAIN="$(az resource show --resource-group "${CAE_RG}" --resource-type Microsoft.App/managedEnvironments \
-  --name "${CAE_NAME}" --query properties.defaultDomain -o tsv 2>/dev/null || true)"
-[ -n "${DOMAIN}" ] || die "container apps environment ${CAE_NAME} not found: apply Terraform container-apps first"
-REDIRECT="https://${WEB_APP}.${DOMAIN}/.auth/login/aad/callback"
+REDIRECT="https://${WEB_HOST}/.auth/login/aad/callback"
 say "redirect URI: ${REDIRECT}"
 
 USER_ID="$(az ad signed-in-user show --query id -o tsv)"
@@ -209,6 +205,12 @@ if [ "${have_role}" = 0 ]; then
     retry az role assignment create --assignee-object-id "${USER_ID}" --assignee-principal-type User \
       --role "${OFFICER}" --scope "${VAULT_ID}" --output none
 fi
+# A dry run by someone without the role must not read the vault.
+VAULT_READ=1
+if [ "${DRY}" = 1 ] && [ "${have_role}" = 0 ]; then
+  VAULT_READ=0
+  say "the signed-in user does not hold the vault role yet: not reading ${VAULT}"
+fi
 if [ "${DRY}" != 1 ]; then
   say "waiting until the vault accepts the signed-in user"
   retry az keyvault secret list --vault-name "${VAULT}" --maxresults 1 --output none \
@@ -242,6 +244,11 @@ store_secret() {
   rm -f "${f}"
 }
 
+if [ "${VAULT_READ}" = 0 ]; then
+  store_secret dbr-web-secret ""
+  store_secret dbr-web-allowed-principal-ids ""
+  say "[dry-run] create a client secret for ${AUTH_APP} (one year) and store it"
+else
 if secret_absent dbr-web-secret; then
   store_secret dbr-web-secret "$(openssl rand -base64 48 | tr -d '\n')"
 else say "vault secret dbr-web-secret: kept"; fi
@@ -265,6 +272,7 @@ if secret_absent dbr-web-auth-client-secret || [ "${ROTATE}" = 1 ]; then
     new_secret=""
   fi
 else say "vault secret dbr-web-auth-client-secret: kept"; fi
+fi
 
 # ----------------------------------------------------------------- GitHub
 say "== GitHub variables"

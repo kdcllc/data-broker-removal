@@ -1,12 +1,12 @@
+# This stack owns the app's only resource group. The other stacks read it with a
+# data block, so identity is applied first and destroyed last.
 module "resource_group" {
   source = "../../modules/resource_group"
 
-  organization_name = var.organization_name
-  resource          = var.resource
-  environment       = var.environment
-  location          = var.location
-  name_segment      = "id"
-  tags              = var.tags
+  resource    = var.resource
+  environment = var.environment
+  location    = var.location
+  tags        = var.tags
 }
 
 module "user_assigned_identity" {

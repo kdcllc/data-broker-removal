@@ -1,8 +1,7 @@
-# Resource-group module. `name_segment` is empty in the single-RG layout and the
-# domain's rg_segment (kv, st, aca, ...) in the per-type layout, so one module
-# serves both: rg-{organization_name}-{resource}[-{name_segment}]-{environment}.
+# Resource-group module: rg-{resource}-{environment}. One group holds every stack of
+# the app, so prod is rg-dbr-prod.
 resource "azurerm_resource_group" "this" {
-  name     = join("-", compact(["rg", var.organization_name, var.resource, var.name_segment, var.environment]))
+  name     = "rg-${var.resource}-${var.environment}"
   location = var.location
   tags     = var.tags
 }

@@ -1,22 +1,14 @@
-module "resource_group" {
-  source = "../../modules/resource_group"
-
-  organization_name = var.organization_name
-  resource          = var.resource
-  environment       = var.environment
-  location          = var.location
-  name_segment      = "kv"
-  tags              = var.tags
-}
-
+# name_segment "app": purge protection holds the old name kv-kdcllc-dbr-prod for 30 days
+# after deletion, so the main vault takes a new name.
 module "key_vault" {
   source = "../../modules/key_vault"
 
   organization_name   = var.organization_name
   resource            = var.resource
   environment         = var.environment
+  name_segment        = "app"
   location            = var.location
-  resource_group_name = module.resource_group.resource_group.name
+  resource_group_name = data.azurerm_resource_group.this.name
   tags                = var.tags
 }
 
@@ -59,7 +51,7 @@ module "mail_key_vault" {
   environment         = var.environment
   name_segment        = "mail"
   location            = var.location
-  resource_group_name = module.resource_group.resource_group.name
+  resource_group_name = data.azurerm_resource_group.this.name
   tags                = var.tags
 }
 

@@ -62,7 +62,8 @@ case "$a" in
     n="$(arg_after --name $a)"; f="$(arg_after --file $a)"
     mkdir -p "$D/secrets"; cp "$f" "$D/secrets/$n"; stat -c %a "$f" > "$D/secrets/$n.mode" ;;
   "ad app show"*)
-    echo '{"signInAudience":"AzureADMyOrg","web":{"redirectUris":["https://ca-kdcllc-dbr-web-prod.test.eastus.azurecontainerapps.io/.auth/login/aad/callback"],"implicitGrantSettings":{"enableIdTokenIssuance":true}}}' ;;
+    u="$(cat "$D/redirect_uri" 2>/dev/null || echo https://dbr.moedim.dev/.auth/login/aad/callback)"
+    echo '{"signInAudience":"AzureADMyOrg","web":{"redirectUris":["'"$u"'"],"implicitGrantSettings":{"enableIdTokenIssuance":true}}}' ;;
   "ad app credential reset"*) echo "$CLIENT_SECRET_VALUE" ;;
   "rest --method GET"*) echo '[]' ;;
 esac
@@ -416,3 +417,60 @@ def test_web_auth_unreadable_secret_never_sets_the_ready_flag(box):
     assert "cannot read secret" in r.stderr
     assert box.count(r"^az keyvault secret set") == 0
     assert box.var("WEB_SECRETS_READY") is None
+
+
+NEW_URI = "https://dbr.moedim.dev/.auth/login/aad/callback"
+OLD_URI = (
+    "https://ca-kdcllc-dbr-web-prod.test.eastus.azurecontainerapps.io/.auth/login/aad/callback"
+)
+
+
+def redirect_args(box: Sandbox, verb: str) -> list[str]:
+    calls = [c for c in box.calls if c.startswith(f"az ad app {verb} ")]
+    assert len(calls) == 1, calls
+    values = re.findall(r"--web-redirect-uris (.*?)(?= --|$)", calls[0])
+    return [uri for value in values for uri in value.split()]
+
+
+def test_web_auth_new_registration_gets_exactly_the_new_redirect_uri(box):
+    (box.stub / "app_id").unlink()
+    (box.stub / "sp_id").unlink()
+    r = box.run(WEB_AUTH)
+    assert r.returncode == 0, r.stderr
+    assert redirect_args(box, "create") == [NEW_URI]
+    assert f"redirect URI: {NEW_URI}" in r.stdout
+    assert OLD_URI not in "\n".join(box.calls)
+
+
+def test_web_auth_registration_with_the_old_address_is_updated_to_the_new_one_alone(box):
+    (box.stub / "redirect_uri").write_text(OLD_URI)
+    r = box.run(WEB_AUTH)
+    assert r.returncode == 0, r.stderr
+    assert redirect_args(box, "update") == [NEW_URI]
+    assert box.count(r"^az ad app create") == 0
+
+
+def test_web_auth_registration_with_the_new_address_is_left_alone(box):
+    r = box.run(WEB_AUTH)
+    assert r.returncode == 0, r.stderr
+    assert box.count(r"^az ad app (create|update)") == 0
+
+
+def test_web_auth_web_host_overrides_the_default(box):
+    (box.stub / "app_id").unlink()
+    (box.stub / "sp_id").unlink()
+    r = box.run(WEB_AUTH, "--web-host", "other.example.test")
+    assert r.returncode == 0, r.stderr
+    assert redirect_args(box, "create") == ["https://other.example.test/.auth/login/aad/callback"]
+    assert "dbr.moedim.dev" not in "\n".join(box.calls)
+
+
+def test_web_auth_dry_run_without_the_vault_role_reads_no_secret_and_changes_nothing(box):
+    # No role assignment is listed, so the signed-in user lacks the vault role.
+    (box.stub / "secret_read_error").write_text("")  # a read would fail the run
+    r = box.run(WEB_AUTH, "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "does not hold the vault role yet: not reading" in r.stdout
+    assert box.count(r"^az keyvault secret") == 0
+    assert writes(box) == []
+    assert not list(box.stub.glob("var_*")) and not (box.stub / "secrets").exists()

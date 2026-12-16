@@ -9,20 +9,20 @@ subscription_id: "from the AZURE_SUBSCRIPTION_ID secret of the prod GitHub envir
 region_in_path: false
 region_in_name: false
 region_in_key: false
-resource_group_layout: per-type
-resource_group_name: rg-kdcllc-dbr-web-prod
+resource_group_layout: single
+resource_group_name: rg-dbr-prod
 working_directory: resources/web
 tfvars:
   prod: envs/prod.tfvars
 state_keys:
   prod: tfstate.dbr.web.prod
 module_sources:
-  - ../../modules/resource_group
   - ../../modules/container_app
   - ../../modules/container_app_auth
+  - ../../modules/container_app_custom_domain
 providers:
   - hashicorp/azurerm >= 5.0.0, < 6.0.0
-  - Azure/azapi >= 2.0.0, < 3.0.0 (sign-in and the ingress switch only)
+  - Azure/azapi >= 2.0.0, < 3.0.0 (sign-in, the ingress switch and the certificate binding only)
 upstream_domains:
   - identity
   - key-vaults
@@ -87,3 +87,22 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   image; openai; container-apps; the owner's secrets and GitHub variable `WEB_SECRETS_READY` = true,
   then key-vaults (applied again); then web. The mail vault is created by the first
   key-vaults apply, so it exists before container-apps and web read it.
+- **Custom domain.** The web UI is served at `https://dbr.moedim.dev`
+  (`modules/container_app_custom_domain`, after the whole auth module, so after sign-in
+  and external ingress). The zone `moedim.dev` (group `moedim-rg`) is only read with a
+  `data` block; it serves the owner's other sites, and the stack never creates or
+  changes it or any other record in it. The stack adds two records, TTL 300: TXT
+  `asuid.dbr` (the environment's verification ID) and CNAME `dbr` to
+  `<app>.<environment default domain>`. Then the custom domain (no certificate), a
+  free Azure managed certificate (CNAME validation) and an azapi PATCH that sends only
+  `customDomains` with `SniEnabled` and the certificate ID. On destroy a second action
+  sends `Disabled` first, because Azure refuses to delete a certificate in use. Azure
+  renews the certificate by itself while the CNAME stays. A wildcard record in the
+  zone points elsewhere; the `dbr` record overrides it.
+- **Sign-in at the custom domain.** The only redirect URI is
+  `https://dbr.moedim.dev/.auth/login/aad/callback` (output `web_auth_redirect_uri`),
+  so sign-in completes only there. The platform address still answers, with the
+  sign-in redirect.
+- **Binding is not self-healing.** The binding action is sent again only when its body
+  changes, so a binding lost in Azure does not come back on a plain re-apply. It needs
+  a one-off `-replace` of the action, which the deploy workflow does not offer.
