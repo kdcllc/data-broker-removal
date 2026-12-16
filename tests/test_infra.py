@@ -901,6 +901,15 @@ def test_no_stack_or_module_creates_a_dns_zone_and_the_only_records_are_the_two_
     assert 'data "azurerm_dns_zone"' in (WEB / "data.tf").read_text()
 
 
+def test_the_web_subdomain_is_one_plain_label_never_the_apex_or_the_wildcard():
+    block = _block((WEB / "variables.tf").read_text(), 'variable "web_subdomain"')
+    pattern = re.search(r'regex\("([^"]+)", var\.web_subdomain\)', block).group(1)
+    for good in ("dbr", "a", "my-app2"):
+        assert re.search(pattern, good), good
+    for bad in ("@", "*", "", "*.dbr", "a.b", "-a", "a-", "DBR", "x" * 64):
+        assert not re.search(pattern, bad), bad
+
+
 def test_the_hostname_in_tfvars_the_script_and_the_outputs_agree():
     tfvars = _code(WEB / "envs" / "prod.tfvars")
     zone = re.search(r'(?m)^dns_zone_name\s*=\s*"([^"]+)"', tfvars).group(1)
