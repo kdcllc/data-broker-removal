@@ -146,6 +146,6 @@ jobs:
             echo "Moved ${name} to ${GITHUB_SHA}"
           }
 
-          roll job "caj-${ORG}-${WORKLOAD}-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-aca-${ENVIRONMENT}"
-          roll job "caj-${ORG}-${WORKLOAD}-inbox-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-aca-${ENVIRONMENT}"
-          roll app "ca-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}" "rg-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}"
+          roll job "caj-${ORG}-${WORKLOAD}-${ENVIRONMENT}" "rg-${WORKLOAD}-${ENVIRONMENT}"
+          roll job "caj-${ORG}-${WORKLOAD}-inbox-${ENVIRONMENT}" "rg-${WORKLOAD}-${ENVIRONMENT}"
+          roll app "ca-${ORG}-${WORKLOAD}-web-${ENVIRONMENT}" "rg-${WORKLOAD}-${ENVIRONMENT}"

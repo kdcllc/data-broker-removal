@@ -9,15 +9,14 @@ subscription_id: "from the AZURE_SUBSCRIPTION_ID secret of the prod GitHub envir
 region_in_path: false
 region_in_name: false
 region_in_key: false
-resource_group_layout: per-type
-resource_group_name: rg-kdcllc-dbr-kv-prod
+resource_group_layout: single
+resource_group_name: rg-dbr-prod
 working_directory: resources/key-vaults
 tfvars:
   prod: envs/prod.tfvars
 state_keys:
   prod: tfstate.dbr.key-vaults.prod
 module_sources:
-  - ../../modules/resource_group
   - ../../modules/key_vault
   - ../../modules/role_assignment
   - ../../modules/role_assignments
@@ -30,7 +29,7 @@ One environment, `prod`. There is no dev environment.
 
 Two RBAC-only vaults with purge protection, both from `modules/key_vault`:
 
-- `kv-kdcllc-dbr-prod`, the main vault: the web UI's three secrets and anything else the owner adds by hand (whoever adds secrets needs Key Vault Secrets Officer on it, granted by hand). The household file stays on the file share, not here.
+- `kv-kdcllc-dbr-app-prod` (`name_segment = "app"`, 22 of Key Vault's 24 characters), the main vault. It has a new name because purge protection holds the old name, `kv-kdcllc-dbr-prod`, for 30 days after deletion. It holds the web UI's three secrets and anything else the owner adds by hand (whoever adds secrets needs Key Vault Secrets Officer on it, granted by hand). The household file stays on the file share, not here.
 - `kv-kdcllc-dbr-mail-prod` (`name_segment = "mail"`, 23 of Key Vault's 24 characters; the module checks the length), the mail vault: only the broker mailbox's settings, two secrets, one per side, each a JSON document written in one call: `dbr-mail-smtp` (host, port, username, password) and `dbr-mail-imap` (host, port, username, password, authserv_id). The web UI's Mailbox page writes them after a connection check; the jobs read them at run time. Terraform creates the vault and its two roles and never a secret (no `azurerm_key_vault_secret` anywhere), so no mail value is ever in Terraform state.
 
 On the mail vault, the web UI's identity holds **Key Vault Secrets Officer** (the smallest built-in role that can set a secret; it also reads them, which the connection check needs when the password is left blank, and its `Microsoft.KeyVault/vaults/secrets/*` data actions include `secrets/recover/action`, which the page uses when a deleted copy of a secret still holds the name) and the job's identity holds Key Vault Secrets User, both at the vault's scope.

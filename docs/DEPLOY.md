@@ -15,30 +15,37 @@ No subscription, tenant or client ID is ever committed; they live in GitHub secr
 
 ## What gets created
 
-| Stack | Resource group | Resources |
-| --- | --- | --- |
-| `identity` | `rg-kdcllc-dbr-id-prod` | `id-kdcllc-dbr-prod`, the job's managed identity, and `id-kdcllc-dbr-web-prod`, the web UI's |
-| `observability` | `rg-kdcllc-dbr-obs-prod` | `log-kdcllc-dbr-prod`, Log Analytics with a 0.5 GB daily cap |
-| `key-vaults` | `rg-kdcllc-dbr-kv-prod` | `kv-kdcllc-dbr-prod`, RBAC-only, purge protection; job can read secrets; the web UI can read only its own three, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
-| `container-registry` | `rg-kdcllc-dbr-acr-prod` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
-| `storage` | `rg-kdcllc-dbr-st-prod` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
-| `openai` | `rg-kdcllc-dbr-oai-prod` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
-| `container-apps` | `rg-kdcllc-dbr-aca-prod` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job (`dbr scheduled`, every 15 minutes) and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual; it reads only the IMAP settings) |
-| `monitoring` | `rg-kdcllc-dbr-mon-prod` | An email action group, an alert on failed job runs, and a monthly cost budget (default $25) for the app's resource groups |
-| `web` | `rg-kdcllc-dbr-web-prod` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment (see [Web UI](#web-ui)) |
+Everything lives in one resource group, `rg-dbr-prod`. The identity stack creates it;
+every other stack reads it with a `data` block. Terraform's state keeps its own group,
+`rg-kdcllc-tfstate-prod`, made by `scripts/setup-azure.sh`.
+
+| Stack | Resources |
+| --- | --- |
+| `identity` | The group `rg-dbr-prod`, `id-kdcllc-dbr-prod`, the job's managed identity, and `id-kdcllc-dbr-web-prod`, the web UI's |
+| `observability` | `log-kdcllc-dbr-prod`, Log Analytics with a 0.5 GB daily cap |
+| `key-vaults` | `kv-kdcllc-dbr-app-prod`, RBAC-only, purge protection; job can read secrets; the web UI can read only its own three, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
+| `container-registry` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
+| `storage` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
+| `openai` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
+| `container-apps` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job (`dbr scheduled`, every 15 minutes) and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual; it reads only the IMAP settings) |
+| `monitoring` | An email action group, an alert on failed job runs, and a monthly cost budget (default $25) for `rg-dbr-prod` and the state group |
+| `web` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment, served at `https://dbr.moedim.dev` with two DNS records in the owner's zone and a free managed certificate (see [Web UI](#web-ui)) |
 
 Key Vault, registry, storage and Azure OpenAI names are global. If one is taken, change
 `organization_name` in every `envs/prod.tfvars` to the same new value, run both setup
 scripts with `--org <new value>`, and use the new names in the commands below. If
 `setup-azure.sh` has already run, keep its state storage and pipeline identity: run it
 again with only `--acr-name acr<new value>dbrprod`, and use `--org` only for
-`setup-web-auth.sh`.
+`setup-web-auth.sh`. The group name `rg-dbr-prod` has no organization in it, so it does
+not change. The web address comes from three values in `resources/web/envs/prod.tfvars`
+(`dns_zone_name`, `dns_zone_resource_group_name`, `web_subdomain`) and, for sign-in,
+from the `--web-host` option of `setup-web-auth.sh`; the two must name the same host.
 
 Expected cost for one household: about $5 to $20 a month, mostly the Basic registry.
 The job runs inside the Container Apps free grant. The model is billed per token and
 is small for one household. The failed-job alert rule costs about $0.50 to $1.50 a
-month; that is an estimate, not a quote. The budget mails you at 80% and 100% of the
-amount, and does not stop anything.
+month; that is an estimate, not a quote. The budget covers `rg-dbr-prod` and the
+state group; it mails you at 80% and 100% of the amount, and does not stop anything.
 
 ## One-time setup
 
@@ -104,16 +111,18 @@ values; the plan is printed in the run's log only.
 Run each workflow with `terraform_action: apply`, in this order. A stack's plan fails
 until the stacks it reads from exist, which is expected.
 
-1. Terraform Identity, then Terraform Observability
+1. Terraform Identity first (it creates `rg-dbr-prod`), then Terraform Observability
 2. Terraform Key Vaults, Terraform Container Registry, Terraform Storage, Terraform OpenAI
 3. **Image** (builds and pushes `dbr:latest`)
 4. Terraform Container Apps
 5. Terraform Monitoring (if its first apply is after December 2026, first set
    `budget_start_date` in `resources/monitoring/envs/prod.tfvars` to the first day of the
    current month and merge that)
-6. `scripts/setup-web-auth.sh` (yours: see [Web UI](#web-ui))
+6. `scripts/setup-web-auth.sh` (yours: see [Web UI](#web-ui)); it needs only Terraform
+   Key Vaults to have been applied
 7. Terraform Key Vaults again (the web secrets are now ready)
-8. Terraform Web
+8. Terraform Web: it needs the DNS zone `moedim.dev` in the same subscription, and can
+   wait several minutes for the certificate
 9. Save the broker mailbox on the web UI's **Settings, Mailbox** page (see
    [Mail settings](#mail-settings))
 
@@ -172,7 +181,7 @@ Contributor** role on the storage account for this; give it to yourself once:
 az role assignment create --role "Storage File Data Privileged Contributor" \
   --assignee-object-id "$(az ad signed-in-user show --query id -o tsv)" \
   --assignee-principal-type User --output none \
-  --scope "$(az storage account show --name stkdcllcdbrprod --query id -o tsv)"
+  --scope "$(az storage account show --name stkdcllcdbrprod --resource-group rg-dbr-prod --query id -o tsv)"
 ```
 
 ```bash
@@ -244,7 +253,7 @@ web UI's **Run** page (it starts within 15 minutes), or start the inbox job by h
 
 ```bash
 az containerapp job start --name caj-kdcllc-dbr-inbox-prod \
-  --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
+  --resource-group rg-dbr-prod --query name -o tsv
 ```
 
 On your own computer there is no mail vault: set the `DBR_SMTP_*` and `DBR_IMAP_*`
@@ -253,26 +262,13 @@ nothing. Variables always win: a side whose host is set in the environment
 (`DBR_SMTP_HOST` or `DBR_IMAP_HOST`) is taken from the environment as a whole, never
 mixed with vault values.
 
-### On an existing deployment: adding the mail vault
-
-Run these once, in this order, after this change is merged:
-
-1. `scripts/setup-azure.sh` again (yours: it changes what the pipeline may grant). It
-   replaces the pipeline's RBAC administrator assignment with one whose condition also
-   allows Key Vault Secrets Officer; without it, the next step fails at the web UI's
-   role. Dry run first with `--dry-run`.
-2. **Terraform Key Vaults**: creates `kv-kdcllc-dbr-mail-prod` and the two roles.
-3. **Terraform Container Apps**: passes `DBR_MAIL_VAULT_URI` to both jobs, drops the
-   old Key Vault references for mail and creates the inbox job if it did not exist.
-4. **Terraform Web**: passes `DBR_MAIL_VAULT_URI` and `AZURE_CLIENT_ID` to the web UI.
-5. **Image**, if the merge did not already start one, so the apps run the new code.
-6. Save the mailbox on the Mailbox page. A new role can take a few minutes to reach
-   Key Vault; if the page says the vault could not be read, wait and try again.
+### Old mail settings
 
 The `MAIL_SECRETS_READY` GitHub variable is no longer read; you may delete it. Mail
-secrets you added by hand to `kv-kdcllc-dbr-prod` are no longer read either; delete
-them there once the Mailbox page has saved the mailbox (purge protection keeps them
-recoverable for the soft-delete period).
+secrets added by hand to a main vault are no longer read either; the Mailbox page is
+the only place to set them. A new role can take a few minutes
+to reach Key Vault; if the Mailbox page says the vault could not be read, wait and try
+again.
 
 ### Using a Gmail mailbox
 
@@ -396,7 +392,7 @@ To start the main job by hand instead (it then runs only what is due or requeste
 
 ```bash
 az containerapp job start --name caj-kdcllc-dbr-prod \
-  --resource-group rg-kdcllc-dbr-aca-prod --query name -o tsv
+  --resource-group rg-dbr-prod --query name -o tsv
 ```
 
 The job's log shows ids, dates and counts only, for example
@@ -406,22 +402,8 @@ The job's log shows ids, dates and counts only, for example
 `dbr check` once, start the job with `--args check` and the image, container name, CPU
 and memory as in [Alerts and budget](#alerts-and-budget).
 
-### On an existing deployment: adding the schedule and run requests
-
-Run these once, in this order, after this change is merged:
-
-1. **Image**, if the merge did not already start one, so the app and both jobs run this
-   commit's code (`dbr scheduled` and the Run page).
-2. **Terraform Container Apps**: switches the main job to `dbr scheduled` on a
-   15-minute cron. Changing a job's trigger from manual to scheduled makes Terraform
-   **replace** `caj-kdcllc-dbr-prod` (the plan shows it); the new job starts on
-   `dbr:latest`.
-3. **Terraform Web**: only a comment changed in that stack; apply it if you want state
-   and code to match. It grants nothing on the jobs.
-4. Open the Run page and pick a schedule (it is off until you do), or press a button
-   and watch the request clear within 15 minutes.
-
-`scripts/setup-azure.sh` does not need to be run again for this change.
+Changing a job's trigger from manual to scheduled makes Terraform replace the job; the
+plan shows it. A deployment made from this code already has the scheduled job.
 
 ## The send gate
 
@@ -468,12 +450,9 @@ on has no effect, and the Sending page says so. To stop sending at once, turn yo
 switch off on the Sending page: a running cycle reads it before its next request, and
 every later run reads it too.
 
-### On an existing deployment: adding the sending switch, brokers and letters
-
-Nothing to apply in Terraform. Run **Image** (if the merge did not already start it) so
-the app and the job run this code. The new settings start safe: your switch off, every
-broker on, no own words. Then read the Sending page, choose brokers and wording under
-Settings, and leave your switch off until you want it on.
+The new sending settings start safe: your switch off, every broker on, no own words.
+Read the Sending page, choose brokers and wording under Settings, and leave your switch
+off until you want it on.
 
 ## Web UI
 
@@ -487,6 +466,17 @@ household's own key of the [send gate](#the-send-gate). It scales to zero: when 
 looked for a while
 no replica runs and nothing is billed, and the first page after that takes a few
 seconds to start.
+
+It is served at **`https://dbr.moedim.dev`**, and sign-in completes only there: the
+app registration's one redirect URI is `https://dbr.moedim.dev/.auth/login/aad/callback`
+(Terraform's output `web_auth_redirect_uri`). The platform address
+(`<app>.<environment default domain>`) still answers and asks you to sign in, but sign-in
+completes only at the web address. Terraform writes two records in
+the zone `moedim.dev`, TTL 300, and nothing else in it: the TXT record `asuid.dbr` (the
+environment's verification ID) and the CNAME `dbr`, pointing at the platform address. The
+zone serves other sites and is only read, never changed; a wildcard record there is
+overridden by the `dbr` CNAME. Azure issues a free managed certificate for the host (CNAME
+validation) and renews it by itself while the CNAME stays.
 
 **Who gets in.** Two locks, both needed:
 
@@ -512,10 +502,14 @@ The web stack (`resources/web`, workflow **Terraform Web**) creates the app with
 **internal** ingress first, then puts built-in authentication in front of it, and only
 then switches ingress to external (an `azapi_resource_action` PATCH, run on apply,
 that depends on the authConfig and sends only that one setting). Terraform ignores
-later changes to that one setting on the app itself, so it never flips it back. On
-destroy the order reverses: ingress is patched back to
-internal before the authConfig is removed. At no point is the app reachable from the
-internet without sign-in.
+later changes to that one setting on the app itself, so it never flips it back. Only
+after that does the custom domain come: the two DNS records, the domain, the managed
+certificate and its binding (a second PATCH that sends only `customDomains`). On destroy
+the order reverses: the binding is turned off first (Azure refuses to delete a
+certificate in use), then the certificate, domain and records go, and ingress is patched
+back to internal before the authConfig is removed. At no point is the app reachable from
+the internet without sign-in. The binding action runs again only when its body changes,
+so a binding lost in Azure does not come back on a plain re-apply.
 
 The app has its own identity, `id-kdcllc-dbr-web-prod`, with only AcrPull on the
 registry, Key Vault Secrets User on each of its three secrets (scoped to the secret,
@@ -525,20 +519,22 @@ job's identity.
 
 ### One-time setup (yours: it is account security)
 
-**On an existing deployment, apply Terraform Identity first.** The Key Vaults and
-Container Registry stacks read the web identity `id-kdcllc-dbr-web-prod` to grant
-it its roles, so their plans fail until the identity stack has created it. The vault,
-the container apps environment and the registry must exist too.
+Terraform Identity comes first: it creates `rg-dbr-prod`, and the Key Vaults and
+Container Registry stacks read the web identity `id-kdcllc-dbr-web-prod` from it to
+grant it its roles, so their plans fail until it exists.
 
 Run `scripts/setup-web-auth.sh` (dry run first with `--dry-run`; `--yes` without a
-terminal). It needs `az`, `gh`, `jq` and `openssl`, and you need Key Vault Secrets
-Officer on the vault (the script gives it to you if you lack it). It:
+terminal). It needs only Terraform Key Vaults to have been applied, because it looks
+for the vault `kv-kdcllc-dbr-app-prod`. It needs `az`, `gh`, `jq` and `openssl`, and you
+need Key Vault Secrets Officer on the vault (the script gives it to you if you lack
+it). It:
 
 1. creates the app registration `dbr-web` for this directory only, with the redirect
-   URI built from the environment's domain and ID tokens on;
+   URI built from the web host (`--web-host`, default `dbr.moedim.dev`) and ID tokens
+   on;
 2. requires assignment on its enterprise application and assigns only you, so Entra
    itself turns everyone else away before the app is reached;
-3. stores three secrets in `kv-kdcllc-dbr-prod` without echoing them or leaving a
+3. stores three secrets in `kv-kdcllc-dbr-app-prod` without echoing them or leaving a
    newline: `dbr-web-secret` (signs the CSRF cookie), `dbr-web-allowed-principal-ids`
    (your own object ID) and `dbr-web-auth-client-secret` (a one-year client secret).
    It keeps ones that exist, so running it again does not rotate them;
@@ -557,8 +553,10 @@ Then, in order: run **Terraform Key Vaults** (a role assignment needs its scope 
 exist, so the per-secret grants for the web identity wait until the secrets exist and
 `WEB_SECRETS_READY` is `true`), run **Image** first if the image predates the web UI,
 and run **Terraform Web**. Without the three secrets and the grants, the app cannot read
-its secrets and its creation fails. Terraform Web prints `web_url`. Open it and accept
-Microsoft's one-time consent prompt as the directory's administrator.
+its secrets and its creation fails. Terraform Web needs the DNS zone in the same
+subscription, and can wait several minutes for the certificate. It prints `web_url`.
+Open `https://dbr.moedim.dev` and accept Microsoft's one-time consent prompt as the
+directory's administrator.
 
 The container runs `dbr web --host 0.0.0.0` (`dbr web` binds 127.0.0.1 unless told
 otherwise). In entra mode `dbr web` refuses to start unless `CONTAINER_APP_NAME` is set,
@@ -577,6 +575,11 @@ sign-in in front of it.
   `scripts/setup-web-auth.sh --rotate-client-secret`: it adds a new client secret to the
   registration and stores it as a new version of `dbr-web-auth-client-secret`. Then
   restart the revision (or let it scale to zero and back).
+- **The hostname.** Change it only after removing the old binding, because Azure refuses
+  to delete a certificate in use. Destroy **Terraform Web**, change the three values in
+  `resources/web/envs/prod.tfvars` and merge that, run
+  `scripts/setup-web-auth.sh --web-host <new host>`
+  (it moves the redirect URI), then apply **Terraform Web** again.
 - **Turning sending on** needs both keys of the [send gate](#the-send-gate); the Azure
   switch is not changed from the web UI.
 
@@ -597,7 +600,7 @@ To test the alert after Terraform Monitoring is applied, start the job once with
 command `dbr` does not have. It exits 2 before it reads anything:
 
 ```bash
-az containerapp job start --name caj-kdcllc-dbr-prod --resource-group rg-kdcllc-dbr-aca-prod \
+az containerapp job start --name caj-kdcllc-dbr-prod --resource-group rg-dbr-prod \
   --image acrkdcllcdbrprod.azurecr.io/dbr:latest --container-name main \
   --cpu 0.5 --memory 1Gi --args no-such-command --query name -o tsv
 ```
@@ -612,10 +615,88 @@ Azure retires model versions on its own schedule. When Azure moves the deployed 
 to a new version, set `model_version` in `resources/openai` to match, then apply
 Terraform OpenAI, so Terraform does not try to move it back.
 
+## Moving an existing deployment to one resource group
+
+An existing deployment made before the single group (nine groups named
+`rg-kdcllc-dbr-<segment>-prod`) is not changed in place: it is deleted and made again.
+The owner decides this, and an existing deployment applies Terraform Identity first in
+the new layout (step 7). Deleting the old groups **cannot be undone**: anything in
+them, the file share included, is lost once they go. The household file and the `state`
+folder are kept by a backup first. Run the steps in order.
+
+**Do not run Terraform Key Vaults on the old deployment before the teardown.** It would
+create the mail vault `kv-kdcllc-dbr-mail-prod` there, and deleting that vault in step 4
+would keep its name reserved for the soft-delete period. The new main vault is
+`kv-kdcllc-dbr-app-prod`, so it does not clash with the old `kv-kdcllc-dbr-prod`, which
+keeps its name reserved for the same reason.
+
+1. Merge the pull request. Nothing deploys by itself; leave the Image run the merge may
+   start waiting for your approval. Check that the DNS zone `moedim.dev` is in
+   `moedim-rg` in the deployment's subscription. Check too that the zone has no `dbr`
+   or `asuid.dbr` record (it would make the create fail) and no CAA record
+   that stops the certificate's issuer (check which authority issues Azure's managed
+   certificates and that any CAA record allows it).
+2. Stop the old scheduled job for good, and leave the web UI alone, so nothing changes
+   after the copy. `az containerapp job stop` is not enough: it ends one run, and the
+   schedule starts the next within 15 minutes. Delete the job `caj-kdcllc-dbr-prod`
+   (`az containerapp job delete`; it holds no data), and check that no inbox job run is
+   in progress. Then back up the household file and the `state` folder from the share to a new
+   dated folder under `~/.local/share/dbr/` with owner-only permissions (`chmod 700`),
+   and check the copy: file count, sizes and hashes.
+3. Set the `prod` environment variable `WEB_SECRETS_READY` to `false`. No script resets
+   it, and the first Key Vaults apply would otherwise grant roles on secrets that do
+   not exist yet.
+4. First check that `kv-kdcllc-dbr-mail-prod` exists neither live (`az keyvault list`)
+   nor deleted (`az keyvault list-deleted`). If it does, delete nothing and settle the
+   new mail vault's name first: a deleted vault keeps its name for the soft-delete
+   period. Then delete the nine old `rg-kdcllc-dbr-*-prod` groups, the old budget
+   `budget-kdcllc-dbr-prod` (it belongs to the subscription, so it survives the groups)
+   and purge the soft-deleted Azure OpenAI account (it holds its name). Afterwards check
+   that the old groups are gone (`az group list`).
+5. Delete the nine old state blobs `tfstate.dbr.<stack>.prod` in the `tfstate`
+   container (versions stay for 14 days). This needs Storage Blob Data Contributor on
+   the state container, which the setup script gives only to the pipeline: grant it to
+   yourself for this step and remove it after. The web state holds a destroy-time
+   request aimed at the deleted app, so a re-apply on the old state would fail.
+6. Run `scripts/setup-azure.sh`, dry run first: the mail vault's role needs its newer
+   role condition.
+7. Apply Terraform Identity (it creates `rg-dbr-prod`), then Observability, Key Vaults,
+   Container Registry, Storage and OpenAI.
+8. Grant yourself the Storage File Data Privileged Contributor role again on the new
+   storage account (the command in [Your household file](#your-household-file)); the
+   old assignment went with the old account. Then restore the household file and the
+   `state` folder to the new share `dbr-data`, at the same paths: `household.yaml` and
+   `state/` at its root. Check the restored copy against the backup (file count, sizes
+   and hashes) before step 9, because the job starts by itself after that.
+9. Run **Image** (the registry is new and empty): approve the run left waiting in step
+   1, or start one if there is none. Then apply Container Apps and Monitoring. Before
+   Monitoring, check that `budget_start_date` in its tfvars is the first day of the
+   current month.
+10. Run `scripts/setup-web-auth.sh`, dry run first; it sets `WEB_SECRETS_READY` to
+    `true` and moves the redirect URI to `https://dbr.moedim.dev`. Apply Key Vaults
+    again, then Web (the certificate can take several minutes).
+11. Check: the contents of `rg-dbr-prod`, `https://dbr.moedim.dev` (certificate and
+    sign-in), that the web UI shows your family and history, one job run, and that
+    sending is off. Save the broker mailbox again on **Settings, Mailbox** (the new
+    mail vault is empty). Then remove the old client secret
+    of the `dbr-web` app registration (the new vault started empty, so step 10 added a
+    second one); list its secrets and remove the older one.
+
+**If a step fails**, repeat that step and go on from there: applies continue from where
+they stopped. Never go back to steps 3 to 5 once step 7 has started: the new state
+blobs and the new budget have the same names as the old ones, so repeating them would
+delete the new ones. Never repeat step 8 once a job has run in step 9: it would
+overwrite newer state. Never repeat step 2 once step 4 has started: the old share is
+gone, and a new backup could overwrite the good one. Keep the backup until step 11
+passes, and treat everything in the old groups as lost.
+
 ## Tearing down
 
 Run the same workflows with `terraform_action: destroy` and the `confirm_destroy`
 box ticked, in reverse order: Terraform Web, Terraform Monitoring, Terraform
 Container Apps, Terraform OpenAI, Terraform Storage, Terraform Container Registry,
-Terraform Key Vaults, Terraform Observability, Terraform Identity. Key Vault purge protection keeps the vault name
-reserved for the soft-delete period.
+Terraform Key Vaults, Terraform Observability, Terraform Identity. Identity goes last,
+because it deletes `rg-dbr-prod`. Purge protection keeps both vault names,
+`kv-kdcllc-dbr-app-prod` and `kv-kdcllc-dbr-mail-prod`, reserved for the soft-delete
+period. Terraform Web removes its two DNS records and the certificate; the zone itself
+is not touched.

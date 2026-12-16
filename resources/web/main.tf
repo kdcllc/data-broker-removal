@@ -1,14 +1,3 @@
-module "resource_group" {
-  source = "../../modules/resource_group"
-
-  organization_name = var.organization_name
-  resource          = var.resource
-  environment       = var.environment
-  location          = var.location
-  name_segment      = "web"
-  tags              = var.tags
-}
-
 # The owner's web UI: the job's image, `dbr web`, behind Entra sign-in. It never
 # sends, searches, opens links, starts a job or changes the send gate. It writes the
 # household file and the household's settings file (the schedule and the Run page's
@@ -20,7 +9,8 @@ module "resource_group" {
 # Order of creation, so it is never public without sign-in:
 #   1. the app, with internal ingress (modules/container_app);
 #   2. built-in authentication in front of it (modules/container_app_auth);
-#   3. only then its ingress switched to external (same module, after step 2).
+#   3. only then its ingress switched to external (same module, after step 2);
+#   4. only then its custom domain, with a managed certificate (after all of the above).
 locals {
   web_secret_names = {
     "web-secret"                               = var.web_secret_kv_name
@@ -36,7 +26,7 @@ module "web_app" {
   resource            = var.resource
   environment         = var.environment
   name_segment        = "web"
-  resource_group_name = module.resource_group.resource_group.name
+  resource_group_name = data.azurerm_resource_group.this.name
   tags                = var.tags
 
   container_app_environment_id = data.azurerm_container_app_environment.this.id
@@ -86,4 +76,23 @@ module "web_auth" {
   tenant_id                     = data.azurerm_client_config.current.tenant_id
   client_secret_setting_name    = "microsoft-provider-authentication-secret"
   unauthenticated_client_action = "RedirectToLoginPage"
+}
+
+# The hostname dbr.<zone>: two DNS records, the domain, a free managed certificate
+# and the binding. Depends on the whole auth module so the domain is added only once
+# sign-in is in place and ingress is external, and removed first on destroy.
+module "web_custom_domain" {
+  source = "../../modules/container_app_custom_domain"
+
+  container_app_id             = module.web_app.id
+  container_app_name           = module.web_app.name
+  container_app_environment_id = data.azurerm_container_app_environment.this.id
+  dns_zone_name                = data.azurerm_dns_zone.this.name
+  dns_zone_resource_group_name = data.azurerm_dns_zone.this.resource_group_name
+  subdomain                    = var.web_subdomain
+  verification_id              = data.azurerm_container_app_environment.this.custom_domain_verification_id
+  environment_default_domain   = data.azurerm_container_app_environment.this.default_domain
+  tags                         = var.tags
+
+  depends_on = [module.web_auth]
 }

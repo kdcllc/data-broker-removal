@@ -302,8 +302,9 @@ On Azure it runs as a scale-to-zero container app behind Entra ID sign-in, for t
 signed-in owner only (`DBR_WEB_ALLOWED_PRINCIPAL_IDS`), from its own Terraform stack
 (`resources/web`) with its own identity. It is created internal and opened to the
 internet only after sign-in is in place, and in that mode `dbr web` refuses to start
-outside Azure Container Apps. Setup: see the "Web UI" section of
-[docs/DEPLOY.md](docs/DEPLOY.md).
+outside Azure Container Apps. All the app's resources live in one resource group,
+`rg-dbr-prod`, and the web UI is served at `https://dbr.moedim.dev`. Setup: see the
+"Web UI" section of [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Status
 
