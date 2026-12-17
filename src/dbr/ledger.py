@@ -106,6 +106,11 @@ ANSWERS: frozenset[LetterKind] = frozenset(
         LetterKind.ANSWER_REFUSED,
     }
 )
+_HOLDS_WITHOUT_DETAIL = {
+    ReplyKind.NEEDS_INFO,
+    ReplyKind.REJECTED,
+    ReplyKind.NEEDS_CONFIRMATION,
+}
 _ASKS = {
     ReplyDetail.ID,
     ReplyDetail.FORM,
@@ -529,6 +534,9 @@ def _reply(
         else:
             t.pending_answer = detail
         return ReplyEffect.ASKED
+    if detail is None and kind in _HOLDS_WITHOUT_DETAIL:
+        t.hold_at = now
+        return ReplyEffect.HELD
     return ReplyEffect.RECORDED
 
 

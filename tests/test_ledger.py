@@ -1489,3 +1489,20 @@ def test_random_walk_keeps_the_invariants(tmp_path: Path, monkeypatch: pytest.Mo
         for related, verified in ((True, True), (True, False), (False, True), (False, False)):
             assert (LetterKind.LISTING, related, verified, how) in seen
             assert (LetterKind.RELISTED, related, verified, how) in seen
+
+
+@pytest.mark.parametrize(
+    "kind", [ReplyKind.NEEDS_INFO, ReplyKind.REJECTED, ReplyKind.NEEDS_CONFIRMATION]
+)
+def test_verified_reply_without_a_detail_holds_and_rebuilds_the_same(tmp_path: Path, kind) -> None:
+    led = ledger(tmp_path)
+    send_first(led)
+    assert reply(led, kind, None, "k1", T0 + DAY) is ReplyEffect.HELD
+    t = led.thread(KEY)
+    assert t.state is ThreadState.SENT and t.hold_at == T0 + DAY and t.pending_answer is None
+    assert ledger(tmp_path).thread(KEY) == t
+    # with a detail it behaves as before: an ask is asked, not held
+    led2 = ledger(tmp_path / "b")
+    send_first(led2)
+    eff = reply(led2, ReplyKind.NEEDS_INFO, ReplyDetail.ID, "k1", T0 + DAY)
+    assert eff is ReplyEffect.ASKED and led2.thread(KEY).hold_at is None
