@@ -1,8 +1,8 @@
 {
   "skills": {
     "agent-kit": {
-      "commit": "187c1fbbac5db6c9d710e8f7eed26b30f373fed5",
-      "computedHash": "34964f6a082b141e7bc9a20d531771302d4dce80710a55d40935cd6c4253f874",
+      "commit": "44ebfa4273a40aa76e5fc18b869c5930ad04fb8c",
+      "computedHash": "71356c91babc7208e917f106474485a3cbf2c872c941fc4dfe6f17ae434640ae",
       "skillPath": "skills/agent-kit/SKILL.md",
       "source": "kdcllc/skills",
       "sourceType": "github"
