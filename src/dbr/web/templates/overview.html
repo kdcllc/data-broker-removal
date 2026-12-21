@@ -24,6 +24,7 @@ Terraform, changed only with the owner's yes) and your own switch, on the
   <dt>Last inbox run (UTC)</dt><dd>{{ status.last_inbox_at if status and status.last_inbox_at else "none yet" }}</dd>
   {% if ctx.household %}<dt>Household</dt><dd>{{ ctx.household.id }}</dd>{% endif %}
 </dl>
+{% if status and status.ledger_problem %}<p class="notice">{{ status.ledger_problem }}</p>{% endif %}
 {% if status and status.unreadable_lines %}<p class="notice">{{ status.unreadable_lines }} evidence line(s) could not be read and were left out.</p>{% endif %}
 
 {% if rows %}
@@ -50,8 +51,10 @@ Terraform, changed only with the owner's yes) and your own switch, on the
   {% endfor %}
   </tbody>
 </table>
-<p class="small">Waiting: requests written and not yet confirmed or rejected (held,
-sent, or asking for more). Blocked / skipped: broker searches that were blocked, have no
+<p class="small">Where the request ledger has a request, its state decides the counts.
+Waiting: requests written and not yet closed (queued, sent, not certain it was sent, or
+asking for more); a reminder, an answer or a held or failed follow-up never changes a
+sent request's state. Blocked / skipped: broker searches that were blocked, have no
 search flow yet or failed, and requests with no channel. Confirmed counts only replies
 from an authenticated broker sender.</p>
 {% elif ctx.household %}

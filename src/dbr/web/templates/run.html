@@ -28,11 +28,15 @@ broker's own site, and only with your yes.</p>
 {% if ctx.household %}
 <dl class="facts">
   {% for r in runs %}
-  <dt>{{ "Last cycle" if r.work == "cycle" else "Last inbox read" }}</dt>
+  <dt>{{ "Last cycle" if r.work == "cycle" else ("Last letters pass" if r.work == "letters" else "Last inbox read") }}</dt>
   <dd>{% if r.state == "never" %}never{% elif r.state == "invalid" %}started at {{ r.started }}: not valid (ahead of this clock), ignored{% else %}started at {{ r.started }}; {% if r.state == "finished" %}finished at {{ r.finished }}, exit code {{ r.exit }}{% elif r.state == "running" %}not finished yet{% else %}did not finish (no end recorded within {{ timeout_minutes }} minutes){% endif %}{% endif %}</dd>
   {% endfor %}
   <dt>Next scheduled cycle</dt><dd>{% if stored and stored.schedule != "off" %}{% if next_cycle %}at the first check on or after {{ next_cycle.isoformat() }} (UTC){% else %}at the next check{% endif %}{% else %}none (schedule off){% endif %}</dd>
 </dl>
+
+<p class="small">The letters pass sends the queued letters once a day: follow-ups that
+are due first, then listing letters, then direct letters. At most {{ daily_limit }} letters
+go a day, all kinds together; the rest wait for the next day. It has no button here.</p>
 
 <h2>Start now</h2>
 {% if requests %}
