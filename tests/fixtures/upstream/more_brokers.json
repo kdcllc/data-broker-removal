@@ -1,0 +1,8 @@
+{
+ "about": "Fictional corrections for the importer tests.",
+ "brokers": [],
+ "dead": {"dead@epsilon.test": "Fictional: this mailbox does not exist."},
+ "found": {"ca-1007": {"name": "Eta Found LLC", "email": "privacy@eta.test", "rights_url": "https://www.eta.test/privacy-request", "preferred": true, "checked": "2026-12-01", "why": "Fictional."}},
+ "left_out": {"ca-1006": {"name": "Zeta Gone Inc.", "checked": "2026-12-01", "why": "Fictional: the company is gone."}},
+ "same": {}
+}

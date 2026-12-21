@@ -117,6 +117,7 @@ STATUS_LABELS = {
     "error": "error",
     "requested": "requested",
     "held": "held",
+    "deferred": "held back (daily limit)",
     "sent": "sent",
     "skipped": "skipped",
     "failed": "failed",

@@ -134,9 +134,10 @@ class MatchExecutor(Executor):
 
 
 class RequestExecutor(Executor):
-    def __init__(self, requester: RequestAgent) -> None:
+    def __init__(self, requester: RequestAgent, evidence: EvidenceLog | None = None) -> None:
         super().__init__(id="request")
         self.requester = requester
+        self.evidence = evidence
 
     @handler
     async def run(self, batch: MatchBatch, ctx: WorkflowContext[ActionBatch]) -> None:
@@ -146,6 +147,20 @@ class RequestExecutor(Executor):
             for m in batch.results
             if m.decision is Decision.FILE
         ]
+        # Registered brokers: one request per person, no listing needed.
+        registry = self.requester.registry(
+            batch.request.household, batch.request.brokers, batch.request.disabled_brokers
+        )
+        if self.evidence is not None and registry:
+            # One line, counts only: each request also gets its own outbox line.
+            self.evidence.write(
+                "registry",
+                cycle_id=batch.request.cycle_id,
+                status="requests written",
+                count=len(registry),
+                broker_count=len({a.broker_id for a in registry}),
+            )
+        actions.extend(registry)
         await ctx.send_message(
             ActionBatch(
                 request=batch.request,
@@ -193,7 +208,7 @@ def build_workflow(
 ) -> Workflow:
     s = ScoutExecutor(scout, evidence)
     m = MatchExecutor(matcher, evidence)
-    r = RequestExecutor(requester)
+    r = RequestExecutor(requester, evidence)
     o = OutboxExecutor(outbox)
     storage = None
     if checkpoint_dir is not None:

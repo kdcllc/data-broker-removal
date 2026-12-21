@@ -32,26 +32,54 @@ reviewed apply; see <code>docs/DEPLOY.md</code>, "The send gate". This page cann
 
 {% if ctx.household and preview %}
 <h2>Letters the next cycle would send</h2>
-<p class="small">A letter goes only for a listing a cycle finds and decides is this
-person, and only by email for now. No listing page is saved, so each letter below shows
+<p class="small">To a people-search site, a letter goes only for a listing a cycle finds
+and decides is this person; to a registered data broker, one goes for each person (see
+below). Only by email for now. No listing page is saved, so each letter below shows
 an <strong>example listing</strong> line where the page of a found listing would be:
 the evidence log keeps ids only and a cycle's results are cleared when it ends. Making
 this preview visits no site and sends nothing.{% if preview.last_cycle %} Counts of listings
 marked for removal are from the latest cycle, {{ preview.last_cycle }}.{% endif %}</p>
 {% if preview.letters %}
+<h3>People-search sites</h3>
 {% for letter in preview.letters %}{% include "_letter.html" %}{% endfor %}
-{% else %}
+{% elif not preview.registry_letters %}
 <p><strong>No letter would go yet:</strong> no broker that is on for this household has a
 removal email in the catalog. Each person's letter would read like this one, to an
 example broker:</p>
 {% for letter in preview.samples %}{% include "_letter.html" %}{% endfor %}
 {% endif %}
 
-{% if preview.skipped_people or preview.skipped_brokers %}
+{% if preview.registry_letters %}
+<h3>Registered data brokers</h3>
+<p class="small">Registered data brokers (from the state data broker registries) hold
+data without a people-search page, so each person below gets a letter to each of them
+without a listing being found first: {{ preview.registry_letters|length }} letters in all.
+Each person's letters read the same apart from the broker's name in the subject; one is
+shown, and the brokers are listed under it. At most the daily send limit goes out each
+day (UTC); the rest go on later days, and no broker is written to twice for the same
+person within 45 days.</p>
+{% for group in preview.registry_summary %}
+<section class="registry">
+  <h4>{{ group.person_name }}: {{ group.count }} letter(s)</h4>
+  {% with letter = group.sample %}{% include "_letter.html" %}{% endwith %}
+  <details>
+    <summary>The {{ group.count }} broker(s) {{ group.person_name }}'s letter goes to</summary>
+    <ul class="small">{% for name in group.broker_names %}<li>{{ name }}</li>{% endfor %}</ul>
+  </details>
+</section>
+{% endfor %}
+{% endif %}
+
+{% if preview.skipped_people or preview.skipped_brokers or preview.registry_skipped %}
 <h2>Skipped</h2>
 <ul>
 {% for name, why in preview.skipped_people %}<li>{{ name }}: {{ why }}</li>{% endfor %}
 {% for name, why in preview.skipped_brokers %}<li>{{ name }}: {{ why }}</li>{% endfor %}
+{% for why, count, names in preview.registry_skip_counts %}
+<li>{{ count }} registered broker(s): {{ why }}
+  <details><summary>Which</summary><ul class="small">{% for name in names %}<li>{{ name }}</li>{% endfor %}</ul></details>
+</li>
+{% endfor %}
 </ul>
 {% endif %}
 <p class="small">Change the wording in <a href="/settings/letters">Settings, Letters</a>

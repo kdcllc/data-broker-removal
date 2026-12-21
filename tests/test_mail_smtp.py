@@ -233,3 +233,62 @@ async def test_gmail_settings_send_over_starttls_on_587(household):
     assert type(smtp) is FakeSMTP and (smtp.host, smtp.port) == ("smtp.gmail.com", 587)
     assert smtp.calls.index("starttls") < smtp.calls.index("login") < smtp.calls.index("send")
     assert smtp.starttls_context.verify_mode is ssl.CERT_REQUIRED
+
+
+# --- the provider's sending limit (ported from f-ck_data_brokers' outbound.py) ------------
+
+
+@pytest.mark.parametrize(
+    ("answer", "limited"),
+    [
+        ((451, b"4.7.1 Try again later"), True),
+        ((421, b"Service not available"), True),
+        ((550, b"5.7.1 Daily sending quota exceeded"), True),
+        ((521, "Spamschutz: Der Versand ist auf 50 E-Mails pro Stunde begrenzt"), True),
+        ((550, b"5.1.1 The email account that you tried to reach does not exist"), False),
+        ((553, b"5.1.3 Invalid address"), False),
+        ("not a tuple", False),
+    ],
+)
+def test_sending_limit_reads_the_server_answer(answer, limited):
+    from dbr.mail.smtp import sending_limit
+
+    assert sending_limit(answer) is limited
+
+
+def test_limited_reads_smtp_errors():
+    from dbr.mail.smtp import limited
+
+    refused = smtplib.SMTPRecipientsRefused({"p@x.test": (450, b"4.2.1 rate limited")})
+    assert limited(refused)
+    gone = smtplib.SMTPRecipientsRefused({"p@x.test": (550, b"5.1.1 user unknown")})
+    assert not limited(gone)
+    assert limited(smtplib.SMTPDataError(452, b"Too many emails sent today"))
+    assert limited(smtplib.SMTPSenderRefused(451, b"Throttled", "from@x.test"))
+    assert not limited(smtplib.SMTPDataError(554, b"Message rejected"))
+    assert not limited(ConnectionError("down"))
+
+
+async def test_a_provider_limit_is_raised_as_sending_limit_without_the_server_text(monkeypatch):
+    from dbr.mail import SendingLimit
+
+    def refuse(self, msg):
+        raise smtplib.SMTPDataError(452, f"quota exceeded for {PASSWORD}".encode())
+
+    monkeypatch.setattr(FakeSMTP, "send_message", refuse)
+    with pytest.raises(SendingLimit) as caught:
+        await send(transport())
+    assert PASSWORD not in str(caught.value) and "quota" not in str(caught.value)
+    assert caught.value.__context__ is None and caught.value.__cause__ is None
+
+
+async def test_an_unknown_recipient_is_an_ordinary_failure(monkeypatch):
+    from dbr.mail import SendingLimit
+
+    def refuse(self, msg):
+        raise smtplib.SMTPRecipientsRefused({"x@broker.test": (550, b"5.1.1 user unknown")})
+
+    monkeypatch.setattr(FakeSMTP, "send_message", refuse)
+    with pytest.raises(MailError) as caught:
+        await send(transport())
+    assert not isinstance(caught.value, SendingLimit)

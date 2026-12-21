@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from dbr import cli
+from dbr.evidence import EvidenceLog
 from dbr.household_settings import (
     HouseholdSettings,
     Schedule,
@@ -505,3 +506,115 @@ def test_the_inbox_step_reads_only_the_imap_document(tmp_path, monkeypatch, caps
     out = capsys.readouterr().out
     assert store.reads == [IMAP_SECRET]
     assert "the mailbox is not set up yet" in out and "cycle: starting" in out
+
+
+# --- a backlog of letters held back by a send limit ---------------------------------------
+
+
+def test_a_backlog_runs_a_cycle_on_a_later_utc_day_whatever_the_schedule(tmp_path, steps, capsys):
+    yesterday = NOW - timedelta(days=1)
+    _write(
+        tmp_path,
+        schedule=Schedule.OFF,
+        send_backlog_at=yesterday,
+        last_cycle_started_at=yesterday,
+    )
+    assert _scheduled(tmp_path) == 0
+    assert steps.names == ["cycle"]
+    assert "cycle: starting (backlog)" in capsys.readouterr().out
+    assert load_settings(tmp_path, HID).last_cycle_started_at == NOW
+
+
+def test_a_backlog_waits_for_the_next_utc_day(tmp_path, steps, capsys):
+    earlier_today = NOW - timedelta(hours=3)
+    _write(
+        tmp_path,
+        schedule=Schedule.OFF,
+        send_backlog_at=earlier_today,
+        last_cycle_started_at=earlier_today,
+    )
+    assert _scheduled(tmp_path) == 0
+    assert steps.calls == []
+
+
+def test_a_backlog_runs_before_the_weekly_schedule_is_due(tmp_path, steps, capsys):
+    yesterday = NOW - timedelta(days=1)
+    _write(
+        tmp_path,
+        schedule=Schedule.WEEKLY,
+        send_backlog_at=yesterday,
+        last_cycle_started_at=yesterday,
+        last_inbox_started_at=NOW,
+    )
+    assert _scheduled(tmp_path) == 0
+    assert steps.names == ["cycle"] and "(backlog)" in capsys.readouterr().out
+
+
+def test_no_backlog_no_extra_cycle(tmp_path, steps):
+    _write(
+        tmp_path,
+        schedule=Schedule.WEEKLY,
+        last_cycle_started_at=NOW - timedelta(days=1),
+        last_inbox_started_at=NOW,
+    )
+    assert _scheduled(tmp_path) == 0
+    assert steps.calls == []
+
+
+def test_held_back_letters_go_out_on_later_days_and_never_twice(tmp_path, monkeypatch, capsys):
+    """End to end on fixtures: both keys on, a daily limit of 3, five letters (four
+    registry letters and one found listing). Day one sends three and records a backlog;
+    the next day's check runs a cycle that sends the other two, skips the three already
+    sent, and clears the backlog."""
+    import dbr.evidence
+    from dbr.outbox import RecordingTransport
+
+    from .conftest import household_switch_on
+
+    catalog = FIXTURES / "registry_catalog.yaml"
+    clock = [NOW]
+    monkeypatch.setattr(cli, "_now", lambda: clock[0])
+    monkeypatch.setattr(dbr.evidence, "utcnow", lambda: clock[0])
+    monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
+    monkeypatch.setenv("DBR_DAILY_SEND_LIMIT", "3")
+    transport = RecordingTransport()
+    monkeypatch.setattr(cli, "smtp_from_settings", lambda settings, household: transport)
+    household_switch_on(tmp_path, catalog=catalog)
+    cycle = (
+        "--catalog",
+        str(catalog),
+        "--searcher",
+        "fixtures",
+        "--fixtures",
+        str(FIXTURES / "search"),
+    )
+
+    run = ["run", "--household", str(EXAMPLE), "--data-dir", str(tmp_path), *cycle]
+    assert cli.main(run) == 0
+    out = capsys.readouterr().out
+    assert len(transport.sent) == 3
+    assert "held back for a later day: 2" in out and "Sending: on" in out
+    assert load_settings(tmp_path, HID).send_backlog_at == NOW
+
+    # Later the same UTC day the check runs nothing (the schedule is off).
+    clock[0] = NOW + timedelta(hours=2)
+    assert _scheduled(tmp_path, *cycle) == 0
+    assert len(transport.sent) == 3
+
+    # The next UTC day: a cycle for the backlog.
+    clock[0] = NOW + timedelta(days=1)
+    assert _scheduled(tmp_path, *cycle) == 0
+    out = capsys.readouterr().out
+    assert "cycle: starting (backlog)" in out
+    assert len(transport.sent) == 5
+    assert len({(m["to"], m["subject"]) for m in transport.sent}) == 5  # none twice
+    assert load_settings(tmp_path, HID).send_backlog_at is None
+    statuses = [x["status"] for x in EvidenceLog(tmp_path, HID).read() if x["step"] == "outbox"]
+    assert statuses.count("sent") == 5 and statuses.count("deferred") == 2
+    assert statuses.count("skipped") == 3  # the day-one letters, already sent
+    assert not any(n in out for n in NAMES)
+
+    # A day later nothing is due, and nothing is sent again.
+    clock[0] = NOW + timedelta(days=2)
+    assert _scheduled(tmp_path, *cycle) == 0
+    assert len(transport.sent) == 5

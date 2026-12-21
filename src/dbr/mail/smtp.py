@@ -8,12 +8,18 @@ login, so nothing is ever sent in plaintext. Blocking smtplib runs in a worker t
 The Message-ID header carries the alias domain (receivers expect the sender's domain
 there), but ``send`` returns only an opaque id, ``sha256(Message-ID)[:16]``, so the
 alias address or domain never reaches the Outbox's status or the evidence log.
+
+A provider's sending limit (a temporary 4xx refusal, or one whose text speaks of a
+limit) is raised as ``dbr.mail.SendingLimit``, so the Outbox stops the rest of the batch
+for the day instead of recording a failure per letter. The detection is ported from
+f-ck_data_brokers' ``outbound.py`` (MIT; see ``THIRD_PARTY_NOTICES.md``).
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import smtplib
 import ssl
 from collections.abc import Iterator
@@ -22,13 +28,42 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from typing import TYPE_CHECKING
 
-from dbr.mail import MailError, has_line_break
+from dbr.mail import MailError, SendingLimit, has_line_break
 
 if TYPE_CHECKING:
     from dbr.config import Settings
     from dbr.models import Household
 
 IMPLICIT_TLS_PORT = 465
+
+
+# Ported from f-ck_data_brokers (outbound.py, LIMIT_WORDS and sending_limit, commit
+# 77505d6b267a53fdd7393f5c21238133a2e777f6): a provider refusing to send more is not a
+# dead broker address. Posteo, for one, answers a new account's 51st mail in an hour
+# with a 5xx that speaks of a limit, at the step where a server says an address does not
+# exist; a temporary refusal (4xx) or one that speaks of a limit stops the run.
+LIMIT_WORDS = r"limit|begrenzt|quota|\brate\b|too many|exceed|try again later|temporar|throttl"
+
+
+def sending_limit(answer: object) -> bool:
+    """Whether an SMTP answer ``(code, text)`` is the provider's sending limit."""
+    if isinstance(answer, tuple) and len(answer) == 2:
+        code, text = answer
+    else:
+        code, text = 0, b""
+    said = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
+    number = code if isinstance(code, int) else 0
+    return 400 <= number < 500 or bool(re.search(LIMIT_WORDS, said, re.IGNORECASE))
+
+
+def limited(problem: BaseException) -> bool:
+    """Whether an error from the mail server is the provider's sending limit."""
+    if isinstance(problem, smtplib.SMTPRecipientsRefused):
+        answers = list(problem.recipients.values())
+        return bool(answers) and all(sending_limit(a) for a in answers)
+    if isinstance(problem, smtplib.SMTPResponseException):
+        return sending_limit((problem.smtp_code, problem.smtp_error))
+    return False
 
 
 class StartTlsMissing(MailError):
@@ -89,12 +124,17 @@ class SmtpTransport:
 
     def _send_blocking(self, msg: EmailMessage) -> None:
         failure: str | None = None
+        limit = False
         try:
             self._deliver(msg)
         except MailError:
             raise
         except Exception as exc:  # noqa: BLE001 - server text can echo credentials
             failure = type(exc).__name__
+            limit = limited(exc)
+        if limit:
+            # A fixed message: the server's text is not kept.
+            raise SendingLimit("smtp provider sending limit")
         if failure is not None:
             # Raised outside the handler, so the server's error (and its text) is not
             # even kept as this error's context.

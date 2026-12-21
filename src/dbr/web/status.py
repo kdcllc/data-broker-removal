@@ -81,7 +81,7 @@ def _outbox_state(status: str, reason: str) -> str:
     if status == "held":
         # Held by the send gate, or written and waiting for a channel to carry it.
         return "held" if reason == "sending is off" else "requested"
-    return status or "requested"  # skipped, failed
+    return status or "requested"  # skipped, failed, deferred (held back for a later day)
 
 
 @dataclass
@@ -148,6 +148,10 @@ def build_status(lines: list[dict[str, Any]], unreadable: int = 0) -> Status:
             requests[person].add(key)
             if state == "sent":
                 sent[person].add(key)
+            elif key in sent[person]:
+                # A request once sent stays sent: a later cycle's line for it (the
+                # outbox's "already sent within 45 days") does not undo that.
+                state = "sent"
             request_state[key] = (person, state)
             by_ref[(broker, key[:10].lower())] = (person, key)
             cell_request[(person, broker)] = state

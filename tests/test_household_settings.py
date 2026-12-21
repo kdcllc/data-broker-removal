@@ -418,3 +418,40 @@ def test_a_bad_owner_choice_reads_as_its_default_with_a_note_and_no_value(tmp_pa
     assert not s.sending_requested
     for word in ("maybe", "soon", "Avery", "Spokeo", "avery@"):
         assert word not in s.notes[0]
+
+
+# --- a backlog of letters held back by a send limit ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("held", "started", "due"),
+    [
+        (None, None, False),
+        (_at(1), None, True),
+        (_at(1), _at(1), True),
+        (_at(1), _at(hours=1), False),  # a cycle already started today
+        (_at(hours=1), _at(1), False),  # held back today: tomorrow
+        (NOW + timedelta(hours=2), _at(1), False),  # ahead of this clock: not valid
+    ],
+)
+def test_backlog_due(held, started, due):
+    s = HouseholdSettings(household_id=HID, send_backlog_at=held, last_cycle_started_at=started)
+    assert s.backlog_due(NOW) is due
+    assert (s.cycle_reason(NOW) == "backlog") is due
+
+
+def test_a_request_outranks_a_backlog():
+    s = HouseholdSettings(household_id=HID, send_backlog_at=_at(1), run_requested_at=_at(minutes=1))
+    assert s.cycle_reason(NOW) == "requested"
+
+
+def test_record_backlog_sets_and_clears_under_the_lock(tmp_path):
+    from dbr.household_settings import record_backlog
+
+    _ = update_settings(tmp_path, HID, lambda s: s.model_copy(update={"schedule": "weekly"}))
+    record_backlog(tmp_path, HID, 3, now=NOW)
+    stored = load_settings(tmp_path, HID)
+    assert stored.send_backlog_at == NOW and stored.schedule is Schedule.WEEKLY
+    record_backlog(tmp_path, HID, 0, now=NOW + timedelta(days=1))
+    assert load_settings(tmp_path, HID).send_backlog_at is None
+    assert not lock_path(tmp_path, HID).exists()

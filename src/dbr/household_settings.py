@@ -20,6 +20,8 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     sending_requested_at: ...        # when the owner turned it on, after the previews
     sending_requested_by: owner      # "owner" (local) or a hash of the signed-in id
     sending_fingerprint: 0123abcd...   # the letters' fingerprint when it was turned on
+    send_backlog_at: ...             # when a cycle last held letters back for a later
+                                     # day (the daily or the provider's send limit)
     disabled_brokers: [radaris]      # catalog brokers turned off for this household
     letter_intro: ...                # the owner's own words in each letter (dbr.letters)
     letter_closing: ...
@@ -74,6 +76,14 @@ count, not a calendar month, so a cycle started on the 31st does not slip or bun
 While the schedule is ``weekly`` or ``monthly`` the inbox is also read once a UTC day.
 ``off`` runs nothing by itself. A cycle started on request counts as the last cycle, so
 the clock starts again.
+
+Backlog: a cycle whose outbox held letters back for a later day (the daily send limit, or
+the mail provider's limit; ``dbr.outbox``) records when in ``send_backlog_at``
+(``record_backlog``, under the settings lock), and a cycle that held none back clears it.
+While it is set, the first check on a later UTC day than both that time and the last
+cycle's start runs a cycle (``backlog``), whatever the schedule (``off`` included: those
+letters are the rest of a cycle that already ran). That cycle sends nothing twice: the
+outbox skips a request sent to the same broker for the same person within 45 days.
 """
 
 from __future__ import annotations
@@ -209,6 +219,9 @@ class HouseholdSettings(BaseModel):
     disabled_brokers: list[Slug] = Field(default_factory=list)
     letter_intro: str | None = None
     letter_closing: str | None = None
+    # Written by a cycle that held letters back for a later day; cleared by one that did
+    # not (see the module docstring).
+    send_backlog_at: AwareDatetime | None = None
     # Which lenient fields were not valid in the file and were read as their default
     # (field names and rules only). Not written back.
     _notes: list[str] = PrivateAttr(default_factory=list)
@@ -263,10 +276,23 @@ class HouseholdSettings(BaseModel):
             return "finished"
         return "did_not_finish" if now - started > JOB_TIMEOUT else "running"
 
+    def backlog_due(self, now: datetime) -> bool:
+        """Whether letters held back for a later day wait, and neither the cycle that held
+        them back nor any other cycle started on this UTC day."""
+        today = now.astimezone(UTC).date()
+        held = valid(self.send_backlog_at, now)
+        if held is None or held.astimezone(UTC).date() >= today:
+            return False
+        started = valid(self.last_cycle_started_at, now)
+        return started is None or started.astimezone(UTC).date() < today
+
     def cycle_reason(self, now: datetime) -> str | None:
-        """Why a check should run a cycle now (``requested`` or ``due``), or None."""
+        """Why a check should run a cycle now (``requested``, ``backlog`` or ``due``), or
+        None."""
         if self.request("cycle", now) == "pending":
             return "requested"
+        if self.backlog_due(now):
+            return "backlog"
         if self.schedule is Schedule.OFF:
             return None
         next_on = self.next_cycle_on(now)
@@ -502,3 +528,13 @@ def recent(at: datetime | None, now: datetime) -> bool:
     slightly ahead of this clock counts as recent; one more than ``FUTURE_SKEW`` ahead
     is not valid and does not count."""
     return at is not None and not in_future(at, now) and now - at < START_INTERVAL
+
+
+def record_backlog(data_dir: Path, household_id: str, deferred: int, *, now: datetime) -> None:
+    """After a cycle: set ``send_backlog_at`` to ``now`` when it held ``deferred`` letters
+    back for a later day, clear it when it held none back."""
+
+    def change(current: HouseholdSettings) -> HouseholdSettings:
+        return current.model_copy(update={"send_backlog_at": now if deferred > 0 else None})
+
+    update_settings(data_dir, household_id, change, now=now)

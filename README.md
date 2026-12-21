@@ -26,11 +26,20 @@ scout ──▶ match ──▶ request ──▶ outbox
   unsure listings are checked again next cycle, never filed on a guess.
 - **Request** writes the removal request from fixed templates. It cites a privacy law only
   where the person actually lives under one (California's CCPA, or another state's law);
-  everywhere else, including North Carolina, it is a polite voluntary request.
+  everywhere else, including North Carolina, it is a polite voluntary request. A
+  people-search site gets one for each listing the match agent files; a **registered
+  data broker** (the California, Oregon and Texas data broker registries, about 700
+  brokers in the bundled catalog) gets one for each family member without a listing
+  being found first, as [f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers)
+  does, honouring the brokers you turned off and the states a broker covers.
 - **Outbox** is the only way anything leaves. Its send gate is **off by default** and
   has two keys: the Azure switch (`DBR_SENDING_ENABLED`, in Terraform) and your
   household's own switch (on the web UI's Sending page, after you read the letter
-  previews). Every request is held until both are on.
+  previews). Every request is held until both are on. With sending on, at most
+  `DBR_DAILY_SEND_LIMIT` emails (default 100) go per household per UTC day; a request to
+  the same broker for the same person is never sent again within 45 days; a mail
+  provider's "sending limit" answer holds the rest back for the day. Held-back letters
+  go out on later days: the 15-minute check runs a cycle for them on the next UTC day.
 - **Inbox** (`dbr inbox`, run separately) reads broker replies in the household's alias
   mailbox and, for an authenticated broker mail, opens its confirmation link on the
   broker's own domain (plain GET, no browser), behind the same gate.
@@ -69,6 +78,12 @@ uv sync --extra browser
 uv run playwright install chromium
 uv run dbr run --household ~/.local/share/dbr/household.yaml --searcher browser
 ```
+
+The bundled catalog is `src/dbr/catalog/brokers.yaml` (the seed sites, by hand) plus
+`src/dbr/catalog/registry.yaml`, generated offline from f-ck_data_brokers' broker lists
+(see [docs/DEPLOY.md](docs/DEPLOY.md#the-broker-catalog) to re-run the import). A seed
+takes the privacy address of the registry entry on its own domain. `--catalog` (or
+`DBR_CATALOG_FILE`) replaces both with one file of your own.
 
 The bundled `src/dbr/catalog/search_flows.yaml` is empty on purpose: each broker's flow
 is added only after it is captured and verified against that broker's live site. Until
@@ -311,7 +326,7 @@ outside Azure Container Apps. All the app's resources live in one resource group
 | Piece | State |
 |-------|-------|
 | Agent core: models, scout, match, request, outbox, workflow, CLI | Built |
-| Broker catalog | Seed list; contact channels imported next |
+| Broker catalog | Seed list plus about 700 registry brokers with privacy addresses, imported from f-ck_data_brokers (`dbr catalog import`) |
 | Browser searcher (saved pages and headless Chromium) | Built; real broker flows not yet captured |
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |
@@ -331,4 +346,9 @@ outside Azure Container Apps. All the app's resources live in one resource group
 
 ## License
 
-MIT
+MIT. The registry broker list, the registry-letter approach and the provider-limit
+detection are ported from
+[f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers) (MIT, "Copyright (c)
+2026 The fuck_data_brokers contributors"); its license, what was ported, the upstream
+commit and the credit for the registries are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

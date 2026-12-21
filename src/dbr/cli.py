@@ -8,6 +8,8 @@
     dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
     dbr scheduled --household ...                           # the 15-minute check (main job)
     dbr web --local                                         # the owner's web UI, loopback only
+    dbr catalog import --brokers brokers.json --more more_brokers.json \
+        --out src/dbr/catalog/registry.yaml --upstream-commit SHA  # rebuild the registry
 
 Output shows ids and counts, never names or contact details.
 """
@@ -40,6 +42,7 @@ from dbr.household_settings import (
     Work,
     claim_work,
     load_settings,
+    record_backlog,
     record_finish,
 )
 from dbr.locks import LockHeld, exclusive
@@ -92,6 +95,23 @@ def _parser() -> argparse.ArgumentParser:
         "--mailbox-dir",
         type=Path,
         help="read saved *.eml files from this directory instead of IMAP",
+    )
+    catalog = sub.add_parser("catalog", help="the broker catalog")
+    catalog_sub = catalog.add_subparsers(dest="catalog_command", required=True)
+    imp = catalog_sub.add_parser(
+        "import",
+        help="build the registry catalog from f-ck_data_brokers' broker lists (offline: "
+        "reads files already downloaded, fetches nothing)",
+    )
+    imp.add_argument("--brokers", type=Path, required=True, help="upstream brokers.json")
+    imp.add_argument(
+        "--more", type=Path, help="upstream more_brokers.json (dead, found, left_out, same)"
+    )
+    imp.add_argument("--out", type=Path, required=True, help="the registry YAML to write")
+    imp.add_argument(
+        "--upstream-commit",
+        required=True,
+        help="the upstream commit the files come from (recorded in the file's header)",
     )
     web = sub.add_parser(
         "web", help="the owner's web UI (needs the web extra: uv sync --extra web)"
@@ -323,19 +343,23 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         if searcher is None:
             return 2
         checkpoints = data_dir / "checkpoints" / household.id
+        outbox = Outbox(
+            # Both keys (the Azure switch and the household's own, for these letters),
+            # read again before each send.
+            gate=_live_gate(settings, data_dir, household, brokers, stored),
+            evidence=evidence,
+            # Given to the Outbox when configured; the send gate still decides.
+            email=smtp_from_settings(settings, household),
+            reply_to=household.contact_email,
+            # At most this many emails per UTC day; the rest wait for a later day.
+            daily_limit=settings.daily_send_limit,
+            clock=_now,
+        )
         workflow = build_workflow(
             scout=ScoutAgent(searcher),
             matcher=MatchAgent(match_agent),
             requester=RequestAgent(stored.wording if stored else None),
-            outbox=Outbox(
-                # Both keys (the Azure switch and the household's own, for these
-                # letters), read again before each send.
-                gate=_live_gate(settings, data_dir, household, brokers, stored),
-                evidence=evidence,
-                # Given to the Outbox when configured; the send gate still decides.
-                email=smtp_from_settings(settings, household),
-                reply_to=household.contact_email,
-            ),
+            outbox=outbox,
             evidence=evidence,
             checkpoint_dir=checkpoints,
         )
@@ -347,8 +371,30 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         report = await run_cycle(workflow, request)
     clear_checkpoints(checkpoints)
     print("\n".join(report.summary_lines()))
+    _record_backlog(data_dir, household.id, outbox.deferred, stored)
     print(_sending_line(gate))
     return 0
+
+
+def _record_backlog(
+    data_dir: Path, household_id: str, deferred: int, stored: HouseholdSettings | None
+) -> None:
+    """Record (or clear) the letters this cycle held back for a later day, so the next
+    UTC day's check runs a cycle for them (``dbr.household_settings``). Written only when
+    it changes."""
+    if deferred:
+        print(f"held back for a later day: {deferred} (the daily or the provider's send limit)")
+    try:
+        current = load_settings(data_dir, household_id)
+    except (SettingsError, OSError):
+        current = stored
+    if not deferred and (current is None or current.send_backlog_at is None):
+        return
+    try:
+        record_backlog(data_dir, household_id, deferred, now=_now())
+    except (SettingsError, OSError) as exc:
+        reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+        print(f"dbr: backlog not recorded ({reason})", file=sys.stderr)
 
 
 def _inbox_model(settings: Settings) -> Any | None:
@@ -652,6 +698,32 @@ def _web(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _catalog_import(args: argparse.Namespace) -> int:
+    """Write the registry catalog from the upstream files. Prints counts only."""
+    import json
+
+    from dbr.catalog.importer import ImportError_, import_catalog
+
+    try:
+        result = import_catalog(args.brokers, args.more, args.out, args.upstream_commit)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        reason = str(exc) if isinstance(exc, ImportError_) else type(exc).__name__
+        print(f"dbr: catalog import: {reason}", file=sys.stderr)
+        return 2
+    counts = result.counts
+    print(
+        f"catalog import: {counts.get('brokers', 0)} brokers "
+        f"({counts.get('with_email', 0)} with a privacy email) from "
+        f"{counts.get('upstream', 0)} upstream entries"
+    )
+    dropped = {k: v for k, v in sorted(counts.items()) if k.startswith("dropped_")}
+    if dropped:
+        parts = [f"{k.removeprefix('dropped_')} {v}" for k, v in dropped.items()]
+        print("left out: " + " · ".join(parts))
+    print(f"written: {args.out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -666,6 +738,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_inbox(args, settings))
     if args.command == "web":
         return _web(args, settings)
+    if args.command == "catalog":
+        return _catalog_import(args)
     if args.command == "scheduled":
         return asyncio.run(_scheduled(args, settings))
     return asyncio.run(_run(args, settings))

@@ -445,6 +445,7 @@ def test_both_jobs_always_exist_and_read_the_mail_vault_at_run_time():
         assert re.search(r"env\s*=\s*local\.job_env\b", job)
         assert "data.azurerm_user_assigned_identity.this.id" in job
     env = _block(main, "job_env = {")
+    assert re.search(r'DBR_DAILY_SEND_LIMIT\s*=\s*"100"', env)
     assert re.search(r"DBR_MAIL_VAULT_URI\s*=\s*data\.azurerm_key_vault\.mail\.vault_uri", env)
     assert "AZURE_CLIENT_ID" in env
     moved = _block(main, "moved {")

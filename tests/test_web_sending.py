@@ -581,3 +581,45 @@ def test_web_and_jobs_read_the_same_catalog_setting(data_dir, monkeypatch):
     assert "No letter would go yet" in c.get("/sending").text  # the setting's catalog
     monkeypatch.setenv("DBR_CATALOG_FILE", str(FIXTURES / "catalog.yaml"))
     assert Settings.from_env().catalog_file == FIXTURES / "catalog.yaml"
+
+
+# --- registry letters: summarised, every one in the fingerprint ---------------------------
+
+REGISTRY = FIXTURES / "registry_catalog.yaml"
+
+
+def test_registry_letters_are_summarised_per_person_without_javascript(data_dir):
+    page = _client(data_dir, catalog=REGISTRY).get("/sending").text
+    assert "Registered data brokers" in page
+    assert "4 letters in all" in page
+    assert "<h4>Avery Example: 2 letter(s)</h4>" in page
+    assert "<h4>Jordan Example: 2 letter(s)</h4>" in page
+    # One sample per person (and the people-search site's letters), not every letter.
+    letters = _letters(page)
+    assert len(letters) == 2 + 2  # spokeo x 2 people, one registry sample x 2 people
+    assert sum("The details to find the records are:" in x for x in letters) == 2
+    # The broker names sit inside a <details> element; the page has no script.
+    details = re.findall(r"<details>.*?</details>", page, re.S)
+    assert any("Alpha Registered" in d and "Beta Registered" in d for d in details)
+    assert "<script" not in page.lower()
+    # Registered brokers with no letter, grouped by why.
+    assert "1 registered broker(s): holds data only on other states" in page
+    assert "1 registered broker(s): only a web form" in page
+
+
+def test_the_turn_on_version_covers_every_registry_letter(data_dir):
+    from dbr.catalog import load_catalog
+    from dbr.letters import LetterWording
+    from dbr.preview import build_preview
+    from dbr.profiles import load_household
+
+    c = _client(data_dir, catalog=REGISTRY)
+    version = _fields(c.get("/sending").text, "/sending/on")["version"]
+    household = load_household(data_dir / "household.yaml")
+    full = build_preview(household, load_catalog(REGISTRY), set(), LetterWording())
+    assert version == full.version and len(full.registry_letters) == 4
+    # Changing one registry letter's broker (turning it off) changes the version.
+    off = build_preview(household, load_catalog(REGISTRY), {"ca-2002"}, LetterWording())
+    assert off.version != version
+    assert "Your switch is on." in _turn_on(c).text
+    assert load_settings(data_dir, HID).sending_fingerprint == version

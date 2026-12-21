@@ -32,11 +32,13 @@ locals {
   # mail vault with the job's identity (dbr.mail.vault), so a mailbox saved on the
   # owner's Mailbox page is used by the next run, with no apply. DBR_MAIL_VAULT_URI is
   # an address, not a secret. `dbr run` reads only the SMTP side and `dbr inbox` only
-  # the IMAP side.
+  # the IMAP side. DBR_DAILY_SEND_LIMIT caps the emails a household sends per UTC day
+  # once sending is on; the rest go out on later days (dbr.outbox).
   job_env = {
     DBR_DATA_DIR            = "/data/state"
     DBR_HOUSEHOLD_FILE      = "/data/household.yaml"
     DBR_SENDING_ENABLED     = "false"
+    DBR_DAILY_SEND_LIMIT    = "100"
     AZURE_CLIENT_ID         = data.azurerm_user_assigned_identity.this.client_id
     DBR_KEY_VAULT_URI       = local.vault_uri
     DBR_MAIL_VAULT_URI      = data.azurerm_key_vault.mail.vault_uri

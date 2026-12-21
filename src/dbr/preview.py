@@ -12,6 +12,12 @@ shows a placeholder clearly marked "example listing" where a found listing's pag
 address would be; from the evidence log the preview adds how many listings the latest
 cycle marked for removal at each broker (ids and counts only).
 
+Registered brokers get a registry letter for each person, with no listing to find first
+(``dbr.letters.registry_requests``): those are the real letters, built here by the same
+function a cycle uses. There can be hundreds, so the Sending page shows them as a summary
+per person (a count, one sample letter, the broker names) while the fingerprint covers
+every one of them.
+
 ``Preview.version`` (``letters_fingerprint``) is a hash of the letters alone: every
 composed letter and sample, the people and brokers skipped, from the household file,
 the catalog, the broker choices and the wording. It leaves out the counts from the
@@ -31,7 +37,15 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from dbr.letters import LetterWording, channel_for, compose_request, owner_of
+from dbr.letters import (
+    LetterWording,
+    channel_for,
+    compose_request,
+    is_registry,
+    owner_of,
+    registry_requests,
+    registry_skip_reason,
+)
 from dbr.models import Broker, BrokerKind, Channel, Decision, Household, Listing, MatchResult
 
 EXAMPLE_BROKER = Broker(
@@ -44,6 +58,13 @@ SKIP_WEB_FORM = (
     "only a web form in the catalog: the browser worker is not built yet, so nothing goes"
 )
 SKIP_NO_CHANNEL = "no removal email in the catalog yet: nothing goes"
+SKIP_NOT_YOUR_STATE = "holds data only on other states' residents: no letter goes"
+REGISTRY_SKIPS = {
+    "turned off": SKIP_TURNED_OFF,
+    "not your state": SKIP_NOT_YOUR_STATE,
+    "web form only": SKIP_WEB_FORM,
+    "no channel": SKIP_NO_CHANNEL,
+}
 
 
 @dataclass(frozen=True)
@@ -59,9 +80,24 @@ class Letter:
     marked: int = 0
 
 
+@dataclass(frozen=True)
+class RegistrySummary:
+    """One person's registry letters, as the Sending page shows them."""
+
+    person_id: str
+    person_name: str
+    count: int
+    sample: Letter
+    broker_names: list[str]
+
+
 @dataclass
 class Preview:
     letters: list[Letter] = field(default_factory=list)
+    # Registry letters: one per person per registered broker, no listing needed.
+    registry_letters: list[Letter] = field(default_factory=list)
+    # Registered brokers that get no letter, and why (one line each).
+    registry_skipped: list[tuple[str, str]] = field(default_factory=list)
     # One letter per person who may be acted for, to an example broker: shown when no
     # enabled broker has a removal email, so the wording can still be read.
     samples: list[Letter] = field(default_factory=list)
@@ -82,11 +118,38 @@ class Preview:
 
         data: dict[str, Any] = {
             "letters": [letter(x) for x in self.letters],
+            "registry": [letter(x) for x in self.registry_letters],
             "samples": [letter(x) for x in self.samples],
             "people": self.skipped_people,
             "brokers": self.skipped_brokers,
+            "registry_skipped": self.registry_skipped,
         }
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
+
+    @property
+    def registry_summary(self) -> list[RegistrySummary]:
+        """The registry letters per person: how many, one sample, the broker names."""
+        by_person: dict[str, list[Letter]] = {}
+        for x in self.registry_letters:
+            by_person.setdefault(x.person_id, []).append(x)
+        return [
+            RegistrySummary(
+                person_id=pid,
+                person_name=xs[0].person_name,
+                count=len(xs),
+                sample=xs[0],
+                broker_names=sorted({x.broker_name for x in xs}, key=str.lower),
+            )
+            for pid, xs in by_person.items()
+        ]
+
+    @property
+    def registry_skip_counts(self) -> list[tuple[str, int, list[str]]]:
+        """Registered brokers with no letter, grouped by why: (why, count, names)."""
+        groups: dict[str, list[str]] = {}
+        for name, why in self.registry_skipped:
+            groups.setdefault(why, []).append(name)
+        return [(why, len(names), sorted(names, key=str.lower)) for why, names in groups.items()]
 
 
 def example_match(household: Household, person_id: str, broker: Broker) -> MatchResult:
@@ -138,6 +201,11 @@ def build_preview(
     ]
     enabled: list[Broker] = []
     for b in brokers:
+        if is_registry(b):
+            why = registry_skip_reason(b, household, disabled)
+            if why is not None:
+                preview.registry_skipped.append((b.name, REGISTRY_SKIPS[why]))
+            continue
         channel, _ = channel_for(b)
         if b.id in disabled:
             preview.skipped_brokers.append((b.name, SKIP_TURNED_OFF))
@@ -162,7 +230,21 @@ def build_preview(
                     marked[(person.id, b.id)],
                 )
             )
-    if not enabled:
+    names = {b.id: b.name for b in brokers}
+    persons = {m.id: m.full_name for m in household.members}
+    for action in registry_requests(household, brokers, disabled, wording):
+        preview.registry_letters.append(
+            Letter(
+                action.person_id,
+                persons[action.person_id],
+                action.broker_id,
+                names[action.broker_id],
+                action.to,
+                action.subject,
+                action.body,
+            )
+        )
+    if not enabled and not preview.registry_letters:
         preview.samples = [sample_letter(household, person.id, wording) for person in people]
     return preview
 

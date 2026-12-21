@@ -1,0 +1,9 @@
+# Fictional catalog for the registry-letter tests: two people-search sites and four
+# registered brokers. Reserved .test domains only.
+brokers:
+  - {id: spokeo, name: Spokeo, domain: spokeo.example.test, kind: people_search, privacy_email: privacy@spokeo.example.test}
+  - {id: radaris, name: Radaris, domain: radaris.example.test, kind: people_search}
+  - {id: ca-2001, name: Alpha Registered, domain: alpha-reg.test, kind: registered_broker, privacy_email: privacy@alpha-reg.test, source: california registry}
+  - {id: ca-2002, name: Beta Registered, domain: beta-reg.test, kind: registered_broker, privacy_email: optout@beta-reg.test, source: california registry}
+  - {id: more-cal-only, name: Cal Only Data, domain: calonly.test, kind: registered_broker, privacy_email: optout@calonly.test, states: [CA]}
+  - {id: tx-3001, name: Form Only Registered, domain: formonly.test, kind: registered_broker, opt_out_url: "https://formonly.test/request"}

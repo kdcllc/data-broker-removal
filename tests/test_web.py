@@ -234,6 +234,34 @@ def test_a_later_rescan_does_not_hide_a_request():
     assert build_status(lines).cells[("p", "b")] == "sent"
 
 
+def test_a_sent_request_stays_sent_when_a_later_cycle_skips_it_as_a_repeat():
+    lines = [
+        _line("outbox", "1", person_id="p", broker_id="b", listing_key=K1, status="sent"),
+        _line(
+            "outbox",
+            "2",
+            person_id="p",
+            broker_id="b",
+            listing_key=K1,
+            status="skipped",
+            status_reason="already sent within 45 days",
+        ),
+    ]
+    status = build_status(lines)
+    assert status.cells[("p", "b")] == "sent"
+    assert status.people["p"].sent == 1 and status.people["p"].blocked_skipped == 0
+    assert status.people["p"].waiting == 1
+
+
+def test_a_held_back_request_is_waiting_not_failed():
+    lines = [
+        _line("outbox", "1", person_id="p", broker_id="b", listing_key=K1, status="deferred"),
+    ]
+    status = build_status(lines)
+    assert status.cells[("p", "b")] == "deferred"
+    assert status.people["p"].waiting == 1 and status.people["p"].blocked_skipped == 0
+
+
 def test_unverified_confirmed_does_not_count_as_confirmed():
     lines = [
         _line("outbox", "1", person_id="p", broker_id="b", listing_key=K1, status="sent"),

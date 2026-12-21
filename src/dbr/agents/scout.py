@@ -15,6 +15,7 @@ from typing import Protocol
 
 from dbr.models import (
     Broker,
+    BrokerKind,
     CycleRequest,
     Listing,
     PersonProfile,
@@ -96,6 +97,10 @@ class ScoutAgent:
             if not person.may_act:
                 continue
             for broker in request.brokers:
+                if broker.kind is not BrokerKind.PEOPLE_SEARCH:
+                    # A registered broker has no people-search page: it gets a registry
+                    # letter for each person instead (dbr.letters.registry_requests).
+                    continue
                 report = await self.searcher.search(household.id, broker, person)
                 listings.extend(report.listings)
                 outcomes.append(report.outcome)

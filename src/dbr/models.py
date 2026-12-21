@@ -100,6 +100,14 @@ class Broker(_Record):
     privacy_email: str | None = None
     opt_out_url: str | None = None
     hurdles: list[Hurdle] = Field(default_factory=list)
+    # The US states whose residents' data the broker holds; empty means every state.
+    states: list[StateCode] = Field(default_factory=list)
+    # Where the entry came from (a registry, a reviewed report); public facts only.
+    source: str | None = None
+
+    def covers(self, state: str) -> bool:
+        """Whether a household living in ``state`` writes to this broker."""
+        return not self.states or state in self.states
 
 
 class Listing(_Record):
@@ -156,6 +164,9 @@ class ActionStatus(StrEnum):
     SENT = "sent"
     SKIPPED = "skipped"
     FAILED = "failed"
+    # Held back by the daily send limit or the mail provider's limit: a later day's
+    # cycle sends it (``dbr.outbox``).
+    DEFERRED = "deferred"
 
 
 class RemovalAction(_Record):
@@ -237,6 +248,10 @@ class ActionBatch(_Record):
     search_outcomes: list[SearchOutcome] = Field(default_factory=list)
 
 
+# The cycle summary lists at most this many requests one by one.
+SUMMARY_ACTIONS = 40
+
+
 class CycleReport(_Record):
     household_id: Slug
     cycle_id: str
@@ -253,19 +268,31 @@ class CycleReport(_Record):
         """Ids and counts only: safe to print and to log."""
         held = sum(a.status is ActionStatus.HELD for a in self.actions)
         sent = sum(a.status is ActionStatus.SENT for a in self.actions)
+        deferred = sum(a.status is ActionStatus.DEFERRED for a in self.actions)
         lines = [
             f"household {self.household_id} · cycle {self.cycle_id}",
             f"listings found {self.listings_found} · to remove {self.filed} · "
             f"not them {self.skipped} · recheck {self.rechecks}",
-            f"requests held {held} · sent {sent} · sending "
-            + ("on" if self.sending_enabled else "off"),
+            f"requests held {held} · sent {sent} · held back for a later day {deferred} · "
+            "sending " + ("on" if self.sending_enabled else "off"),
         ]
         if self.searches:
             lines.append("searches " + " · ".join(f"{k} {v}" for k, v in self.searches.items()))
-        for a in self.actions:
+        # Registry letters make hundreds of requests: list the first few, count the rest.
+        for a in self.actions[:SUMMARY_ACTIONS]:
             lines.append(
                 f"  {a.person_id} @ {a.broker_id}: {a.channel} {a.legal_basis} -> {a.status}"
                 + (f" ({a.status_reason})" if a.status_reason else "")
+            )
+        if len(self.actions) > SUMMARY_ACTIONS:
+            reasons: dict[str, int] = {}
+            for a in self.actions[SUMMARY_ACTIONS:]:
+                reason = "" if a.status is ActionStatus.SENT else a.status_reason
+                label = f"{a.status}" + (f" ({reason})" if reason else "")
+                reasons[label] = reasons.get(label, 0) + 1
+            lines.append(
+                f"  ... and {len(self.actions) - SUMMARY_ACTIONS} more: "
+                + " · ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
             )
         if self.skipped_people:
             lines.append("no consent recorded, skipped: " + ", ".join(self.skipped_people))

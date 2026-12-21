@@ -10,6 +10,13 @@ listing block (page, name, places), the fixed "Please confirm by reply once it i
 done." and the signer all come from code. The owner's intro goes after "Hello," and
 before the opener; the closing after the fixed sentence and before the signer.
 
+Registered data brokers (``kind: registered_broker``, most from the state registries in
+``dbr/catalog/registry.yaml``) hold data with no people-search page to find first, so a
+cycle writes them a registry letter for each person without a found listing
+(``registry_requests``, the approach f-ck_data_brokers takes): the same fixed core, with
+the details to find the records (name, places) where the listing block would be, and a
+stable key per (broker, person) (``registry_key``).
+
 The owner's words go only in letters the owner signs: their own (the household's owner is
 its first member with consent ``self``, who also signs for a minor) and those for a
 minor in their care. Another adult's letter is signed with that adult's name, so it
@@ -34,6 +41,7 @@ personal details.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -42,6 +50,7 @@ from dbr.legal import legal_basis
 from dbr.models import (
     ActionStatus,
     Broker,
+    BrokerKind,
     Channel,
     Consent,
     Household,
@@ -198,23 +207,46 @@ _GUARDIAN_OPENER = (
 
 CONFIRM = "Please confirm by reply once it is done."
 
+# Registry letters: a registered broker holds data with no listing page to point at, so
+# the request asks it to find the records by name and places. The voluntary and guardian
+# openers speak of records, not of a listing; the CCPA and state openers already do.
+_REGISTRY_OPENERS = {
+    **_OPENERS,
+    LegalBasis.VOLUNTARY: (
+        "I am asking you to delete the personal information you hold about me, and to stop "
+        "selling or sharing it. Thank you for honoring this request."
+    ),
+}
+_GUARDIAN_REGISTRY_OPENER = (
+    "I am the parent or guardian of {name}, a minor, and I am writing on their behalf. "
+    "Please delete the personal information you hold about them, and stop selling or "
+    "sharing it."
+)
+REGISTRY_BLOCK = "The details to find the records are:"
 
-def compose_body(
+
+def _places(person: PersonProfile) -> str:
+    return ", ".join(sorted({f"{a.city}, {a.state}" for a in person.addresses})) or "n/a"
+
+
+def _letter(
     person: PersonProfile,
-    match: MatchResult,
     basis: LegalBasis,
     household: Household,
-    wording: LetterWording | None = None,
+    wording: LetterWording | None,
+    block: list[str],
+    *,
+    registry: bool,
 ) -> str:
-    """The letter. ``wording`` adds the owner's intro and closing, already checked by
-    ``check_text``, only to a letter the owner signs (``signed_by_owner``); they are
-    separate paragraphs, so the fixed lines stay whole."""
-    places = ", ".join(sorted({f"{a.city}, {a.state}" for a in person.addresses})) or "n/a"
+    """The fixed core around ``block`` (the listing, or the details to find records),
+    with the owner's words only in a letter the owner signs."""
     if person.consent is Consent.GUARDIAN:
-        opener = _GUARDIAN_OPENER.format(name=person.full_name)
+        template = _GUARDIAN_REGISTRY_OPENER if registry else _GUARDIAN_OPENER
+        opener = template.format(name=person.full_name)
         signer = _guardian_signer(household)
     else:
-        opener, signer = _OPENERS[basis], person.full_name
+        opener = (_REGISTRY_OPENERS if registry else _OPENERS)[basis]
+        signer = person.full_name
     if not signed_by_owner(household, person):
         # Another adult signs this letter: the owner's words are not put in their mouth.
         wording = None
@@ -228,10 +260,7 @@ def compose_body(
             *intro,
             opener,
             "",
-            "The listing is:",
-            f"- Page: {match.listing.url}",
-            f"- Name: {person.full_name}",
-            f"- Places: {places}",
+            *block,
             "",
             CONFIRM,
             "",
@@ -239,6 +268,41 @@ def compose_body(
             signer,
         ]
     )
+
+
+def compose_body(
+    person: PersonProfile,
+    match: MatchResult,
+    basis: LegalBasis,
+    household: Household,
+    wording: LetterWording | None = None,
+) -> str:
+    """The letter for a found listing. ``wording`` adds the owner's intro and closing,
+    already checked by ``check_text``, only to a letter the owner signs
+    (``signed_by_owner``); they are separate paragraphs, so the fixed lines stay whole."""
+    block = [
+        "The listing is:",
+        f"- Page: {match.listing.url}",
+        f"- Name: {person.full_name}",
+        f"- Places: {_places(person)}",
+    ]
+    return _letter(person, basis, household, wording, block, registry=False)
+
+
+def compose_registry_body(
+    person: PersonProfile,
+    basis: LegalBasis,
+    household: Household,
+    wording: LetterWording | None = None,
+) -> str:
+    """The letter to a registered broker: no listing page, the name and places to find
+    the records by. The same fixed core and wording rules as ``compose_body``."""
+    block = [
+        REGISTRY_BLOCK,
+        f"- Name: {person.full_name}",
+        f"- Places: {_places(person)}",
+    ]
+    return _letter(person, basis, household, wording, block, registry=True)
 
 
 def subject_for(broker: Broker, listing_key: str) -> str:
@@ -303,3 +367,80 @@ def compose_request(
             status_reason="no channel in catalog yet",
         )
     return RemovalAction(**common, body=compose_body(person, match, basis, household, wording))
+
+
+# --- registry letters -----------------------------------------------------------------
+
+
+def is_registry(broker: Broker) -> bool:
+    """Whether ``broker`` gets a request for each person without a found listing (a
+    registered data broker holds data with no people-search page)."""
+    return broker.kind is BrokerKind.REGISTERED_BROKER
+
+
+def registry_key(household_id: str, broker_id: str, person_id: str) -> str:
+    """The stable key of a registry request for (broker, person): the same every cycle,
+    so the evidence log, the outbox's 45-day check and the inbox's ``[ref ...]`` all see
+    one request. Ids only, hashed like a listing key."""
+    text = f"registry|{household_id}|{broker_id}|{person_id}"
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def registry_skip_reason(broker: Broker, household: Household, disabled: set[str]) -> str | None:
+    """Why ``broker`` (a registered broker) gets no letter for this household, or None
+    when each person who may be acted for gets one."""
+    if broker.id in disabled:
+        return "turned off"
+    if not broker.covers(household.residence_state):
+        return "not your state"
+    channel, _ = channel_for(broker)
+    if channel is Channel.WEB_FORM:
+        return "web form only"
+    if channel is Channel.NONE:
+        return "no channel"
+    return None
+
+
+def compose_registry_request(
+    household: Household,
+    broker: Broker,
+    person: PersonProfile,
+    wording: LetterWording | None = None,
+) -> RemovalAction:
+    """The request to registered ``broker`` for ``person``: no listing needed. Channel and
+    address from the catalog only, the legal basis from ``dbr.legal``."""
+    basis = basis_for(household, person)
+    channel, to = channel_for(broker)
+    key = registry_key(household.id, broker.id, person.id)
+    return RemovalAction(
+        household_id=household.id,
+        person_id=person.id,
+        broker_id=broker.id,
+        listing_key=key,
+        channel=channel,
+        legal_basis=basis,
+        to=to,
+        subject=subject_for(broker, key),
+        body=compose_registry_body(person, basis, household, wording),
+    )
+
+
+def registry_requests(
+    household: Household,
+    brokers: list[Broker],
+    disabled: set[str] | frozenset[str] = frozenset(),
+    wording: LetterWording | None = None,
+) -> list[RemovalAction]:
+    """Every registry request a cycle writes: one per person who may be acted for, per
+    registered broker that is on for the household, covers its state of residence and
+    has a removal email. Broker by broker, so each broker's letters for the family go
+    out on the same day. Web-form-only brokers get none until the browser worker exists."""
+    people = [m for m in household.members if m.may_act]
+    off = set(disabled)
+    out: list[RemovalAction] = []
+    for broker in brokers:
+        if not is_registry(broker) or registry_skip_reason(broker, household, off):
+            continue
+        for person in people:
+            out.append(compose_registry_request(household, broker, person, wording))
+    return out
