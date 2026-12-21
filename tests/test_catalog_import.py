@@ -372,3 +372,11 @@ def test_the_bundled_catalog_gives_seeds_their_registry_addresses():
 def test_a_custom_catalog_file_loads_alone():
     brokers = load_catalog(FIXTURES / "catalog.yaml")
     assert [b.id for b in brokers] == ["spokeo", "whitepages", "radaris"]
+
+
+def test_a_privacy_address_shared_by_two_brokers_gets_one_letter():
+    from dbr.catalog import load_catalog
+
+    brokers = load_catalog()
+    emails = [b.privacy_email.lower() for b in brokers if b.privacy_email]
+    assert len(emails) == len(set(emails))

@@ -618,3 +618,20 @@ def test_held_back_letters_go_out_on_later_days_and_never_twice(tmp_path, monkey
     clock[0] = NOW + timedelta(days=2)
     assert _scheduled(tmp_path, *cycle) == 0
     assert len(transport.sent) == 5
+
+
+def test_dbr_run_steps_aside_while_another_cycle_holds_the_lock(tmp_path, capsys):
+    lock = cli.cycle_lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held by the scheduled check")
+    args = ["run", "--household", str(EXAMPLE), "--data-dir", str(tmp_path), *FIXTURE_CYCLE]
+    assert cli.main(args) == 0
+    assert "run: another cycle is running for this household; nothing run" in (
+        capsys.readouterr().out
+    )
+    assert not (tmp_path / "evidence").exists()  # nothing ran, nothing logged
+    assert lock.read_text() == "held by the scheduled check"
+    # Once it is released, the cycle runs and leaves no lock behind.
+    lock.unlink()
+    assert cli.main(args) == 0
+    assert not lock.exists()

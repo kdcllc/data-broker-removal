@@ -318,6 +318,19 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
     household = _load(args, settings)
     if household is None:
         return 2
+    data_dir = args.data_dir or settings.data_dir
+    # One cycle at a time per household: `dbr run` by hand, a Run-page request and a
+    # backlog day share the send history, the daily limit and the checkpoints, so a
+    # second cycle could send the same letters twice. Not waited for.
+    try:
+        with exclusive(cycle_lock_path(data_dir, household.id), wait=0, keep_fresh=True):
+            return await _run_locked(args, settings, household)
+    except LockHeld:
+        print("run: another cycle is running for this household; nothing run")
+        return 0
+
+
+async def _run_locked(args: argparse.Namespace, settings: Settings, household: Household) -> int:
     try:
         brokers = load_catalog(args.catalog or settings.catalog_file)
     except (OSError, ValueError) as exc:
@@ -501,6 +514,11 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
         print("sender checks: off (set DBR_IMAP_AUTHSERV_ID); broker mail is unverified")
     print(_sending_line(gate))
     return 0
+
+
+def cycle_lock_path(data_dir: Path, household_id: str) -> Path:
+    """The lock held while a cycle runs for the household."""
+    return data_dir / "cycles" / f"{household_id}.lock"
 
 
 def inbox_lock_path(data_dir: Path, household_id: str) -> Path:

@@ -83,9 +83,27 @@ def merge_catalogs(seeds: list[Broker], registry: list[Broker]) -> list[Broker]:
                 update["opt_out_url"] = page
         out.append(seed.model_copy(update=update) if update else seed)
     out.extend(b for b in registry if _domain(b) not in seed_domains)
+    out = _one_broker_per_email(out)
     ids = [b.id for b in out]
     if len(ids) != len(set(ids)):
         raise ValueError("broker ids must be unique")
+    return out
+
+
+def _one_broker_per_email(brokers: list[Broker]) -> list[Broker]:
+    """A privacy address filed under two broker ids (the same company registered twice)
+    keeps only its first broker; the later one loses the address, so its person gets one
+    letter there, not two. The 45-day repeat check is keyed on broker, not address."""
+    seen: set[str] = set()
+    out: list[Broker] = []
+    for b in brokers:
+        email = (b.privacy_email or "").strip().lower()
+        if email and email in seen:
+            out.append(b.model_copy(update={"privacy_email": None}))
+            continue
+        if email:
+            seen.add(email)
+        out.append(b)
     return out
 
 
