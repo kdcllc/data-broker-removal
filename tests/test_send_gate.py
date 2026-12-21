@@ -275,7 +275,16 @@ def test_a_confirmation_link_is_opened_only_with_both_keys(
 
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
     EvidenceLog(tmp_path, HID).write(
-        "outbox", broker_id="peoplefinder-example", listing_key="3f2a9c1b7d000000", status="sent"
+        "outbox",
+        person_id="parent-1",
+        broker_id="peoplefinder-example",
+        listing_key="3f2a9c1b7d000000",
+        channel="email",
+        letter="listing",
+        legal_basis="voluntary",
+        law_state=None,
+        status="sent",
+        outcome="sent",
     )
     if household:
         household_switch_on(tmp_path, catalog=FIXTURES / "search_catalog.yaml")
@@ -300,7 +309,12 @@ def test_check_shows_both_keys(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     # Turning a broker off changed the letters: held until the owner reads them again.
     assert f"Sending: {CHANGED}" in out
-    assert f"{len(load_catalog())} brokers, 1 turned off for this household" in out
+    catalog = load_catalog()
+    off = load_settings(tmp_path, HID).brokers_off(catalog)
+    assert "spokeo" in off and len(off) > 1  # the owner's choice, and the default-off ones
+    n_off = len(off & {b.id for b in catalog})
+    assert f"{len(catalog)} brokers, {len(catalog) - n_off} on, {n_off} off" in out
+    assert "letter mode: matched" in out and "open requests: none" in out
     household_switch_on(tmp_path)
     assert main(args) == 0
     assert "Sending: on" in capsys.readouterr().out
@@ -398,13 +412,17 @@ def test_the_live_gate_holds_letters_other_than_the_run_composes(tmp_path):
 def test_turning_the_switch_off_mid_cycle_holds_the_next_send(tmp_path):
     import asyncio
 
+    from dbr.ledger import Ledger
     from dbr.models import ActionStatus, Channel, LegalBasis, RemovalAction
     from dbr.outbox import Outbox, RecordingTransport
 
     household_switch_on(tmp_path)
     transport = RecordingTransport()
     outbox = Outbox(
-        gate=_live(tmp_path, max_age=0), evidence=EvidenceLog(tmp_path, HID), email=transport
+        gate=_live(tmp_path, max_age=0),
+        evidence=EvidenceLog(tmp_path, HID),
+        email=transport,
+        ledger=Ledger(tmp_path, HID),
     )
 
     def action(n: int) -> RemovalAction:

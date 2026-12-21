@@ -56,7 +56,7 @@ class Steps:
     def __init__(self, data_dir) -> None:
         self.data_dir = data_dir
         self.calls: list[tuple[str, object, HouseholdSettings]] = []
-        self.codes = {"inbox": 0, "cycle": 0}
+        self.codes = {"inbox": 0, "cycle": 0, "letters": 0}
 
     def step(self, name):
         async def run(args, settings):
@@ -75,6 +75,7 @@ def steps(tmp_path, monkeypatch):
     s = Steps(tmp_path)
     monkeypatch.setattr(cli, "_inbox", s.step("inbox"))
     monkeypatch.setattr(cli, "_run", s.step("cycle"))
+    monkeypatch.setattr(cli, "_letters", s.step("letters"))
     return s
 
 
@@ -123,7 +124,12 @@ def test_off_never_runs_however_long_ago_the_last_cycle(tmp_path, steps, capsys)
 def test_weekly_and_monthly_due_and_not_due(tmp_path, steps, capsys, schedule, days_ago, due):
     # Started 30 seconds later in the day than this check: dates count, not hours.
     last = None if days_ago is None else NOW - timedelta(days=days_ago, seconds=-30)
-    _write(tmp_path, schedule=schedule, last_cycle_started_at=last)
+    _write(
+        tmp_path,
+        schedule=schedule,
+        last_cycle_started_at=last,
+        last_letters_started_at=NOW - timedelta(hours=1),
+    )
     assert _scheduled(tmp_path, *MAILBOX) == 0
     out = capsys.readouterr().out
     stored = load_settings(tmp_path, HID)
@@ -164,7 +170,12 @@ def test_the_inbox_is_skipped_without_a_mailbox(tmp_path, steps, capsys):
 def test_a_configured_mailbox_means_the_inbox_is_read(tmp_path, steps, monkeypatch, variable):
     value = "https://kv-example.vault.azure.net/" if "VAULT" in variable else "imap.example.test"
     monkeypatch.setenv(variable, value)
-    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(1))
+    _write(
+        tmp_path,
+        schedule=Schedule.WEEKLY,
+        last_cycle_started_at=NOW - timedelta(1),
+        last_letters_started_at=NOW - timedelta(hours=1),
+    )
     assert _scheduled(tmp_path) == 0
     assert steps.names == ["inbox"]
 
@@ -206,6 +217,7 @@ def test_an_inbox_request_reads_the_inbox_only_and_is_cleared(tmp_path, steps, c
         inbox_requested_at=NOW - timedelta(minutes=5),
         last_cycle_started_at=NOW - timedelta(days=1),
         last_inbox_started_at=NOW - timedelta(hours=2),
+        last_letters_started_at=NOW - timedelta(hours=1),
     )
     assert _scheduled(tmp_path, *MAILBOX) == 0
     assert steps.names == ["inbox"]
@@ -233,6 +245,7 @@ def test_the_daily_inbox_read_runs_once_per_utc_day(tmp_path, steps, monkeypatch
         schedule=Schedule.WEEKLY,
         last_cycle_started_at=NOW - timedelta(days=1),
         last_inbox_started_at=datetime(2026, 12, 14, 23, 59, tzinfo=UTC),
+        last_letters_started_at=NOW - timedelta(hours=1),
     )
     assert _scheduled(tmp_path, *MAILBOX) == 0
     assert steps.names == ["inbox"]
@@ -247,7 +260,7 @@ def test_the_daily_inbox_read_runs_once_per_utc_day(tmp_path, steps, monkeypatch
     # The first check of the next UTC day reads it again.
     monkeypatch.setattr(cli, "_now", lambda: datetime(2026, 12, 16, 0, 0, 1, tzinfo=UTC))
     assert _scheduled(tmp_path, *MAILBOX) == 0
-    assert steps.names == ["inbox", "inbox"]
+    assert steps.names == ["inbox", "inbox", "letters"]  # the new day: inbox and letters again
 
 
 @pytest.mark.parametrize(
@@ -337,7 +350,7 @@ def test_each_step_records_its_end_and_exit_code(tmp_path, steps, monkeypatch):
     _write(tmp_path, schedule=Schedule.WEEKLY)
     steps.codes["cycle"] = 3
     end = NOW + timedelta(minutes=7)
-    clock = iter([NOW, end, end])
+    clock = iter([NOW, end, end, end])
     monkeypatch.setattr(cli, "_now", lambda: next(clock))
     assert _scheduled(tmp_path, *MAILBOX) == 3
     stored = load_settings(tmp_path, HID)
@@ -505,3 +518,39 @@ def test_the_inbox_step_reads_only_the_imap_document(tmp_path, monkeypatch, caps
     out = capsys.readouterr().out
     assert store.reads == [IMAP_SECRET]
     assert "the mailbox is not set up yet" in out and "cycle: starting" in out
+
+
+def test_the_daily_letters_pass_runs_after_the_inbox_when_no_cycle_is_due(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(days=1))
+    steps.codes["letters"] = 0
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "letters"]
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_letters_started_at == NOW and stored.last_letters_exit == 0
+    assert "letters: starting (daily)" in capsys.readouterr().out
+    # once per UTC day: the next check does not run it again
+    steps.calls.clear()
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == []
+
+
+def test_the_letters_pass_is_skipped_when_the_cycle_ran_in_this_check(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "cycle"]  # the cycle's own pass is the day's pass
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_letters_started_at == NOW and stored.last_letters_finished_at is not None
+    assert "letters: done by the cycle" in capsys.readouterr().out
+
+
+def test_a_failed_inbox_step_does_not_stop_the_letters_pass(tmp_path, steps, monkeypatch):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(days=1))
+    steps.codes["inbox"] = 1
+    assert _scheduled(tmp_path, *MAILBOX) == 1
+    assert steps.names == ["inbox", "letters"]
+
+
+def test_with_the_schedule_off_no_letters_pass_runs(tmp_path, steps):
+    _write(tmp_path, schedule=Schedule.OFF)
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == []

@@ -177,7 +177,16 @@ def _sent_request(tmp_path):
     from dbr.evidence import EvidenceLog
 
     EvidenceLog(tmp_path, "example-family").write(
-        "outbox", broker_id="peoplefinder-example", listing_key="3f2a9c1b7d000000", status="sent"
+        "outbox",
+        person_id="parent-1",
+        broker_id="peoplefinder-example",
+        listing_key="3f2a9c1b7d000000",
+        channel="email",
+        letter="listing",
+        legal_basis="voluntary",
+        law_state=None,
+        status="sent",
+        outcome="sent",
     )
 
 
@@ -391,3 +400,129 @@ def test_the_catalog_setting_is_the_default_catalog(tmp_path, capsys, monkeypatc
     args = ["check", "--household", str(EXAMPLE), "--data-dir", str(tmp_path)]
     assert main(args) == 0
     assert "catalog: 3 brokers" in capsys.readouterr().out
+
+
+# --- dbr letters, the ledger and dbr check ----------------------------------------------
+
+LETTERS = ["letters", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+
+
+def _queue_one_letter(tmp_path):
+    from datetime import UTC, datetime
+
+    from dbr.ledger import Ledger
+    from dbr.models import LetterKind, Listing
+
+    url = "https://spokeo.example.test/p/9"
+    key = Listing(
+        household_id="example-family", person_id="parent-1", broker_id="spokeo", url=url, name="x"
+    ).key
+    Ledger(tmp_path, "example-family").queue(
+        LetterKind.LISTING, "parent-1", "spokeo", key, url, datetime.now(UTC)
+    )
+    return key
+
+
+def _clean_env(monkeypatch, azure="false"):
+    for name in ("DBR_SMTP_HOST", "DBR_MAIL_VAULT_URI", "AZURE_OPENAI_ENDPOINT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DBR_SENDING_ENABLED", azure)
+
+
+def test_letters_with_the_gate_off_prints_the_sending_line_and_does_nothing(
+    tmp_path, capsys, monkeypatch
+):
+    _clean_env(monkeypatch)
+    _queue_one_letter(tmp_path)
+    assert main([*LETTERS, "--data-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "letters: nothing done" in out and "Sending: off" in out
+    assert not (tmp_path / "evidence").exists()
+
+
+def test_letters_with_both_keys_on_sends_the_queued_letter_once(tmp_path, capsys, monkeypatch):
+    from dbr import cli
+    from dbr.outbox import RecordingTransport
+
+    _clean_env(monkeypatch, "true")
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
+    key = _queue_one_letter(tmp_path)
+    transport = RecordingTransport()
+    monkeypatch.setattr(cli, "smtp_from_settings", lambda s, h: transport)
+    assert main([*LETTERS, "--data-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "sent 1" in out and "Sending: on" in out and not any(n in out for n in NAMES)
+    assert main([*LETTERS, "--data-dir", str(tmp_path)]) == 0
+    assert len(transport.sent) == 1 and key[:10] in transport.sent[0]["subject"]
+
+
+@pytest.mark.parametrize("command", ["run", "letters", "inbox"])
+def test_an_unreadable_ledger_exits_2_and_sends_nothing(tmp_path, capsys, monkeypatch, command):
+    from dbr import cli
+    from dbr.outbox import RecordingTransport
+
+    _clean_env(monkeypatch, "true")
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "requests" / "example-family.json").write_text("{not json")
+    transport = RecordingTransport()
+    monkeypatch.setattr(cli, "smtp_from_settings", lambda s, h: transport)
+    args = {
+        "run": ["run", "--household", str(EXAMPLE), "--fixtures", str(FIXTURES / "search")],
+        "letters": LETTERS[:3],
+        "inbox": ["inbox", "--household", str(EXAMPLE), "--mailbox-dir", str(FIXTURES / "mail")],
+    }[command]
+    catalog = ["--catalog", str(FIXTURES / "catalog.yaml")]
+    code = main([*args, *catalog, "--data-dir", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert code == 2 and "request ledger" in captured.err and transport.sent == []
+
+
+def test_check_lists_brokers_on_and_off_the_mode_and_open_requests(tmp_path, capsys, monkeypatch):
+    _clean_env(monkeypatch)
+    _queue_one_letter(tmp_path)
+    args = ["check", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    assert main([*args, "--data-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "3 brokers, 3 on, 0 off" in out
+    assert "letter mode: matched" in out and "open requests: queued 1" in out
+
+
+def test_the_brokers_evidence_line_names_owner_choices_and_counts_default_off(
+    tmp_path, monkeypatch
+):
+    from dbr.evidence import EvidenceLog
+
+    _clean_env(monkeypatch)
+    catalog = tmp_path / "catalog.yaml"
+    catalog.write_text(
+        "brokers:\n"
+        "  - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search}\n"
+        "  - {id: sleepy, name: Sleepy, domain: sleepy.test, kind: people_search, default_off: true}\n"
+        "  - {id: other, name: Other, domain: other.test, kind: people_search}\n"
+    )
+    from dbr.household_settings import update_settings
+
+    update_settings(
+        tmp_path / "d",
+        "example-family",
+        lambda s: s.model_copy(update={"disabled_brokers": ["other"]}),
+    )
+    code = main(
+        [
+            "run",
+            "--household",
+            str(EXAMPLE),
+            "--catalog",
+            str(catalog),
+            "--fixtures",
+            str(FIXTURES / "search"),
+            "--data-dir",
+            str(tmp_path / "d"),
+        ]
+    )
+    assert code == 0
+    line = next(
+        x for x in EvidenceLog(tmp_path / "d", "example-family").read() if x["step"] == "brokers"
+    )
+    assert line["broker_ids"] == ["other"] and line["default_off"] == 1
