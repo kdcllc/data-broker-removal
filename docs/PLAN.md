@@ -32,8 +32,8 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 | Scout | Find each person's listings on each broker | Built: fixture, saved-page and browser searchers; real broker flows not yet captured |
 | Match | Decide if a listing is that person: rules, then an MAF agent on Azure OpenAI for the grey zone | Built |
 | Request | Write the request from templates, with the right legal basis | Built: the request ledger (`dbr.ledger`) keeps one thread per person and broker, sends each letter once, and caps sending at 10 letters a day; follow-ups (a reminder, a final notice, answers to a broker's ask) come from `dbr.followups` and `dbr.letters`; the letters pass runs daily while the schedule is not off |
-| Outbox | Send only through the gate and a configured transport | Built (gate off); SMTP transport for the alias mailbox |
-| Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Built: IMAP read-only; an authenticated reply is recorded on the request's thread (what the broker asks for: ID, a form or details; a refusal; completion), an unverified one only holds letters back; sender authenticated only from the topmost, raw, plain Authentication-Results of our own server (`DBR_IMAP_AUTHSERV_ID`, provider must strip incoming ones), unproven senders recorded unverified; rules plus optional model; a link opened only when the mail answers one of our requests, holds exactly one link on the broker's site, asks to confirm, and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone), plain GET (no browser, 30 s in all), redirects followed by hand on the broker's domain only, behind the send gate; a mail that never fetches is skipped after three runs |
+| Outbox | Send only through the gate and a configured transport | Built (gate off); SMTP transport for the alias mailbox (an Outlook.com alias, XOAUTH2 with Microsoft sign-in, or a password mailbox) |
+| Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Built: IMAP read-only, only the configured folder; an authenticated reply is recorded on the request's thread (what the broker asks for: ID, a form or details; a refusal; completion), an unverified one only holds letters back; sender authenticated only from the topmost, raw, plain Authentication-Results of our own server (`DBR_IMAP_AUTHSERV_ID`, provider must strip incoming ones), unproven senders recorded unverified; rules plus optional model; a link opened only when the mail answers one of our requests, holds exactly one link on the broker's site, asks to confirm, and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone), plain GET (no browser, 30 s in all), redirects followed by hand on the broker's domain only, behind the send gate; a mail that never fetches is skipped after three runs |
 | Repair | When a site flow breaks, propose and test a fixed flow against saved pages | Planned |
 
 ## Web UI
@@ -76,7 +76,9 @@ Each phase goes through the agent-kit `/feature` workflow.
    the default, weekly or monthly); the page can also request a cycle or an inbox
    read, which the next check honours even when the schedule is off.
    With no verified search flows a cycle visits no broker site. While the schedule is
-   weekly or monthly, the letters pass also runs once a UTC day. The mailbox is set up
+   weekly or monthly, the letters pass also runs once a UTC day. The mailbox (an alias
+   of a personal Outlook.com account, connected with Microsoft sign-in; broker replies
+   moved to their own folder by an Outlook rule, the only folder read) is set up
    on the web UI's Mailbox page, saved to a mail Key Vault the jobs read at run time;
    until then the jobs send and read nothing. The broker catalog is imported (683 US
    brokers with contact channels, most off by default; people-search sites and the

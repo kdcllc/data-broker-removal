@@ -40,3 +40,16 @@ variable "web_secrets_ready" {
   type        = bool
   default     = false
 }
+
+variable "mail_oauth_ready" {
+  description = <<-EOT
+    Let the job's identity set the mail vault's secret dbr-mail-oauth (and no other), so
+    a job can write back a refreshed Outlook.com refresh token.
+    Passed by the workflow from the GitHub variable MAIL_OAUTH_READY, not set in tfvars.
+    Set it to true only after the first Outlook.com sign-in on the Mailbox page has
+    created that secret: a role assignment at a secret's scope fails while the secret
+    does not exist.
+  EOT
+  type        = bool
+  default     = false
+}

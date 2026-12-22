@@ -5,15 +5,17 @@
 {% include "_settings_nav.html" %}
 <h2>Mailbox</h2>
 <p>The broker mailbox: requests are sent from it (only while sending is on) and broker
-replies are read from it, read-only. Its settings are kept in the mail Key Vault, never
-on disk, and the password is never shown here again.</p>
+replies are read from it, read-only, from one folder. Its settings are kept in the mail
+Key Vault, never on disk, and the password or sign-in token is never shown here.</p>
 {% if saved %}<p class="ok">Saved to the mail Key Vault after the connection check passed. The next job run uses it.</p>{% endif %}
 {% if store_problem %}<p class="notice">{{ store_problem }}</p>{% endif %}
 {% if vault_problem %}<p class="notice">{{ vault_problem }}</p>{% endif %}
 {% for n in notes or [] %}<p class="notice">{{ n }}</p>{% endfor %}
-{% if form.errors %}
+{% if pending_expired %}<p class="notice">The Microsoft sign-in expired before it was finished. Nothing was saved; press Connect Outlook to start again.</p>{% endif %}
+{% if form.errors or outlook.errors %}
 <div class="errors" role="alert"><p>Nothing was saved:</p>
-<ul>{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}</ul>
+<ul>{% for e in form.errors %}<li>{{ e }}</li>{% endfor %}{% for e in outlook.errors %}<li>{{ e }}</li>{% endfor %}</ul>
+{% if hint %}<p>{{ hint }}</p>{% endif %}
 {% if failures %}<ul>{% for f in failures %}<li>{{ f.side }}: <code>{{ f.error }}</code>{% if f.hint %}. {{ f.hint }}{% endif %}</li>{% endfor %}</ul>{% endif %}
 </div>
 {% endif %}
@@ -25,12 +27,68 @@ on disk, and the password is never shown here again.</p>
   <tbody>
   {% for r in rows %}
   <tr><th scope="row">{{ r.side }}</th><td><code>{{ r.name }}</code></td>
-  <td>{% if r.set %}set{% else %}<span class="muted">not set</span>{% endif %}</td>
+  <td>{% if r.state == "set" %}set{% elif r.state == "disconnected" %}disconnected <span class="small">(no refresh token)</span>{% else %}<span class="muted">not set</span>{% endif %}</td>
   <td>{{ r.at or "" }}</td></tr>
   {% endfor %}
   </tbody>
 </table>
 
+<h3>Outlook.com (Microsoft sign-in)</h3>
+{% if pending %}
+<section class="notice" aria-live="polite">
+  <h4>Finish the Microsoft sign-in</h4>
+  {% if not_yet %}<p>Not yet: Microsoft has not seen the sign-in finish. Sign in, then press Finish sign-in again.</p>{% endif %}
+  <p>On any device, open <a href="{{ pending.verification_url }}" rel="noreferrer noopener" target="_blank">{{ pending.verification_url }}</a>,
+  enter the code <strong><code>{{ pending.user_code }}</code></strong> and sign in as
+  <code>{{ pending.mailbox.sign_in }}</code>. Then press Finish sign-in. The code
+  works until {{ pending_until }}.</p>
+  <form method="post" action="/settings/mailbox/outlook/finish">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <p><button type="submit">Finish sign-in</button></p>
+  </form>
+  <form method="post" action="/settings/mailbox/outlook/cancel">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <p><button type="submit">Cancel the sign-in</button></p>
+  </form>
+</section>
+{% endif %}
+<p class="small">Outlook.com takes no passwords from mail apps, so the agent signs in
+with your own app registration (see docs/DEPLOY.md, "Using an Outlook.com mailbox"). The
+sign-in gives the agent a token that can read and send for the whole mailbox; the code
+reads only the folder named here, read-only, and sends only while sending is on.</p>
+<form method="post" action="/settings/mailbox/outlook/connect">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="version" value="{{ version }}">
+  <label>Application (client) ID <span class="small">(of your app registration in Microsoft Entra)</span>
+    <input name="client_id" value="{{ outlook.client_id }}" required maxlength="36" autocomplete="off" spellcheck="false"></label>
+  <label>Sign-in address <span class="small">(the Outlook.com account's own address; the login for sending and reading)</span>
+    <input name="sign_in" type="email" value="{{ outlook.sign_in }}" required maxlength="254" autocomplete="off"></label>
+  <label>From address <span class="small">(the alias requests are sent from; replies come back to it)</span>
+    <input name="from_address" type="email" value="{{ outlook.from_address }}" required maxlength="254" autocomplete="off"></label>
+  <label>Folder <span class="small">(the one folder the inbox reads, read-only; an Outlook rule moves broker replies there)</span>
+    <input name="folder" value="{{ outlook.folder }}" maxlength="200" placeholder="INBOX" autocomplete="off"></label>
+  <label>Authserv-id <span class="small">(optional: the name at the start of the Authentication-Results header of a mail received in this mailbox; without it broker mail is unverified and no confirmation link is opened)</span>
+    <input name="authserv_id" value="{{ outlook.authserv_id }}" maxlength="253" autocomplete="off"></label>
+  <label class="choice"><input type="checkbox" name="use_as_reply" value="1" {% if outlook.use_as_reply %}checked{% endif %}>
+    Also use the From address as the household's reply address</label>
+  <p class="small">Connect Outlook starts a Microsoft sign-in and shows a code. After
+  you sign in, Finish sign-in checks it is the account above, logs in to
+  {{ outlook_hosts.smtp }} and {{ outlook_hosts.imap }} and leaves (no mail is sent or
+  read), and only then saves the sign-in to the mail Key Vault.</p>
+  <p><button type="submit">Connect Outlook</button></p>
+</form>
+{% if outlook_connected %}
+<form method="post" action="/settings/mailbox/outlook/disconnect">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p class="small">Disconnect Outlook overwrites the stored sign-in with one that holds
+  no refresh token, so no job can send or read with it; the mailbox is then not set up.
+  Key Vault keeps earlier versions of the secret, so also remove the app's access in
+  your Microsoft account (account.microsoft.com, Privacy, Apps and services).</p>
+  <p><button type="submit">Disconnect Outlook</button></p>
+</form>
+{% endif %}
+
+<h3>Another provider (app password)</h3>
 <form method="post" action="/settings/mailbox">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="version" value="{{ version }}">
@@ -47,6 +105,8 @@ on disk, and the password is never shown here again.</p>
   <label>App password <span class="small">(leave empty to keep the stored one, only while the servers and the address stay as saved; for Gmail, spaces are removed)</span>
     <input name="password" type="password" value="" autocomplete="new-password" maxlength="256">
   </label>
+  <label>Folder <span class="small">(the one folder the inbox reads, read-only)</span>
+    <input name="folder" value="{{ form.folder }}" maxlength="200" placeholder="INBOX" autocomplete="off"></label>
   <label class="choice"><input type="checkbox" name="use_as_reply" value="1" {% if form.use_as_reply %}checked{% endif %}>
     Also use this address as the household's reply address</label>
   <p class="small">For Gmail, the reply address must be this same address: Gmail
@@ -66,8 +126,8 @@ on disk, and the password is never shown here again.</p>
   </fieldset>
   <p class="small">Before saving, the page checks the settings: it logs in to the SMTP
   server (with STARTTLS, or TLS on 465) and quits, and logs in to the IMAP server, opens
-  the Inbox read-only and logs out. No mail is sent or read. Only if both work is
-  anything saved.</p>
+  the folder read-only and logs out. No mail is sent or read. Only if both work is
+  anything saved. Saving here also disconnects a stored Outlook.com sign-in.</p>
   <p><button type="submit">Check and save</button> <a href="/">Cancel</a></p>
 </form>
 {% else %}

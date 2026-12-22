@@ -63,6 +63,10 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
   `letter_mode`, `letter_intro` and `letter_closing`), each atomically with a backup in
   the data directory, and the mailbox settings, to the mail Key Vault only, after a
   check that logs in and leaves.
+  Connecting Outlook.com (Microsoft device code sign-in) also keeps the started sign-in
+  in `<data dir>/mail-signin/<household id>.json` (0600, under its lock file, deleted
+  when the sign-in ends); a refresh token or device code is never shown, logged or put
+  in a cookie or the page.
   Its Sending page sets only the household's half of the send gate: on only after the
   owner ticks that they read the letter previews (built from files only: no site
   visited, nothing sent; changed letters refuse the post, checked again under the
@@ -76,7 +80,10 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
   job's `dbr scheduled`, every 15 minutes, honours it. The web identity holds no Azure
   role on the jobs: starting a job allows a template override that would run any
   container as the job's identity. A mail password is never shown back, logged,
-  written to disk or put in Terraform; Terraform never creates a Key Vault secret.
+  written to disk or put in Terraform; Terraform never creates a Key Vault secret. The
+  jobs may write one secret, a rotated Outlook.com refresh token back to
+  `dbr-mail-oauth` (Key Vault Secrets Officer on that one secret only, behind the
+  `MAIL_OAUTH_READY` flag; Secrets User on the rest of the mail vault).
 - **No unverified broker flows.** No real broker flow is added without being captured and
   verified against that broker's live site; no CAPTCHA solving, one page per person per
   broker per cycle.

@@ -39,8 +39,8 @@ module "web_reads_its_secrets" {
 }
 
 # The mail vault holds only the broker mailbox's settings (one JSON secret per side,
-# SMTP and IMAP), kept apart so the web UI can save them without any right on the main
-# vault.
+# SMTP and IMAP, and for Outlook.com the Microsoft sign-in), kept apart so the web UI
+# can save them without any right on the main vault.
 # Terraform creates the vault and its roles, never a secret: the owner saves the
 # mailbox on the web UI's Mailbox page, so no value is in Terraform state.
 module "mail_key_vault" {
@@ -72,5 +72,24 @@ module "job_reads_mail_secrets" {
 
   scope                = module.mail_key_vault.id
   role_definition_name = "Key Vault Secrets User"
+  principal_id         = data.azurerm_user_assigned_identity.this.principal_id
+}
+
+# With an Outlook.com mailbox, Microsoft may hand a job a new refresh token with each
+# access token, and the job writes it back to dbr-mail-oauth (dbr.mail.oauth). Secrets
+# User cannot set a secret, so the job holds Key Vault Secrets Officer on that one
+# secret only (scope <mail vault id>/secrets/dbr-mail-oauth), never on the vault. A role
+# assignment needs its scope to exist, so this is off until the owner has connected
+# Outlook.com once on the Mailbox page (which creates the secret) and set the GitHub
+# variable MAIL_OAUTH_READY to true; the workflow passes it as mail_oauth_ready. Until
+# then a job's write-back fails by the error's class only and the run goes on.
+module "job_writes_mail_oauth" {
+  source = "../../modules/role_assignments"
+
+  scopes = {
+    for key, scope in { oauth = "${module.mail_key_vault.id}/secrets/dbr-mail-oauth" } :
+    key => scope if var.mail_oauth_ready
+  }
+  role_definition_name = "Key Vault Secrets Officer"
   principal_id         = data.azurerm_user_assigned_identity.this.principal_id
 }

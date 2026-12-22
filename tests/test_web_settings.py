@@ -19,6 +19,7 @@ from dbr.mail.check import BUSY, CheckBusy, CheckResult  # noqa: E402
 from dbr.mail.vault import (  # noqa: E402
     IMAP_SECRET,
     MAIL_SECRETS,
+    OAUTH_SECRET,
     SMTP_SECRET,
     MemorySecretStore,
     secret_name,
@@ -232,7 +233,7 @@ def test_mailbox_page_shows_status_per_side_never_a_password(data_dir):
     assert PASSWORD not in page
     assert re.search(r"\bsmtp\.gmail\.com\b", page)  # the Gmail preset's label
     rows = dict(re.findall(r"<code>(dbr-[a-z-]+)</code></td>\s*<td>(.*?)</td>", page))
-    assert set(rows) == set(MAIL_SECRETS)
+    assert set(rows) == {*MAIL_SECRETS, OAUTH_SECRET}
     assert rows[SMTP_SECRET] == "set" and "not set" in rows[IMAP_SECRET]
     assert 'type="password" value="" autocomplete="new-password"' in page
 

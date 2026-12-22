@@ -21,6 +21,9 @@ azure = [
   "aiohttp>=3.9,<4",  # needed by azure-identity's async credential
   # The mail Key Vault: the web UI saves the mailbox settings, the jobs read them.
   "azure-keyvault-secrets==4.12.0",
+  # Outlook.com mail: Microsoft sign-in (OAuth2 device code, then refresh tokens) for
+  # SMTP and IMAP XOAUTH2. Outlook.com takes no passwords from outside mail apps.
+  "msal==1.40.0",
 ]
 browser = [
   # Headless Chromium for the Scout's live searcher. Browsers come separately:

@@ -279,6 +279,7 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
         "mail_key_vault",
         "web_writes_mail_secrets",
         "job_reads_mail_secrets",
+        "job_writes_mail_oauth",
     ]
     for name in ("job_reads_secrets", "web_reads_its_secrets"):
         assert "mail" not in _block(vault, f'module "{name}"')
@@ -404,12 +405,11 @@ def test_budget_is_25_dollars_notifying_at_80_and_100_percent():
 
 
 def test_secret_ready_flags_default_false_and_are_never_in_tfvars():
-    block = _block(
-        (ROOT / "resources" / "key-vaults" / "variables.tf").read_text(),
-        'variable "web_secrets_ready"',
-    )
-    assert re.search(r"type\s*=\s*bool", block)
-    assert re.search(r"default\s*=\s*false\b", block)
+    variables = (ROOT / "resources" / "key-vaults" / "variables.tf").read_text()
+    for flag in ("web_secrets_ready", "mail_oauth_ready"):
+        block = _block(variables, f'variable "{flag}"')
+        assert re.search(r"type\s*=\s*bool", block), flag
+        assert re.search(r"default\s*=\s*false\b", block), flag
     for tfvars in (ROOT / "resources").rglob("*.tfvars"):
         text = _code(tfvars)
         assert "secrets_ready" not in text, tfvars
@@ -471,33 +471,64 @@ def test_the_mail_vault_is_rbac_only_with_purge_protection_and_two_roles():
     assert '"Key Vault Secrets Officer"' in web
     assert re.search(r"scope\s*=\s*module\.mail_key_vault\.id\b", web)
     assert "data.azurerm_user_assigned_identity.web.principal_id" in web
+    # The job reads the mail vault with Secrets User, as deployed (same address, so the
+    # assignment is kept: no rename, no moved block needed).
     job = _block(vault, 'module "job_reads_mail_secrets"')
     assert '"Key Vault Secrets User"' in job
     assert re.search(r"scope\s*=\s*module\.mail_key_vault\.id\b", job)
     assert "data.azurerm_user_assigned_identity.this.principal_id" in job
-    # Secrets Officer is granted once, to the web identity, on the mail vault only.
+    assert '"Key Vault Secrets User"' in _block(vault, 'module "job_reads_secrets"')
+    assert "moved" not in _code(ROOT / "resources" / "key-vaults" / "main.tf")
+    # It writes back a refreshed Outlook.com refresh token (dbr.mail.oauth) with Secrets
+    # Officer on the one secret dbr-mail-oauth, never the vault, and only once the
+    # owner's flag says the secret exists (a role assignment needs its scope).
+    oauth = _block(vault, 'module "job_writes_mail_oauth"')
+    assert '"../../modules/role_assignments"' in oauth
+    assert '"Key Vault Secrets Officer"' in oauth
+    assert "data.azurerm_user_assigned_identity.this.principal_id" in oauth
+    assert 'oauth = "${module.mail_key_vault.id}/secrets/dbr-mail-oauth"' in oauth
+    assert re.search(r"key => scope if var\.mail_oauth_ready\s*\n", oauth)
+    assert "module.mail_key_vault.id\n" not in oauth and "scope    " not in oauth
+    # Secrets Officer is granted twice: to the web identity on the mail vault, and to the
+    # job identity on dbr-mail-oauth only. Nowhere else.
     officer = [
         f.relative_to(ROOT).as_posix()
         for f in (ROOT / "resources").rglob("*.tf")
         if "Secrets Officer" in _code(f)
     ]
     assert officer == ["resources/key-vaults/main.tf"]
-    assert _code(ROOT / "resources" / "key-vaults" / "main.tf").count("Secrets Officer") == 1
+    code = _code(ROOT / "resources" / "key-vaults" / "main.tf")
+    assert code.count("Secrets Officer") == 2
+    for name in re.findall(r'module "(\w+)"', vault):
+        if "Secrets Officer" in _block(vault, f'module "{name}"'):
+            assert name in {"web_writes_mail_secrets", "job_writes_mail_oauth"}, name
+    assert re.search(
+        r"scope\s*=\s*module\.mail_key_vault\.id\b",
+        _block(vault, 'module "web_writes_mail_secrets"'),
+    )
 
 
 def test_terraform_never_holds_a_secret_value():
     for f in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
         text = f.read_text()
         assert "azurerm_key_vault_secret" not in text, f
-        for name in ("dbr-mail-smtp", "dbr-mail-imap", "password", "authserv"):
+        for name in (
+            "dbr-mail-smtp",
+            "dbr-mail-imap",
+            "dbr-mail-oauth",
+            "password",
+            "authserv",
+            "refresh_token",
+        ):
             assert f'"{name}' not in text, f
 
 
 def test_mail_secret_names_are_the_documented_ones():
-    from dbr.mail.vault import MAIL_SECRETS
+    from dbr.mail.vault import ALL_SECRETS, MAIL_SECRETS
 
     documented = {"dbr-mail-smtp", "dbr-mail-imap"}
     assert set(MAIL_SECRETS) == documented
+    assert ALL_SECRETS == ("dbr-mail-oauth", "dbr-mail-imap", "dbr-mail-smtp")
     deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
     for name in documented:
         assert f"`{name}`" in deploy, name
@@ -507,7 +538,10 @@ def test_mail_secret_names_are_the_documented_ones():
 
 def test_workflows_pass_the_ready_flags_from_github_variables():
     flow = (WORKFLOWS / "terraform-key-vaults.yaml").read_text()
-    assert "environment_tf_vars: web_secrets_ready=WEB_SECRETS_READY" in flow
+    assert (
+        "environment_tf_vars: web_secrets_ready=WEB_SECRETS_READY "
+        "mail_oauth_ready=MAIL_OAUTH_READY\n" in flow
+    )
     users = [f.name for f in WORKFLOWS.glob("terraform-*.yaml") if "_READY" in f.read_text()]
     assert users == ["terraform-key-vaults.yaml"]
 
@@ -927,3 +961,21 @@ def test_the_hostname_in_tfvars_the_script_and_the_outputs_agree():
         'value       = "https://${var.web_subdomain}.${var.dns_zone_name}/.auth/login/aad/callback"'
         in redirect
     )
+
+
+def test_deploy_docs_cover_the_outlook_grant_disconnect_and_pending_file():
+    deploy = " ".join((ROOT / "docs" / "DEPLOY.md").read_text().split())
+    # The job's write grant: the flag, when to turn it on, and that the run goes on.
+    assert "| `prod` environment variable | `MAIL_OAUTH_READY` | `false`" in deploy
+    assert "Set the `prod` environment variable `MAIL_OAUTH_READY` to `true`" in deploy
+    assert "run **Terraform Key Vaults** again" in deploy
+    assert "write-back fails (printed by its type only) and the run goes on" in deploy
+    # Disconnecting, and revoking at Microsoft because Key Vault keeps old versions.
+    assert "**Disconnect Outlook**" in deploy
+    assert "account.microsoft.com, **Privacy**, **Apps and services**" in deploy
+    # The pending sign-in file on the share.
+    assert "Azure Files share, where the file's 0600 mode does nothing" in deploy
+    assert "device code for at most 15 minutes, deleted when the sign-in ends" in deploy
+    decision = (ROOT / "resources" / "key-vaults" / "stack-decision.md").read_text()
+    assert "`<mail vault id>/secrets/dbr-mail-oauth`" in decision
+    assert "`MAIL_OAUTH_READY`" in decision

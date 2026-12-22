@@ -270,6 +270,9 @@ class _DeletedClient:
                 raise error
             raise ResourceExistsError(f"ObjectIsDeletedButRecoverable {value}")
 
+    def list_properties_of_secrets(self):
+        return []  # no dbr-mail-oauth: a password save writes only the two sides
+
     def begin_recover_deleted_secret(self, name):
         self.calls.append("recover")
         if self.recover_fails:
