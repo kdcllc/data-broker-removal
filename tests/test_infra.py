@@ -274,6 +274,7 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
     roles = re.findall(r'module "(\w+)"', _code(ROOT / "resources" / "key-vaults" / "main.tf"))
     assert roles == [
         "key_vault",
+        "job_reads_secrets",  # empty placeholder until the old grant is deleted
         "web_reads_its_secrets",
         "job_reads_search_key",
         "mail_key_vault",
@@ -1018,7 +1019,12 @@ def test_job_identity_reads_only_the_search_key_on_the_main_vault():
     assert re.findall(r'"\$\{module\.key_vault\.id\}([^"]*)"', body) == ["/secrets/dbr-tavily-key"]
     assert re.search(r"key => scope if var\.search_key_ready\b", body)
     assert re.search(r'role_definition_name\s*=\s*"Key Vault Secrets User"', body)
-    assert "job_reads_secrets" not in vault
+    # The old vault-wide grant survives only as an empty placeholder (its module brings
+    # back the provider the state needs to delete it): plural module, no scopes at all.
+    old = _block(vault, 'module "job_reads_secrets"')
+    assert "../../modules/role_assignments" in old
+    assert re.search(r"scopes\s*=\s*\{\}", old)
+    assert "module.key_vault" not in old and "var." not in old
     src = "\n".join(p.read_text() for p in (ROOT / "src").rglob("*.py"))
     assert "DBR_KEY_VAULT_URI" not in src
     apps = _tf(CONTAINER_APPS)

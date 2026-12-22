@@ -14,9 +14,19 @@ module "key_vault" {
 
 # The job's identity holds no role on the main vault except one secret-scoped read,
 # Key Vault Secrets User on dbr-tavily-key (job_reads_search_key below); the main vault
-# holds the web UI's secrets. The vault-wide Secrets User grant it once had
-# (job_reads_secrets) is gone from this file, so the next apply deletes that role
-# assignment.
+# holds the web UI's secrets. The vault-wide Secrets User grant it once had is still in
+# the state as module.job_reads_secrets.azurerm_role_assignment.this. Each module here
+# carries its own provider block, so with the module block gone Terraform cannot plan
+# that deletion ("Provider configuration not present"). This empty placeholder brings
+# the module's provider back: it assigns nothing, and the next apply deletes the old
+# vault-wide grant. Remove the block in the change after that apply.
+module "job_reads_secrets" {
+  source = "../../modules/role_assignments"
+
+  scopes               = {}
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = data.azurerm_user_assigned_identity.this.principal_id
+}
 
 # The web UI's identity reads only its own three secrets, each granted at the
 # secret's own scope. A role assignment needs its scope to exist, so this is off
