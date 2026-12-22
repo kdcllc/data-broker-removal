@@ -49,7 +49,7 @@ module "web_reads_its_secrets" {
 # secret's scope (<main vault id>/secrets/dbr-tavily-key), never on the vault. A role
 # assignment needs its scope to exist, so this is off until the owner has added the
 # secret and set the GitHub variable SEARCH_KEY_READY to true; the workflow passes it
-# as search_key_ready. Searching itself stays off (DBR_SEARCH_ENABLED = "false").
+# as search_key_ready. The Azure search switch is DBR_SEARCH_ENABLED (container-apps).
 module "job_reads_search_key" {
   source = "../../modules/role_assignments"
 

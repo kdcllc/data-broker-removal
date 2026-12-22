@@ -108,4 +108,4 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   changes, so a binding lost in Azure does not come back on a plain re-apply. It needs
   a one-off `-replace` of the action, which the deploy workflow does not offer.
 
-2026-12-22: the web app gets `DBR_SEARCH_ENABLED = "false"` (shown read-only, like sending) and no new role.
+2026-12-22: the web app gets `DBR_SEARCH_ENABLED` (shown read-only on the Sightings page; `"true"` since the owner raised search in PR #24) and no new role.

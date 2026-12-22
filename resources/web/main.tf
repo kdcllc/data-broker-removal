@@ -62,7 +62,7 @@ module "web_app" {
     DBR_DATA_DIR        = "/data/state"
     DBR_HOUSEHOLD_FILE  = "/data/household.yaml"
     DBR_SENDING_ENABLED = "false"
-    DBR_SEARCH_ENABLED  = "false"
+    DBR_SEARCH_ENABLED  = "true"
     DBR_WEB_AUTH        = "entra"
     DBR_MAIL_VAULT_URI  = data.azurerm_key_vault.mail.vault_uri
     AZURE_CLIENT_ID     = data.azurerm_user_assigned_identity.web.client_id

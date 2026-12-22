@@ -529,8 +529,8 @@ catalog brokers (3 queries per adult every 30 days; minors and consent `none` ne
 It visits no broker site and fetches no result URL; sightings are kept as evidence only
 (`<data dir>/sightings/<household id>.json`: URL, label and dates). It has its own
 two-key gate in `dbr.gate`, like [the send gate](#the-send-gate): the Azure switch
-`DBR_SEARCH_ENABLED` (`"false"` in `resources/container-apps/main.tf` and
-`resources/web/main.tf`) and the household's `search_requested`, set on the web UI's
+`DBR_SEARCH_ENABLED` (`"true"` in `resources/container-apps/main.tf` and
+`resources/web/main.tf` since the owner raised it in PR #24) and the household's `search_requested`, set on the web UI's
 **Sightings** page. Either key alone searches nothing, and the job asks the gate before
 each query. `dbr sightings` prints what the step has seen (ids, labels, dates).
 
@@ -553,8 +553,10 @@ To set it up, in order:
 3. In your Tavily account, turn on the zero-data-retention setting. Tavily keeps queries
    otherwise.
 4. Turn on the household's switch on the web UI's **Sightings** page.
-5. Raise `DBR_SEARCH_ENABLED` to `"true"` only with a reviewed Terraform apply, the way
-   the send gate's Azure switch is raised. No agent session applies it.
+5. `DBR_SEARCH_ENABLED` is `"true"` in Terraform (raised by the owner in PR #24) and
+   reaches the jobs with the **Terraform Container Apps** apply (owner approved). To
+   stop searching, turn the Sightings switch off (immediate) or lower it to `"false"`
+   with a reviewed apply. No agent session applies it.
 
 Accepted limits. Tavily keeps queries unless its zero-retention setting is on. Search
 coverage is unmeasured: a person not found may still be listed. "Gone from search" (a

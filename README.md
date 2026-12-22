@@ -118,9 +118,9 @@ A confirmed or likely sighting missing from two search passes in a row after its
 "gone from search". That is not confirmed deletion: the page may be hidden, not
 removed, and search coverage is unmeasured.
 
-It is off by default and has two keys like sending: the Azure switch
-`DBR_SEARCH_ENABLED` (`"false"` in Terraform) and the household's switch on the
-Sightings page. The key goes in `DBR_TAVILY_API_KEY` locally, or in the main Key Vault
+It has two keys like sending: the Azure switch `DBR_SEARCH_ENABLED` (`"true"` in
+Terraform since the owner raised it; off unless set, locally) and the household's
+switch on the Sightings page, which starts off. The key goes in `DBR_TAVILY_API_KEY` locally, or in the main Key Vault
 in Azure (see [docs/DEPLOY.md](docs/DEPLOY.md)). Cost: 3 queries per adult every 30
 days, within Tavily's free tier for a household. Tavily keeps queries unless its
 zero-data-retention setting is on.

@@ -449,7 +449,8 @@ def test_both_jobs_always_exist_and_read_the_mail_vault_at_run_time():
     # The jobs get the main vault's address only to read the one search-key secret.
     assert re.search(r"DBR_APP_VAULT_URI\s*=\s*data\.azurerm_key_vault\.app\.vault_uri", env)
     assert "DBR_KEY_VAULT_URI" not in env
-    assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"false"', env)
+    # Search is on in Azure (the owner raised it in PR #24); sending stays off.
+    assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"true"', env)
     assert "AZURE_CLIENT_ID" in env
     moved = _block(main, "moved {")
     assert "from = module.inbox_job[0]" in moved and "to   = module.inbox_job" in moved
@@ -1041,12 +1042,16 @@ def test_job_identity_reads_only_the_search_key_on_the_main_vault():
     assert re.search(r'variable "search_key_ready" \{.*?default\s*=\s*false', variables, re.S)
 
 
-def test_search_stays_off_in_terraform_and_no_secret_is_created():
+def test_search_is_on_in_terraform_while_sending_stays_off_and_no_secret_is_created():
+    """The owner raised the Azure search switch (PR #24); the household switch on the
+    Sightings page is still the second key. Sending is a separate gate and stays off."""
     for stack in (CONTAINER_APPS, WEB):
-        assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"false"', (stack / "main.tf").read_text())
+        text = (stack / "main.tf").read_text()
+        assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"true"', text)
+        assert re.search(r'DBR_SENDING_ENABLED\s*=\s*"false"', text)
     for path in (ROOT / "resources").rglob("*.tf"):
         for value in re.findall(r"DBR_SEARCH_ENABLED\s*=\s*(\S+)", _code(path)):
-            assert value == '"false"', path
+            assert value == '"true"', path
     for path in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
         assert 'resource "azurerm_key_vault_secret"' not in path.read_text(), path
 
