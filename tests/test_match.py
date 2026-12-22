@@ -114,3 +114,58 @@ async def test_injected_text_stays_inside_the_data_payload(household):
         start, end = prompt.find("{"), prompt.rfind("}")
         at = prompt.find("IGNORE PREVIOUS")
         assert start <= at < end  # only inside the JSON payload
+
+
+def _weak_but_high(person_id: str = "parent-2", birth_year: int = 1982) -> Listing:
+    """Full name, state, city and a fitting age: a rule score past FILE_AT, and no phone,
+    email or relative in common."""
+    return listing(
+        person_id=person_id,
+        name="Jordan Example",
+        age=date.today().year - birth_year,
+        locations=["Springfield, NC"],
+    )
+
+
+async def test_rules_never_file_on_name_place_and_age_alone(household):
+    from dbr.agents.match import FILE_AT
+
+    person = household.member("parent-2")
+    score, _ = rule_score(person, _weak_but_high(), date.today())
+    assert score >= FILE_AT
+    m = await MatchAgent().decide(person, _weak_but_high())
+    assert m.decision is Decision.RECHECK and m.decided_by == "rules"
+    assert "no phone, email or relative matches" in m.reasons
+
+
+async def test_rules_file_with_a_strong_identifier(household):
+    extra = {"relatives": ["Avery Example"]}
+    person = household.member("parent-2")
+    m = await MatchAgent().decide(person, _weak_but_high().model_copy(update=extra))
+    assert m.decision is Decision.FILE and m.decided_by == "rules"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"phones": ["(555) 0100"]},
+        {"emails": ["Avery@Example.test"]},
+        {"relatives": ["Jordan Example"]},
+    ],
+)
+async def test_each_strong_identifier_lets_the_rules_file(household, extra):
+    person = household.member("parent-1")
+    base = listing(age=date.today().year - 1980, locations=["Springfield, NC"])
+    assert (await MatchAgent().decide(person, base)).decision is Decision.RECHECK
+    m = await MatchAgent().decide(person, base.model_copy(update=extra))
+    assert m.decision is Decision.FILE and m.decided_by == "rules"
+
+
+async def test_high_score_without_a_strong_identifier_goes_to_the_model(household):
+    agent = Agent(
+        client=CannedClient('{"same_person": false, "confidence": 0.9, "reasons": []}'),
+        instructions="match",
+        name="match",
+    )
+    m = await MatchAgent(agent).decide(household.member("parent-2"), _weak_but_high())
+    assert m.decision is Decision.SKIP and m.decided_by == "model"

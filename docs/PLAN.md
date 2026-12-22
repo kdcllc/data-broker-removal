@@ -51,9 +51,9 @@ one control. It can be offered later as an option if the owner asks for it.
 | Hurdle | Approach |
 |--------|----------|
 | CAPTCHA or bot checks on forms | Use email or the broker's privacy portal instead; form-only sites are skipped. No CAPTCHA solvers |
-| Email confirmation links | Inbox agent opens a link only for an authenticated broker mail that answers one of our requests, holds exactly one link on the broker's site, asks to confirm and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone); only on the broker's own domain, without following redirects elsewhere or to such pages, once, behind the send gate |
+| Email confirmation links | Inbox agent opens a link only for an authenticated broker mail that answers one of our requests (by its `[ref ...]`, or, for a mail with no ref, when the household has exactly one open request to that broker sent in the last 45 days, the mail is dated within 45 days after it, and no other no-ref link was opened for it), holds exactly one link on the broker's site, asks to confirm and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone); only on the broker's own domain, without following redirects elsewhere or to such pages, once, behind the send gate |
 | Phone checks, ID uploads | Not attempted; skipped |
-| Wrong-person matches | Match agent files only high-confidence hits; the rest are rechecked |
+| Wrong-person matches | Match agent files only high-confidence hits, and the rules only with a phone, email or relative in common; the rest are rechecked |
 | Listings coming back | Re-scan every 30 to 45 days |
 
 States without a deletion law (North Carolina among them) get a voluntary request that

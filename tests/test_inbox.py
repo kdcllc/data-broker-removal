@@ -5,7 +5,8 @@ import email.policy
 import hashlib
 import json
 import shutil
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from dbr.agents.inbox import (
     InboxAgent,
     InboxState,
     LinkOpener,
+    auth_domain,
     authenticate,
     classify_detail,
     classify_rules,
@@ -1021,6 +1023,53 @@ def test_dkim_aligns_only_with_the_from_domain_or_the_broker_domain(
     assert authenticate(msg, address, AUTHSERV, broker.domain) is expected
 
 
+@pytest.mark.parametrize(
+    ("from_addr", "props", "expected"),
+    [
+        # Gmail's form: the signer as header.i, no header.d
+        (f"privacy@{PF}", f"header.i=@{PF} header.s=s1", Auth.PASS),
+        (f"privacy@{PF}", f"header.i=privacy@{PF}", Auth.PASS),
+        (f"privacy@{PF}", f"header.i=bounce@mail.{PF}", Auth.NONE),  # below From: not equal
+        (f"privacy@mail.{PF}", f"header.i=@mail.{PF}", Auth.PASS),
+        (f"privacy@{PF}", f"header.i=@x.mail.{PF}", Auth.NONE),
+        (f"privacy@{PF}", "header.i=@example.test", Auth.NONE),  # a parent, not the broker
+        (f"privacy@{PF}", "header.i=@evil.test", Auth.NONE),
+        (f"privacy@{PF}", f"header.i=@{PF}.evil.test", Auth.NONE),
+        (f"privacy@{PF}", f"header.i=@evil{PF}", Auth.NONE),
+        (f"privacy@{PF}", "header.i=@test", Auth.NONE),
+        (f"privacy@{PF}", f"header.i={PF}", Auth.NONE),  # no @: not an identity
+        (f"privacy@{PF}", f"header.i=x@evil.test@{PF}", Auth.PASS),  # after the last @
+        (f"privacy@{PF}", f"header.i=@{PF}@evil.test", Auth.NONE),
+        (f"privacy@{PF}", "header.i=@records.example.test", Auth.NONE),  # another broker
+        ("no-reply@mail.records.example.test", "header.i=@records.example.test", Auth.PASS),
+        ("no-reply@mail.records.example.test", "header.i=@example.test", Auth.NONE),
+        # a header.d given decides alone, whatever header.i says
+        (f"privacy@{PF}", f"header.d=evil.test header.i=@{PF}", Auth.NONE),
+        (f"privacy@{PF}", f"header.d={PF} header.i=@evil.test", Auth.PASS),
+        # the existing anti-forgery parsing still holds
+        (f"privacy@{PF}", f'header.i="@{PF}"', Auth.NONE),
+        (f"privacy@{PF}", f"header.i=@evil.test header.i=@{PF}", Auth.NONE),
+        (f"privacy@{PF}", f"(header.i=@{PF})", Auth.NONE),
+    ],
+)
+def test_dkim_header_i_aligns_like_header_d(brokers, from_addr, props, expected):
+    raw = build(f"From: {from_addr}\nAuthentication-Results: {AUTHSERV}; dkim=pass {props}")
+    msg = msg_of(raw)
+    address = sender_address(msg)
+    broker = identify_broker(address, brokers)
+    assert authenticate(msg, address, AUTHSERV, auth_domain(address, broker)) is expected
+
+
+def test_gmail_dkim_alone_authenticates():
+    """Gmail writes dkim=pass header.i=@domain with no header.d: with no dmarc result it
+    still proves the From domain."""
+    headers = f"""Authentication-Results: {GMAIL};
+       dkim=pass header.i=@{PF} header.s=s1 header.b=fict;
+       spf=pass smtp.mailfrom={PF}
+{GOOD_FROM}"""
+    assert auth_of(build(headers), authserv=GMAIL) is Auth.PASS
+
+
 def _pf(brokers):
     return next(b for b in brokers if b.id == "peoplefinder-example")
 
@@ -1310,7 +1359,10 @@ async def test_the_same_link_in_both_parts_in_another_query_order_is_one_link(br
 async def test_a_link_needs_a_ref_this_household_sent(brokers, refs, subject):
     raw = mime(f"{ASK}\nConfirm: {LINK}\n", subject=subject)
     r, client = await open_with_refs(brokers, raw, refs)
-    assert r.link_status is LinkStatus.NO_LINK and r.link_reason == "no matching request"
+    assert r.link_status is LinkStatus.NO_LINK
+    # A mail with no ref and no recent open request to that broker is not tied either.
+    no_ref = subject is not None and "[ref" not in subject
+    assert r.link_reason == ("no ref and no recent request" if no_ref else "no matching request")
     assert client.requested == []
 
 
@@ -1565,7 +1617,10 @@ def test_gmail_authentication_results_are_read():
 
 def test_a_sender_forged_gmail_header_below_gmails_own_proves_nothing():
     forged = f"Authentication-Results: {GMAIL}; dmarc=pass header.from={PF}"
-    raw = build(GMAIL_HEADERS.format(dmarc="none") + "\n" + forged)
+    # Gmail's own header proves nothing here: no dmarc pass and no dkim pass (its
+    # header.i=@domain would now count as one).
+    own = GMAIL_HEADERS.format(dmarc="none").replace("dkim=pass", "dkim=none")
+    raw = build(own + "\n" + forged)
     assert auth_of(raw, authserv=GMAIL) is Auth.NONE
 
 
@@ -1922,6 +1977,9 @@ class BrokenLedger:
 
     def apply_reply(self, *a, **k):
         raise self.error
+
+    def threads(self):
+        return []
 
     def mark_inbox_read(self, now):
         self.marked = True
@@ -2423,3 +2481,297 @@ def test_a_long_run_of_blanks_does_not_hang_the_rules(filler):
     classify_rules("Re: x", body)
     detail_of("Re: x", body)
     assert time.monotonic() - start < 2
+
+
+# --- a confirmation mail with no ref, tied to the one open recent request ----------------
+
+NO_REF_SUBJECT = "Please confirm your opt-out request"
+OTHER_REF = "aaaaaaaaaa"
+
+
+SENT_AT = NOW - timedelta(days=2)
+
+
+def no_ref_mail(body: str = f"{ASK}\nConfirm: {LINK}\n", *, date: str | None = None) -> bytes:
+    """A no-ref confirmation mail, dated ``date`` (a Date header value; NOW by default,
+    an empty string for no Date header)."""
+    raw = mime(body, subject=NO_REF_SUBJECT)
+    date = format_datetime(NOW) if date is None else date
+    return (f"Date: {date}\r\n".encode() + raw) if date else raw
+
+
+def fresh_no_ref_mail() -> bytes:
+    """Dated just after now, for run_inbox tests whose sends carry the real clock."""
+    return no_ref_mail(date=format_datetime(datetime.now(UTC) + timedelta(minutes=1)))
+
+
+def one_open(ref: str = REF, at: datetime = SENT_AT, broker: str = OPEN):
+    return {broker: {ref: at}}
+
+
+async def handle_recent(brokers, raw, recent, *, sending=True):
+    client = FakeClient()
+    r = await agent(brokers, sending=sending, fetcher=client).handle(
+        "h", InboundMail(1, raw), sent_refs=SENT, recent_requests=recent
+    )
+    return r, client
+
+
+async def test_a_no_ref_confirmation_opens_for_the_one_open_recent_request(brokers):
+    r, client = await handle_recent(brokers, no_ref_mail(), one_open())
+    assert r.ref is None and r.matched_ref == REF
+    assert r.link_status is LinkStatus.OPENED and client.requested == [(LINK, PF)]
+
+
+@pytest.mark.parametrize(
+    ("recent", "reason"),
+    [
+        ({OPEN: {REF: SENT_AT, OTHER_REF: SENT_AT}}, "no ref and more than one open request"),
+        ({}, "no ref and no recent request"),
+        (one_open(broker="records-example"), "no ref and no recent request"),  # another broker
+        (None, "no ref and no recent request"),
+    ],
+)
+async def test_a_no_ref_confirmation_needs_exactly_one_open_request(brokers, recent, reason):
+    r, client = await handle_recent(brokers, no_ref_mail(), recent)
+    assert r.link_status is LinkStatus.NO_LINK and r.link_reason == reason
+    assert r.matched_ref is None and client.requested == []
+
+
+async def test_a_no_ref_confirmation_still_needs_an_authenticated_sender(brokers):
+    raw = no_ref_mail().replace((DMARC_PASS + "\r\n").encode(), b"")
+    r, client = await handle_recent(brokers, raw, one_open())
+    assert r.verified is False and r.link_status is LinkStatus.SKIPPED
+    assert client.requested == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"{ASK}\nConfirm: {LINK}\nTo undo this, contact us.\n",  # a bad word
+        f"{ASK}\nConfirm: {LINK}\nOr: https://{PF}/optout/confirm?token=fict-0003\n",  # two links
+        f"{ASK}\nConfirm: https://evil.test/optout/confirm?token=x\n",  # off the domain
+        f"{ASK}\nSee: https://{PF}/optout/status?token=x\n",  # no confirm signal
+    ],
+)
+async def test_a_no_ref_confirmation_keeps_every_other_link_rule(brokers, body):
+    r, client = await handle_recent(brokers, no_ref_mail(body), one_open())
+    assert r.link_status is LinkStatus.NO_LINK and client.requested == []
+
+
+async def test_a_no_ref_confirmation_waits_for_the_send_gate(brokers):
+    r, client = await handle_recent(brokers, no_ref_mail(), one_open(), sending=False)
+    assert r.link_status is LinkStatus.HELD and r.matched_ref == REF and client.requested == []
+
+
+async def test_a_mail_with_a_ref_is_never_matched_another_way(brokers):
+    """A ref that is not ours stays "no matching request", even with one open request."""
+    raw = mime(f"{ASK}\nConfirm: {LINK}\n", subject="Re: request [ref 0123456789]")
+    r, client = await handle_recent(brokers, raw, one_open())
+    assert r.link_reason == "no matching request" and client.requested == []
+
+
+def _sent_line(evidence: EvidenceLog, ref: str, at: datetime, *, letter=None, broker=OPEN):
+    line = {
+        "at": at.isoformat(),
+        "household_id": evidence.household_id,
+        "step": "outbox",
+        "person_id": "p1",
+        "broker_id": broker,
+        "listing_key": ref + "000000",
+        "status": "sent",
+    }
+    if letter:
+        line["letter"] = letter
+    evidence.path.parent.mkdir(parents=True, exist_ok=True)
+    with evidence.path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(line) + "\n")
+
+
+def test_recent_requests_are_the_last_45_days_of_sends(tmp_path):
+    from datetime import timedelta
+
+    from dbr.agents.inbox import UNREFERENCED_LINK_DAYS, read_recent_requests
+
+    assert UNREFERENCED_LINK_DAYS == 45
+    evidence = EvidenceLog(tmp_path, "h")
+    _sent_line(evidence, REF, NOW - timedelta(days=10))
+    _sent_line(evidence, OTHER_REF, NOW - timedelta(days=46))  # too old
+    _sent_line(evidence, "bbbbbbbbbb", NOW - timedelta(days=60))
+    _sent_line(evidence, "bbbbbbbbbb", NOW - timedelta(days=5), letter="reminder")  # recent
+    _sent_line(evidence, "cccccccccc", NOW - timedelta(days=1), broker="records-example")
+    assert read_recent_requests(evidence, NOW) == {
+        OPEN: {REF: NOW - timedelta(days=10), "bbbbbbbbbb": NOW - timedelta(days=5)},
+        "records-example": {"cccccccccc": NOW - timedelta(days=1)},
+    }
+
+
+class _Threads:
+    def __init__(self, threads=(), error=None):
+        self._threads, self._error = list(threads), error
+
+    def threads(self):
+        if self._error:
+            raise self._error
+        return self._threads
+
+
+def test_recent_requests_leave_out_closed_threads_and_an_unreadable_ledger(tmp_path):
+    from datetime import timedelta
+
+    from dbr.agents.inbox import read_recent_requests
+    from dbr.ledger import Thread
+
+    evidence = EvidenceLog(tmp_path, "h")
+    _sent_line(evidence, REF, NOW - timedelta(days=3))
+    _sent_line(evidence, OTHER_REF, NOW - timedelta(days=3))
+    closed = Thread(
+        key=OTHER_REF + "000000",
+        person_id="p1",
+        broker_id=OPEN,
+        kind=LetterKind.LISTING,
+        state=ThreadState.CONFIRMED,
+    )
+    assert read_recent_requests(evidence, NOW, _Threads([closed])) == {
+        OPEN: {REF: NOW - timedelta(days=3)}
+    }
+    assert read_recent_requests(evidence, NOW, _Threads(error=LedgerError("x"))) == {}
+
+
+async def test_run_inbox_opens_a_no_ref_link_and_records_the_matched_request(brokers, tmp_path):
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    record_sent(evidence)  # sent just now, by EvidenceLog's own clock
+    client = FakeClient()
+    run = await run_inbox(
+        "h",
+        box_of({1: fresh_no_ref_mail()}),
+        agent(brokers, sending=True, fetcher=client),
+        evidence,
+        state,
+    )
+    [r] = run.results
+    assert r.link_status is LinkStatus.OPENED and r.matched_ref == REF and r.ref is None
+    [line] = [x for x in evidence.read() if x["step"] == "inbox"]
+    assert line["matched_ref"] == REF and line["ref"] is None
+    assert client.requested == [(LINK, PF)]
+
+
+async def test_run_inbox_leaves_a_no_ref_link_when_two_requests_are_open(brokers, tmp_path):
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    record_sent(evidence)
+    record_sent(evidence, OTHER_REF)
+    client = FakeClient()
+    run = await run_inbox(
+        "h",
+        box_of({1: fresh_no_ref_mail()}),
+        agent(brokers, sending=True, fetcher=client),
+        evidence,
+        state,
+    )
+    [r] = run.results
+    assert r.link_status is LinkStatus.NO_LINK and r.matched_ref is None
+    assert client.requested == []
+
+
+# --- a no-ref mail's date must fit the request; one no-ref link per request -------------
+
+
+@pytest.mark.parametrize(
+    ("date", "reason"),
+    [
+        ("", "no ref and no readable mail date"),
+        ("not a date", "no ref and no readable mail date"),
+        ("Mon, 02 Mar 2026 12:00:00 -0000", "no ref and no readable mail date"),  # no zone
+        (
+            format_datetime(SENT_AT - timedelta(minutes=1)),
+            "no ref and the mail date does not fit the request",
+        ),
+        (
+            format_datetime(SENT_AT + timedelta(days=45, minutes=1)),
+            "no ref and the mail date does not fit the request",
+        ),
+    ],
+)
+async def test_a_no_ref_confirmation_needs_a_mail_date_that_fits_the_request(brokers, date, reason):
+    r, client = await handle_recent(brokers, no_ref_mail(date=date), one_open())
+    assert r.link_status is LinkStatus.NO_LINK and r.link_reason == reason
+    assert r.matched_ref is None and client.requested == []
+
+
+@pytest.mark.parametrize("delta", [timedelta(0), timedelta(days=45)])
+async def test_a_no_ref_confirmation_opens_on_the_edges_of_the_window(brokers, delta):
+    r, client = await handle_recent(
+        brokers, no_ref_mail(date=format_datetime(SENT_AT + delta)), one_open()
+    )
+    assert r.link_status is LinkStatus.OPENED and client.requested == [(LINK, PF)]
+
+
+async def test_a_no_ref_confirmation_with_two_date_headers_opens_nothing(brokers):
+    raw = f"Date: {format_datetime(NOW)}\r\n".encode() + no_ref_mail()
+    r, client = await handle_recent(brokers, raw, one_open())
+    assert r.link_reason == "no ref and no readable mail date" and client.requested == []
+
+
+async def test_the_readers_internaldate_is_preferred_over_the_date_header(brokers):
+    """An old mail with a new Date header is still old; a mail with no Date header but an
+    INTERNALDATE that fits opens."""
+    client = FakeClient()
+    ag = agent(brokers, sending=True, fetcher=client)
+    old = InboundMail(1, no_ref_mail(), received_at=SENT_AT - timedelta(days=1))
+    r = await ag.handle("h", old, sent_refs=SENT, recent_requests=one_open())
+    assert r.link_reason == "no ref and the mail date does not fit the request"
+    assert client.requested == []
+    fits = InboundMail(2, no_ref_mail(date=""), received_at=NOW)
+    r = await ag.handle("h", fits, sent_refs=SENT, recent_requests=one_open())
+    assert r.link_status is LinkStatus.OPENED and client.requested == [(LINK, PF)]
+
+
+async def test_an_old_no_ref_mail_read_again_is_not_tied_to_a_new_request(brokers, tmp_path):
+    """After a UIDVALIDITY reset old mail is read again: a no-ref confirmation older than
+    the one open request opens nothing."""
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    record_sent(evidence)  # sent just now
+    old = no_ref_mail(date=format_datetime(datetime.now(UTC) - timedelta(days=30)))
+    client = FakeClient()
+    run = await run_inbox(
+        "h", box_of({1: old}), agent(brokers, sending=True, fetcher=client), evidence, state
+    )
+    [r] = run.results
+    assert r.link_reason == "no ref and the mail date does not fit the request"
+    assert client.requested == []
+
+
+async def test_a_no_ref_reply_reaches_the_ledger_and_opens_only_one_link(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    record_sent(evidence)
+    first = fresh_no_ref_mail()
+    second = first.replace(b"<m-1@", b"<m-2@")
+    client = FakeClient()
+    run = await run_inbox(
+        "h",
+        box_of({1: first, 2: second}),
+        agent(brokers, sending=True, fetcher=client),
+        evidence,
+        state,
+        led,
+    )
+    r1, r2 = run.results
+    assert r1.link_status is LinkStatus.OPENED and r1.matched_ref == REF
+    assert r2.link_status is LinkStatus.NO_LINK and r2.matched_ref == REF
+    assert r2.link_reason == "no ref and a link was already opened for that request"
+    assert client.requested == [(LINK, PF)]
+    t = thread_of(led)
+    assert {r1.message_key, r2.message_key} <= set(t.reply_keys) and t.hold_at is not None
+    # the marker is saved: a later run keeps the second link shut too
+    third = first.replace(b"<m-1@", b"<m-3@")
+    again = await run_inbox(
+        "h",
+        box_of({1: first, 2: second, 3: third}),
+        agent(brokers, sending=True, fetcher=client),
+        evidence,
+        InboxState(tmp_path, "h"),
+        led,
+    )
+    assert again.results[-1].link_reason == "no ref and a link was already opened for that request"
+    assert client.requested == [(LINK, PF)]

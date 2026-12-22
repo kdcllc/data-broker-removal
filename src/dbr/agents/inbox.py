@@ -26,11 +26,13 @@ replies, forwards, uploads or fills anything in. Per message it:
    (the provider adds its own header above anything the sender wrote and must strip
    incoming headers with its id, RFC 8601 section 5): ``dmarc=pass`` with ``header.from`` equal
    to the From domain, or ``dkim=pass`` with ``header.d`` equal to the From domain or to
-   the catalog broker's domain. Anything else, including no authserv-id configured,
-   leaves the mail **unverified**: it is still tied to the broker and classified, but a
-   ``confirmed`` claim is recorded as ``unverified_confirmed`` (never ``confirmed``),
-   and no link in it is ever opened (``link_status`` ``skipped``, reason "sender not
-   authenticated").
+   the catalog broker's domain, or, when the result gives no ``header.d`` (Gmail's
+   form), with ``header.i=@domain`` (or ``user@domain``) whose domain is the From
+   domain or below it, or the catalog broker's domain. Anything else, including no
+   authserv-id configured, leaves the mail **unverified**: it is still tied to the
+   broker and classified, but a ``confirmed`` claim is recorded as
+   ``unverified_confirmed`` (never ``confirmed``), and no link in it is ever opened
+   (``link_status`` ``skipped``, reason "sender not authenticated").
 4. **Reads the reference** ``[ref xxxxxxxxxx]`` from the subject (the first ten hex
    characters of the listing key the Request agent put there), so a reply ties back to
    its request without storing a name.
@@ -80,7 +82,19 @@ replies, forwards, uploads or fills anything in. Per message it:
 
    - the subject's ``[ref ...]`` is one this household sent to this broker (an
      ``outbox`` evidence line with status ``sent``, ``read_sent_refs``); else "no
-     matching request".
+     matching request". Brokers' automatic "confirm your request" mails often drop our
+     subject, so a mail with no ref at all is tied to a request when this household
+     sent this broker exactly one request that is still open (its ledger thread not
+     closed) within ``UNREFERENCED_LINK_DAYS`` (45; ``read_recent_requests``), and the
+     mail's date (INTERNALDATE when the reader gives it, else its one Date header) is on
+     or after that request's sent time and within ``UNREFERENCED_LINK_DAYS`` of it: the
+     result's ``matched_ref`` (and its evidence line) records that request, the ledger
+     takes the reply under it, and once a no-ref link was opened for that request no
+     other no-ref link is. None is "no ref and no recent request", two or more "no ref
+     and more than one open request", no date "no ref and no readable mail date", a date
+     outside "no ref and the mail date does not fit the request", a second link "no ref
+     and a link was already opened for that request". A ref that is not ours is never
+     matched this way.
    - ``asks_to_confirm`` reads every part, forwarded mail and ticket history included: it
      asks for a click or a confirmation and holds no word of ``NEEDS_INFO_WORDS`` or
      ``REJECTED_WORDS``; else "ambiguous mail".
@@ -126,14 +140,15 @@ from __future__ import annotations
 
 import email
 import email.policy
+import email.utils
 import hashlib
 import json
 import os
 import re
 import tempfile
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.errors import InvalidHeaderDefect
 from email.message import EmailMessage
 from enum import StrEnum
@@ -146,7 +161,7 @@ from pydantic import BaseModel
 
 from dbr.evidence import EvidenceLog
 from dbr.gate import FixedGate, Gate
-from dbr.ledger import Ledger, LedgerError
+from dbr.ledger import CLOSED_STATES, Ledger, LedgerError
 from dbr.locks import LockHeld
 from dbr.mail.imap import MAX_PER_RUN, InboundMail, MailboxReader
 from dbr.mail.links import (
@@ -186,6 +201,9 @@ MAX_LINK_ATTEMPTS = 2000  # link-attempt markers kept (newest), one per confirma
 # Runs in which one new UID's FETCH failed before reading moves past it (it stays pending,
 # so it is still rechecked, and each failed recheck counts toward MAX_RECHECKS).
 FETCH_FAILURES_BEFORE_SKIP = 3
+# A confirmation mail with no [ref ...] in its subject is tied to a request only when the
+# household sent that broker exactly one request, still open, within this many days.
+UNREFERENCED_LINK_DAYS = 45
 
 _REF = re.compile(r"\[ref ([0-9a-f]{10})\]", re.IGNORECASE)
 _REPLY_PREFIX = re.compile(r"^(?:\s*(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
@@ -489,21 +507,39 @@ def _parse_results(value: str | None) -> tuple[str, Results] | None:
     return authserv, results
 
 
+def _within(domain: str, base: str) -> bool:
+    return domain == base or domain.endswith("." + base)
+
+
+def _identity_domain(value: str) -> str | None:
+    """The domain of a DKIM ``header.i`` (``@domain`` or ``user@domain``): what follows
+    the last ``@``, when that is a plain host name with a dot; else None."""
+    if "@" not in value:
+        return None
+    domain = value.rpartition("@")[2]
+    return domain if "." in domain and HOST_RE.match(domain) else None
+
+
 def _proves(results: Results, from_domain: str, broker_domain: str) -> bool:
+    on_broker = bool(broker_domain) and _within(from_domain, broker_domain)
     for method, result, props in results:
         if result != "pass":
             continue
         if method == "dmarc" and props.get("header.from") == from_domain:
             return True
-        if method == "dkim":
-            d = props.get("header.d", "")
-            if "." not in d:
-                continue
-            if d == from_domain:
+        if method != "dkim":
+            continue
+        if "header.d" in props:  # a signing domain given: it alone decides
+            d = props["header.d"]
+            if "." in d and (d == from_domain or (on_broker and d == broker_domain)):
                 return True
-            on_broker = from_domain == broker_domain or from_domain.endswith("." + broker_domain)
-            if broker_domain and d == broker_domain and on_broker:
-                return True
+            continue
+        # Gmail reports the signer as header.i=@domain (or header.i=user@domain)
+        # with no header.d. Its domain counts only when it is the From domain, or the
+        # broker's domain with the From domain on it (the header.d rule).
+        i = _identity_domain(props.get("header.i", ""))
+        if i is not None and (i == from_domain or (on_broker and i == broker_domain)):
+            return True
     return False
 
 
@@ -524,7 +560,10 @@ def authenticate(
     authserv-id (the provider adds its own header above any the sender wrote and
     strips incoming ones with its id, RFC 8601 section 5): ``dmarc=pass
     header.from=<From domain>``, or ``dkim=pass`` with ``header.d`` equal to the From
-    domain, or to the catalog broker's domain when the From domain is on it. Everything
+    domain, or to the catalog broker's domain when the From domain is on it, or with a
+    ``header.i`` whose domain (after the last ``@``) is the From domain, or the
+    broker's domain when the From domain is on it. When a result gives a
+    ``header.d``, that alone decides and its ``header.i`` is not read. Everything
     else is ``NONE``, and so is every mail whose ``raw`` header block mixes line endings
     or holds a bare CR (``_odd_line_endings``).
     """
@@ -1349,6 +1388,39 @@ class LinkLedger(Protocol):
     def mark_attempted(self, key: str) -> None: ...
 
 
+def mail_date(msg: EmailMessage, mail: InboundMail) -> datetime | None:
+    """When the mail arrived: the reader's INTERNALDATE (``mail.received_at``) when it
+    has one, else the one Date header. None when there is no date, more than one Date
+    header, or one that cannot be read or has no time zone."""
+    if mail.received_at is not None:
+        at = mail.received_at
+    else:
+        try:
+            values = msg.get_all("Date") or []
+            if len(values) != 1:
+                return None
+            at = email.utils.parsedate_to_datetime(str(values[0]))
+        except Exception:  # noqa: BLE001 - a date that cannot be read is no date
+            return None
+    if at is None or at.tzinfo is None or at.utcoffset() is None:
+        return None
+    return at.astimezone(UTC)
+
+
+def _marker(ledger: LinkLedger, keys: list[str]) -> Callable[[], None]:
+    def mark() -> None:
+        for k in keys:
+            ledger.mark_attempted(k)
+
+    return mark
+
+
+def _no_ref_link_key(broker_id: str, ref: str) -> str:
+    """The link-attempt marker of a no-ref link opened for (broker, ref); message keys
+    are 16 hex characters, so the two never meet."""
+    return f"no-ref:{broker_id}:{ref}"
+
+
 # --- the agent -------------------------------------------------------------------------
 
 
@@ -1376,9 +1448,16 @@ class InboxAgent:
         *,
         ledger: LinkLedger | None = None,
         sent_refs: Collection[tuple[str, str]] = (),
+        recent_requests: Mapping[str, Mapping[str, datetime]] | None = None,
     ) -> InboxResult:
         """``sent_refs``: (broker id, ref) of every request this household sent
-        (``read_sent_refs``). A link is opened only for a mail answering one of them."""
+        (``read_sent_refs``). A link is opened only for a mail answering one of them.
+        ``recent_requests``: broker id -> ref -> sent time of the household's requests to
+        it sent within ``UNREFERENCED_LINK_DAYS`` and still open
+        (``read_recent_requests``); a confirmation mail with no ref is tied to the one
+        request there, if exactly one, when the mail's date (``mail_date``) is on or after
+        that sent time and within ``UNREFERENCED_LINK_DAYS`` of it, and only one link is
+        ever opened that way for that request."""
         try:
             msg = parse(mail.raw)
         except Exception:  # noqa: BLE001 - an unreadable mail is unknown, never acted on
@@ -1441,7 +1520,50 @@ class InboxAgent:
                 link_status=LinkStatus.SKIPPED,
                 link_reason="only the model saw a confirmation; links follow the rules",
             )
-        if (broker.id, base["ref"]) not in sent_refs:
+        if base["ref"] is None:
+            # Brokers' automatic "confirm your request" mails often drop our subject.
+            # Such a mail is tied to a request only when this household has exactly one
+            # open request to this broker, sent within UNREFERENCED_LINK_DAYS, so the
+            # link can answer nothing else; every rule below still applies.
+            # The mail's date must fall on or after that request was sent and within
+            # UNREFERENCED_LINK_DAYS of it: after a UIDVALIDITY reset old mail is read
+            # again and must not answer a newer request.
+            recent = dict((recent_requests or {}).get(broker.id, {}))
+            if len(recent) != 1:
+                return InboxResult(
+                    **base,
+                    kind=kind,
+                    link_status=LinkStatus.NO_LINK,
+                    link_reason="no ref and no recent request"
+                    if not recent
+                    else "no ref and more than one open request",
+                )
+            ((only, sent_at),) = recent.items()
+            received = mail_date(msg, mail)
+            if received is None:
+                return InboxResult(
+                    **base,
+                    kind=kind,
+                    link_status=LinkStatus.NO_LINK,
+                    link_reason="no ref and no readable mail date",
+                )
+            if not sent_at <= received <= sent_at + timedelta(days=UNREFERENCED_LINK_DAYS):
+                return InboxResult(
+                    **base,
+                    kind=kind,
+                    link_status=LinkStatus.NO_LINK,
+                    link_reason="no ref and the mail date does not fit the request",
+                )
+            base["matched_ref"] = only
+            no_ref_key = _no_ref_link_key(broker.id, only)
+            if ledger is not None and ledger.was_attempted(no_ref_key):
+                return InboxResult(
+                    **base,
+                    kind=kind,
+                    link_status=LinkStatus.NO_LINK,
+                    link_reason="no ref and a link was already opened for that request",
+                )
+        elif (broker.id, base["ref"]) not in sent_refs:
             return InboxResult(
                 **base,
                 kind=kind,
@@ -1464,8 +1586,12 @@ class InboxAgent:
                 link_reason="already attempted; not opened again",
             )
         # The marker is saved once the gate says yes, before any request: a crash never
-        # reopens the link, and a link held by the gate is not marked.
-        mark = (lambda: ledger.mark_attempted(key)) if ledger is not None else None
+        # reopens the link, and a link held by the gate is not marked. A no-ref link also
+        # marks its (broker, ref), so no second no-ref link opens for that request.
+        keys = [key]
+        if base.get("matched_ref"):
+            keys.append(_no_ref_link_key(broker.id, base["matched_ref"]))
+        mark = _marker(ledger, keys) if ledger is not None else None
         status, reason = await self.opener.open(link, broker.domain, before=mark)
         return InboxResult(**base, kind=kind, link_status=status, link_reason=reason)
 
@@ -1502,6 +1628,50 @@ def read_sent_refs(evidence: EvidenceLog) -> frozenset[tuple[str, str]]:
         if _REF.fullmatch(f"[ref {ref}]") and line.get("broker_id"):
             refs.add((str(line["broker_id"]), ref))
     return frozenset(refs)
+
+
+def read_recent_requests(
+    evidence: EvidenceLog, now: datetime, ledger: Ledger | None = None
+) -> dict[str, dict[str, datetime]]:
+    """Broker id -> ref -> sent time of this household's requests to that broker that
+    are recent and open: a ref from ``read_sent_refs`` with an ``outbox`` ``sent`` line
+    (first letter or follow-up) in the last ``UNREFERENCED_LINK_DAYS``, whose ledger
+    thread (when a ledger is given) is not closed. The sent time is the earliest such
+    line in that window. A ledger that cannot be read gives nothing: a mail with no ref
+    then opens no link."""
+    since = now - timedelta(days=UNREFERENCED_LINK_DAYS)
+    refs = read_sent_refs(evidence)
+    recent: dict[tuple[str, str], datetime] = {}
+    for line in evidence.read():
+        if line.get("step") != "outbox" or line.get("status") != "sent":
+            continue
+        if line.get("household_id") != evidence.household_id:
+            continue
+        pair = (str(line.get("broker_id") or ""), str(line.get("listing_key") or "")[:10].lower())
+        if pair not in refs:
+            continue
+        try:
+            at = datetime.fromisoformat(str(line.get("at")))
+        except ValueError:
+            continue
+        if at.tzinfo is not None and since <= at <= now:
+            at = at.astimezone(UTC)
+            recent[pair] = min(recent.get(pair, at), at)
+    if ledger is not None:
+        try:
+            closed = {
+                (t.broker_id, t.key[:10].lower())
+                for t in ledger.threads()
+                if t.state in CLOSED_STATES
+            }
+        except (LedgerError, LockHeld, OSError):
+            return {}
+        for pair in closed:
+            recent.pop(pair, None)
+    out: dict[str, dict[str, datetime]] = {}
+    for (broker_id, ref), at in recent.items():
+        out.setdefault(broker_id, {})[ref] = at
+    return out
 
 
 class InboxStateError(ValueError):
@@ -1606,6 +1776,7 @@ def _log(evidence: EvidenceLog, r: InboxResult) -> None:
         verified=r.verified,
         decided_by=r.decided_by,
         **({"detail": str(r.detail)} if r.detail else {}),
+        **({"matched_ref": r.matched_ref} if r.matched_ref else {}),
     )
 
 
@@ -1625,11 +1796,14 @@ def _log_opened(evidence: EvidenceLog, r: InboxResult) -> None:
 
 
 def _apply(ledger: Ledger | None, result: InboxResult, now: datetime) -> None:
-    if ledger is None or result.broker_id is None or result.ref is None:
+    """The reply goes to the ledger under its ref, or under ``matched_ref`` for a no-ref
+    mail tied to one request."""
+    ref = result.ref or result.matched_ref
+    if ledger is None or result.broker_id is None or ref is None:
         return
     ledger.apply_reply(
         result.broker_id,
-        result.ref,
+        ref,
         result.kind,
         result.detail,
         result.message_key,
@@ -1664,7 +1838,8 @@ async def run_inbox(
 ) -> InboxRun:
     """Recheck pending mails, then read new ones. State is saved after every mail.
 
-    With a ``ledger``, each result holding a broker and a ref goes to ``apply_reply``
+    With a ``ledger``, each result holding a broker and a ref (or a ``matched_ref``)
+    goes to ``apply_reply``
     (verified or not: the ledger decides) after the mail is handled and before the state
     is saved, so a crash in between replays it, and the ledger ignores a replay. A
     ``LedgerError`` or ``LockHeld`` ends the run at once with that mail unread (state not
@@ -1673,6 +1848,7 @@ async def run_inbox(
     state.load()
     run = InboxRun()
     sent = read_sent_refs(evidence)
+    recent = read_recent_requests(evidence, clock(), ledger)
 
     if state.pending:
         batch = await reader.fetch_uids(sorted(state.pending))
@@ -1696,7 +1872,9 @@ async def run_inbox(
                     )
                     run.dropped += 1
             for mail in sorted(batch.mails, key=lambda m: m.uid):
-                result = await agent.handle(household_id, mail, ledger=state, sent_refs=sent)
+                result = await agent.handle(
+                    household_id, mail, ledger=state, sent_refs=sent, recent_requests=recent
+                )
                 result = result.model_copy(update={"rechecked": True})
                 try:
                     _apply(ledger, result, clock())
@@ -1730,7 +1908,9 @@ async def run_inbox(
     for mail in sorted(batch.mails, key=lambda m: m.uid):
         if mail.uid <= state.last_uid:
             continue
-        result = await agent.handle(household_id, mail, ledger=state, sent_refs=sent)
+        result = await agent.handle(
+            household_id, mail, ledger=state, sent_refs=sent, recent_requests=recent
+        )
         try:
             _apply(ledger, result, clock())
         except (LedgerError, LockHeld):

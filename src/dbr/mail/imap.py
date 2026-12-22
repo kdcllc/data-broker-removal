@@ -25,6 +25,7 @@ import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -41,8 +42,12 @@ SEARCH_BATCH = 100  # UIDs per "UID SEARCH UID <set>" when checking rechecks exi
 
 @dataclass(frozen=True)
 class InboundMail:
+    """One mail. ``received_at``: the server's INTERNALDATE (aware), for a reader that
+    fetches it; None otherwise (the Inbox agent then reads the Date header)."""
+
     uid: int
     raw: bytes = field(repr=False)
+    received_at: datetime | None = None
 
 
 @dataclass(frozen=True)

@@ -57,7 +57,8 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   the registry (container-registry stack), Key Vault Secrets User on each of its
   three secrets, scoped `<vault id>/secrets/<name>`, and Key Vault Secrets Officer on
   the mail vault `kv-kdcllc-dbr-mail-prod` only (key-vaults stack). It holds no role on
-  the main vault as a whole and none of the job's.
+  the main vault as a whole and none of the job's (the job's identity holds none on the
+  main vault either).
 - **Mailbox settings.** The app gets `DBR_MAIL_VAULT_URI` (the mail vault's address,
   read with a `data` block; not a secret) and `AZURE_CLIENT_ID` (its identity's client
   ID), and the Mailbox page saves the mailbox settings there with
