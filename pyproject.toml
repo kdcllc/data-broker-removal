@@ -25,11 +25,6 @@ azure = [
   # SMTP and IMAP XOAUTH2. Outlook.com takes no passwords from outside mail apps.
   "msal==1.40.0",
 ]
-browser = [
-  # Headless Chromium for the Scout's live searcher. Browsers come separately:
-  # playwright install chromium
-  "playwright==1.66.0",
-]
 web = [
   # The owner's web UI (`dbr web`): server-rendered pages, no JavaScript build.
   "fastapi==0.168.1",

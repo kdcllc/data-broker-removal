@@ -19,11 +19,6 @@
 <p>Sending: {{ gate.label }}. A cycle writes requests and holds them; nothing is sent.
 See the <a href="/sending">Sending</a> page.</p></section>
 {% endif %}
-{% if not ctx.flows %}
-<p class="small">No broker has a search flow yet, so a cycle visits no broker site: every
-broker is recorded as "no flow". Flows are added only after each is checked against the
-broker's own site, and only with your yes.</p>
-{% endif %}
 
 {% if ctx.household %}
 <dl class="facts">
@@ -35,7 +30,7 @@ broker's own site, and only with your yes.</p>
 </dl>
 
 <p class="small">The letters pass sends the queued letters once a day: follow-ups that
-are due first, then listing letters, then direct letters. At most {{ daily_limit }} letters
+are due first, then the first letters. At most {{ daily_limit }} letters
 go a day, all kinds together; the rest wait for the next day. It has no button here.</p>
 
 <h2>Start now</h2>

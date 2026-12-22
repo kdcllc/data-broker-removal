@@ -19,7 +19,7 @@ jobs:
           enable-cache: true
       - name: Install
         # Fails if uv.lock is out of date with pyproject.toml. All extras, so the Azure
-        # and browser code paths are tested too (no browsers are downloaded).
+        # and web code paths are tested too.
         run: uv sync --locked --all-extras
       - name: Lint
         run: uv run ruff check . && uv run ruff format --check .

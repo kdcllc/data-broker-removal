@@ -18,9 +18,9 @@ from typing import Any
 from dbr.ledger import Ledger, LedgerError, MessageStatus, Thread, ThreadState
 from dbr.models import FIRST_LETTERS, LetterKind, LinkStatus, ReplyKind
 
-CYCLE_STEPS = frozenset({"search", "scout", "match", "outbox", "consent"})
+# "brokers", "search", "scout" and "match" are legacy steps from older logs.
+CYCLE_STEPS = frozenset({"cycle", "outbox", "consent", "brokers", "search", "scout", "match"})
 INBOX_STEPS = frozenset({"inbox", "inbox_dropped", "inbox_reset", "inbox_skipped"})
-SEARCH_PROBLEMS = frozenset({"blocked", "no_flow", "error"})
 # Replies that move a request on. Auto replies, unknown and suspicious mail do not.
 REPLY_STATES = frozenset(
     {
@@ -146,12 +146,10 @@ def _outbox_state(status: str, reason: str) -> str:
 
 @dataclass
 class PersonCounts:
-    listings_found: int = 0
     requests_written: int = 0
     sent: int = 0
     confirmed: int = 0
     waiting: int = 0
-    blocked_skipped: int = 0
 
 
 @dataclass
@@ -185,13 +183,11 @@ def build_status(
 ) -> Status:
     """``threads`` are the request ledger's: where it has a request, its state is the one
     shown; the evidence log fills in the rest."""
-    listings: dict[str, set[str]] = defaultdict(set)
     requests: dict[str, set[str]] = defaultdict(set)
     sent: dict[str, set[str]] = defaultdict(set)
     request_state: dict[str, tuple[str, str]] = {}  # listing key -> (person, outbox state)
     reply_state: dict[str, str] = {}  # listing key -> latest reply kind
     by_ref: dict[tuple[str, str], tuple[str, str]] = {}  # (broker, ref) -> (person, key)
-    last_search: dict[tuple[str, str], str] = {}
     cell_request: dict[tuple[str, str], str] = {}
     inbox_latest: dict[str, dict[str, Any]] = {}  # message key -> latest inbox line
     last_cycle: str | None = None
@@ -206,11 +202,7 @@ def build_status(
             last_cycle = max(last_cycle or at, at)
         if step in INBOX_STEPS and at:
             last_inbox = max(last_inbox or at, at)
-        if step == "search" and person and broker:
-            last_search[(person, broker)] = str(line.get("status") or "")
-        elif step == "scout" and person and line.get("listing_key"):
-            listings[person].add(str(line["listing_key"]))
-        elif step == "outbox" and person and broker and line.get("listing_key"):
+        if step == "outbox" and person and broker and line.get("listing_key"):
             key = str(line["listing_key"])
             if str(line.get("letter") or str(LetterKind.LISTING)) not in {
                 str(k) for k in FIRST_LETTERS
@@ -257,8 +249,6 @@ def build_status(
             ledger_cells[pair] = t
 
     people: dict[str, PersonCounts] = defaultdict(PersonCounts)
-    for person, keys in listings.items():
-        people[person].listings_found = len(keys)
     for person, keys in requests.items():
         counts = people[person]
         counts.requests_written = len(keys)
@@ -268,13 +258,8 @@ def build_status(
         failed = {k for k in keys if request_state[k][1] in {"skipped", "failed"}}
         counts.confirmed = len(confirmed)
         counts.waiting = len(keys - closed - failed)
-        counts.blocked_skipped += len(failed - closed)
-    for (person, _broker), status in last_search.items():
-        if status in SEARCH_PROBLEMS:
-            people[person].blocked_skipped += 1
 
-    cells: dict[tuple[str, str], str] = dict(last_search)
-    cells.update(cell_request)  # a request's state outranks a later re-scan of the page
+    cells: dict[tuple[str, str], str] = dict(cell_request)
     for pair, t in ledger_cells.items():
         cells[pair] = thread_label(t)
 

@@ -16,7 +16,7 @@
 <p class="small">Your own words go around the fixed part of each letter. The fixed part
 is not editable: the opening that says what the request rests on (a privacy law only
 where the person has one, otherwise a voluntary request; for a minor, from their parent
-or guardian), the listing (page, name, places), "Please confirm by reply once it is
+or guardian), the person's name and places, "Please confirm by reply once it is
 done." and the signature. Leave a box empty for no words of your own.
 Where a state's privacy act applies to the person, the fixed opening names it, and so do
 the follow-up letters; elsewhere the letter is a voluntary request.</p>
@@ -37,7 +37,7 @@ mouth.</p>
   lines: letters (accented Latin letters too), digits, spaces and the punctuation
   . , ; : ' " ! ? ( ) - only. Not allowed: a dot or @ between two letters or digits
   (web addresses, domain names, email addresses, numbers like 1.5), lines that start
-  with a label and a colon or look like the listing (- Page, - Name, - Places), and legal
+  with a label and a colon or look like a list of the person's details (- Name, - Places), and legal
   claims (laws, acts, codes, sections, rights, residency, state names and their two-letter
   codes in capitals, lawyers, courts).</p>
   <p><button type="submit" name="action" value="preview">Preview</button>
@@ -45,7 +45,7 @@ mouth.</p>
 </form>
 {% if sample %}
 <h2>{% if previewing %}Preview{% else %}As saved{% endif %}: one example letter</h2>
-<p class="small">For {{ sample.person_name }}, to an example broker, with an example listing.
+<p class="small">For {{ sample.person_name }}, to an example broker.
 Not sent; the <a href="/sending">Sending</a> page shows every letter.</p>
 {% set letter = sample %}{% include "_letter.html" %}
 {% if guardian %}

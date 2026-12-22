@@ -15,8 +15,8 @@ location          = "eastus"
 # and starts no job) whatever the schedule; with the schedule weekly or monthly it
 # also reads the inbox once a UTC day and runs a cycle when one is due. With the
 # schedule off (the default) it does nothing by itself. The owner picks the schedule
-# on the Run page, so no Terraform change is needed to change it. While the bundled
-# search flows are empty a cycle visits no broker site, and sending stays off.
+# on the Run page, so no Terraform change is needed to change it. A cycle visits
+# no broker site, and sending stays off.
 job_args        = ["scheduled"]
 cron_expression = "*/15 * * * *"
 

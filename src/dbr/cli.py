@@ -1,9 +1,7 @@
 """Command line: check the setup, or run one removal cycle for a household.
 
     dbr check --household ~/.local/share/dbr/household.yaml
-    dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
-    dbr run --household ... --searcher saved --pages DIR    # saved results pages
-    dbr run --household ... --searcher browser              # headless Chromium
+    dbr run --household ~/.local/share/dbr/household.yaml   # one cycle of direct letters
     dbr letters --household ...                             # one letters pass (due letters)
     dbr inbox --household ...                               # read broker replies (IMAP)
     dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
@@ -19,16 +17,13 @@ import argparse
 import asyncio
 import os
 import sys
-from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
-from dbr.agents.match import MatchAgent
 from dbr.agents.request import RequestAgent
-from dbr.agents.scout import FixtureSearcher, ScoutAgent, SiteSearcher
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
@@ -56,7 +51,6 @@ from dbr.models import (
     CycleRequest,
     Household,
     LetterKind,
-    LetterMode,
     ReplyKind,
     inbox_counts,
 )
@@ -79,13 +73,13 @@ def _parser() -> argparse.ArgumentParser:
         "--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)"
     )
     run = sub.add_parser("run", help="run one removal cycle")
-    _cycle_arguments(run, default_searcher="fixtures")
+    _cycle_arguments(run)
     scheduled = sub.add_parser(
         "scheduled",
         help="the main job's check: read the inbox and run a cycle when the schedule or "
         "a request from the web UI's Run page says so",
     )
-    _cycle_arguments(scheduled, default_searcher="browser")
+    _cycle_arguments(scheduled)
     scheduled.add_argument(
         "--mailbox-dir",
         type=Path,
@@ -133,22 +127,12 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _cycle_arguments(p: argparse.ArgumentParser, *, default_searcher: str) -> None:
+def _cycle_arguments(p: argparse.ArgumentParser) -> None:
     """The options of one cycle, shared by ``run`` and ``scheduled``."""
     p.add_argument("--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)")
     p.add_argument(
         "--catalog", type=Path, help="broker catalog YAML (default $DBR_CATALOG_FILE, else bundled)"
     )
-    p.add_argument(
-        "--searcher",
-        choices=["fixtures", "saved", "browser"],
-        default=default_searcher,
-        help="fixtures: saved JSON results; saved: saved results pages; "
-        f"browser: headless Chromium (default {default_searcher})",
-    )
-    p.add_argument("--fixtures", type=Path, help="saved JSON search results (fixtures)")
-    p.add_argument("--pages", type=Path, help="saved results pages, <host>.html (saved)")
-    p.add_argument("--flows", type=Path, help="search flows YAML (default: bundled)")
     p.add_argument("--data-dir", type=Path, help="evidence and checkpoints (default $DBR_DATA_DIR)")
 
 
@@ -199,10 +183,6 @@ def _live_gate(
 def _off_ids(stored: HouseholdSettings | None, brokers: list[Broker]) -> set[str]:
     """The brokers that are off: the owner's choices and the default-off ones."""
     return stored.brokers_off(brokers) if stored else default_off_ids(brokers)
-
-
-def _mode(stored: HouseholdSettings | None) -> LetterMode:
-    return stored.letter_mode if stored else LetterMode.MATCHED
 
 
 def _ledger_error(exc: LedgerError, *, may_have_sent: bool = False) -> int:
@@ -284,7 +264,6 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
         f"catalog: {len(brokers)} brokers, {len(brokers) - turned_off} on, "
         f"{turned_off} off for this household"
     )
-    print(f"letter mode: {_mode(stored)}")
     try:
         threads = Ledger(data_dir, household.id).threads()
     except LedgerError as exc:
@@ -330,66 +309,6 @@ def _with_mail(settings: Settings, side: Side) -> tuple[Settings | None, str, in
     return loaded, source, 0
 
 
-def _agents(settings: Settings) -> tuple[Any | None, Any | None]:
-    """The match and extract agents, or None each when no model is configured."""
-    if not settings.azure_openai_endpoint:
-        return None, None
-    try:
-        from dbr.llm import build_extract_agent, build_match_agent
-
-        return build_match_agent(settings), build_extract_agent(settings)
-    except ImportError as exc:
-        print(
-            f"dbr: model unavailable ({exc.name or 'missing package'}); "
-            "using rules only. Install with: uv sync --extra azure",
-            file=sys.stderr,
-        )
-        return None, None
-
-
-async def _searcher(
-    args: argparse.Namespace,
-    brokers: list[Broker],
-    extract_agent: Any | None,
-    stack: AsyncExitStack,
-) -> SiteSearcher | None:
-    if args.searcher == "fixtures":
-        if args.fixtures is None:
-            print("dbr: --searcher fixtures needs --fixtures DIR", file=sys.stderr)
-            return None
-        return FixtureSearcher(args.fixtures)
-
-    from dbr.search import BrowserSearcher, PlaywrightFetcher, SavedPageFetcher, load_flows
-    from dbr.search.fetch import PLAYWRIGHT_HINT, import_playwright
-
-    try:
-        flows = load_flows(args.flows, brokers)
-    except (OSError, ValueError) as exc:
-        # Flows are configuration, not personal data: the reason is safe to print.
-        print(f"dbr: search flows: {exc}".splitlines()[0], file=sys.stderr)
-        return None
-    if args.searcher == "saved":
-        if args.pages is None:
-            print("dbr: --searcher saved needs --pages DIR", file=sys.stderr)
-            return None
-        return BrowserSearcher(SavedPageFetcher(args.pages), flows, extract_agent)
-    try:
-        import_playwright()
-    except ImportError:
-        print(f"dbr: {PLAYWRIGHT_HINT}", file=sys.stderr)
-        return None
-    try:
-        fetcher = await stack.enter_async_context(PlaywrightFetcher())
-    except Exception as exc:  # noqa: BLE001 - e.g. Chromium not installed
-        print(
-            f"dbr: could not start Chromium ({type(exc).__name__}); "
-            "run: uv run playwright install chromium",
-            file=sys.stderr,
-        )
-        return None
-    return BrowserSearcher(fetcher, flows, extract_agent)
-
-
 async def _run(args: argparse.Namespace, settings: Settings) -> int:
     household = _load(args, settings)
     if household is None:
@@ -425,60 +344,52 @@ async def _run_locked(args: argparse.Namespace, settings: Settings, household: H
     elif settings.mail_vault_uri and not settings.smtp_host:
         print("dbr: sending is off: mail settings not read, no email transport", file=sys.stderr)
     evidence = EvidenceLog(data_dir, household.id)
-    match_agent, extract_agent = _agents(settings)
     ledger = Ledger(data_dir, household.id)
     try:
-        ledger.threads()  # an unreadable ledger stops the run before anything is searched
+        ledger.threads()  # an unreadable ledger stops the run before anything is queued
     except LedgerError as exc:
         return _ledger_error(exc)
 
     notes: list[str] = []
-    async with AsyncExitStack() as stack:
-        searcher = await _searcher(args, brokers, extract_agent, stack)
-        if searcher is None:
-            return 2
-        checkpoints = data_dir / "checkpoints" / household.id
-        # Checkpoints hold the household's personal data and nothing resumes from them:
-        # any left by a killed run go now, and this cycle's go in the finally below,
-        # whether the cycle finished or failed.
-        clear_checkpoints(checkpoints)
-        outbox = Outbox(
-            # Both keys (the Azure switch and the household's own, for these
-            # letters), read again before each send.
-            gate=_live_gate(settings, data_dir, household, brokers, stored),
-            evidence=evidence,
-            # Given to the Outbox when configured; the send gate still decides.
-            email=smtp_from_settings(settings, household),
-            reply_to=household.contact_email,
-            ledger=ledger,
-        )
-        workflow = build_workflow(
-            scout=ScoutAgent(searcher),
-            matcher=MatchAgent(match_agent),
-            requester=RequestAgent(stored.wording if stored else None),
-            outbox=outbox,
-            evidence=evidence,
-            checkpoint_dir=checkpoints,
-            ledger=ledger,
-            letter_mode=_mode(stored),
-            notes=notes,
-        )
-        request = CycleRequest(
-            household=household,
-            brokers=brokers,
-            disabled_brokers=sorted(_off_ids(stored, brokers)),
-        )
-        args.cycle_started = True  # from here on a letter may have gone out
+    checkpoints = data_dir / "checkpoints" / household.id
+    # Checkpoints hold the household's personal data and nothing resumes from them:
+    # any left by a killed run go now, and this cycle's go in the finally below,
+    # whether the cycle finished or failed.
+    clear_checkpoints(checkpoints)
+    outbox = Outbox(
+        # Both keys (the Azure switch and the household's own, for these
+        # letters), read again before each send.
+        gate=_live_gate(settings, data_dir, household, brokers, stored),
+        evidence=evidence,
+        # Given to the Outbox when configured; the send gate still decides.
+        email=smtp_from_settings(settings, household),
+        reply_to=household.contact_email,
+        ledger=ledger,
+    )
+    workflow = build_workflow(
+        requester=RequestAgent(stored.wording if stored else None),
+        outbox=outbox,
+        evidence=evidence,
+        checkpoint_dir=checkpoints,
+        ledger=ledger,
+        notes=notes,
+    )
+    request = CycleRequest(
+        household=household,
+        brokers=brokers,
+        disabled_brokers=sorted(_off_ids(stored, brokers)),
+    )
+    args.cycle_started = True  # from here on a letter may have gone out
+    try:
+        report = await run_cycle(workflow, request)
+    except LedgerError as exc:
+        return _ledger_error(exc, may_have_sent=True)
+    finally:
+        # A failed clear must not replace the cycle's own error (or its result).
         try:
-            report = await run_cycle(workflow, request)
-        except LedgerError as exc:
-            return _ledger_error(exc, may_have_sent=True)
-        finally:
-            # A failed clear must not replace the cycle's own error (or its result).
-            try:
-                clear_checkpoints(checkpoints)
-            except OSError as exc:
-                print(f"dbr: could not clear checkpoints ({type(exc).__name__})", file=sys.stderr)
+            clear_checkpoints(checkpoints)
+        except OSError as exc:
+            print(f"dbr: could not clear checkpoints ({type(exc).__name__})", file=sys.stderr)
     print("\n".join(report.summary_lines()))
     if report.waiting:
         print(f"letters waiting for a later day: {report.waiting}")
@@ -527,7 +438,6 @@ async def _letters(args: argparse.Namespace, settings: Settings) -> int:
         result = await letters_pass(
             household=household,
             brokers_on=[b for b in brokers if b.id not in off],
-            mode=_mode(stored),
             ledger=ledger,
             outbox=outbox,
             requester=RequestAgent(stored.wording if stored else None),
@@ -860,10 +770,6 @@ async def _scheduled_cycle(
     run_args = argparse.Namespace(
         household=args.household,
         catalog=args.catalog,
-        searcher=args.searcher,
-        fixtures=args.fixtures,
-        pages=args.pages,
-        flows=args.flows,
         data_dir=args.data_dir,
     )
     run_args.cycle_started = False  # set by `_run` once the cycle itself begins

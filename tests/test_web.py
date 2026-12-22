@@ -41,38 +41,6 @@ def _line(step: str, at: str, **fields) -> dict:
 
 EVIDENCE = [
     _line("consent", "2026-12-01T10:00:00+00:00", person_id="child-1", status="skipped"),
-    *[
-        _line("search", "2026-12-01T10:00:01+00:00", person_id=p, broker_id=b, status=s)
-        for p, b, s in [
-            ("parent-1", "peoplefinder-example", "found"),
-            ("parent-1", "lookup-example", "blocked"),
-            ("parent-1", "records-example", "found"),
-            ("parent-1", "noflow-example", "no_flow"),
-            ("parent-2", "peoplefinder-example", "none"),
-            ("parent-2", "records-example", "found"),
-        ]
-    ],
-    _line(
-        "scout",
-        "2026-12-01T10:00:02+00:00",
-        person_id="parent-1",
-        broker_id="peoplefinder-example",
-        listing_key=K1,
-    ),
-    _line(
-        "scout",
-        "2026-12-01T10:00:02+00:00",
-        person_id="parent-1",
-        broker_id="records-example",
-        listing_key=K2,
-    ),
-    _line(
-        "scout",
-        "2026-12-01T10:00:02+00:00",
-        person_id="parent-2",
-        broker_id="records-example",
-        listing_key=K3,
-    ),
     _line(
         "outbox",
         "2026-12-01T10:00:03+00:00",
@@ -176,7 +144,6 @@ def _app(data_dir, web: WebSettings, **kw):
         _settings(data_dir, **kw),
         web,
         catalog=FIXTURES / "search_catalog.yaml",
-        flows=FIXTURES / "search_flows.yaml",
     )
 
 
@@ -211,15 +178,11 @@ def test_status_counts_from_the_evidence_log(data_dir):
     assert bad == 1 and all(x["household_id"] == HID for x in lines)
     status = build_status(lines, bad)
     p1, p2 = status.people["parent-1"], status.people["parent-2"]
-    assert (p1.listings_found, p1.requests_written, p1.sent, p1.confirmed) == (2, 2, 1, 1)
-    assert (p1.waiting, p1.blocked_skipped) == (1, 2)
-    assert (p2.listings_found, p2.requests_written, p2.sent, p2.confirmed) == (1, 1, 1, 0)
-    assert (p2.waiting, p2.blocked_skipped) == (1, 0)
+    assert (p1.requests_written, p1.sent, p1.confirmed, p1.waiting) == (2, 1, 1, 1)
+    assert (p2.requests_written, p2.sent, p2.confirmed, p2.waiting) == (1, 1, 0, 1)
     assert status.cells[("parent-1", "peoplefinder-example")] == "confirmed"
-    assert status.cells[("parent-1", "lookup-example")] == "blocked"
     assert status.cells[("parent-1", "records-example")] == "held"
-    assert status.cells[("parent-1", "noflow-example")] == "no_flow"
-    assert status.cells[("parent-2", "peoplefinder-example")] == "none"
+    assert ("parent-2", "peoplefinder-example") not in status.cells
     assert status.cells[("parent-2", "records-example")] == "needs_confirmation"
     # Each mail counted once, at its latest reading.
     records = status.inbox["records-example"]
@@ -229,12 +192,23 @@ def test_status_counts_from_the_evidence_log(data_dir):
     assert status.last_inbox_at == "2026-12-03T08:00:01+00:00"
 
 
-def test_a_later_rescan_does_not_hide_a_request():
+def test_an_old_search_line_is_ignored_and_never_hides_a_request():
     lines = [
         _line("outbox", "1", person_id="p", broker_id="b", listing_key=K1, status="sent"),
         _line("search", "2", person_id="p", broker_id="b", status="found"),
     ]
-    assert build_status(lines).cells[("p", "b")] == "sent"
+    status = build_status(lines)
+    assert status.cells[("p", "b")] == "sent"
+
+
+def test_an_old_search_line_alone_still_gives_a_last_cycle_time():
+    lines = [_line("search", "2026-11-01T00:00:00+00:00", person_id="p", broker_id="b")]
+    assert build_status(lines).last_cycle_at == "2026-11-01T00:00:00+00:00"
+
+
+def test_the_cycle_step_moves_the_last_cycle_time():
+    lines = [_line("cycle", "2026-12-05T00:00:00+00:00", members=1, brokers=2)]
+    assert build_status(lines).last_cycle_at == "2026-12-05T00:00:00+00:00"
 
 
 def test_unverified_confirmed_does_not_count_as_confirmed():
@@ -257,9 +231,9 @@ def test_overview_shows_counts_and_that_sending_is_off(client):
     assert r.status_code == 200
     assert "Sending is off: nothing is sent" in r.text
     assert "cannot change it" in r.text
-    assert _num_cells(r.text, "Avery Example") == [2, 2, 1, 1, 1, 2]
-    assert _num_cells(r.text, "Jordan Example") == [1, 1, 1, 0, 1, 0]
-    assert _num_cells(r.text, "Riley Example") == [0, 0, 0, 0, 0, 0]
+    assert _num_cells(r.text, "Avery Example") == [2, 1, 1, 1]
+    assert _num_cells(r.text, "Jordan Example") == [1, 1, 0, 1]
+    assert _num_cells(r.text, "Riley Example") == [0, 0, 0, 0]
     assert "none: skipped" in r.text  # Riley has no consent
     assert "2026-12-01 10:00 UTC" in r.text and "2026-12-03 08:00 UTC" in r.text
     assert "T10:00:04" not in r.text and "+00:00" not in r.text
@@ -274,7 +248,7 @@ def test_overview_table_sits_in_the_scroll_wrapper_without_script(client):
 
 
 def test_overview_survives_a_time_too_large_to_show(data_dir):
-    line = {"household_id": HID, "step": "scout", "at": "9999-12-31T23:59:59-12:00"}
+    line = {"household_id": HID, "step": "cycle", "at": "9999-12-31T23:59:59-12:00"}
     with (data_dir / "evidence" / f"{HID}.jsonl").open("a") as fh:
         fh.write(json.dumps(line) + "\n")
     c = TestClient(_app(data_dir, ENTRA), base_url="https://testserver")
@@ -305,11 +279,11 @@ def test_brokers_table(client):
     r = client.get("/brokers")
     assert r.status_code == 200
     row = re.search(r'<th scope="row">PeopleFinder Example</th>(.*?)</tr>', r.text, re.S)
-    assert row and "yes" in row.group(1) and "confirmed" in row.group(1)
-    noflow = re.search(r'<th scope="row">NoFlow Example</th>(.*?)</tr>', r.text, re.S)
-    assert noflow and "no flow" in noflow.group(1)
+    assert row and "confirmed" in row.group(1)
     lookup = re.search(r'<th scope="row">Lookup Example</th>(.*?)</tr>', r.text, re.S)
-    assert lookup and "blocked" in lookup.group(1)
+    assert lookup and "no request yet" in lookup.group(1)
+    for gone in ("Search flow", "not searched", "no flow", "Listing", "listings found"):
+        assert gone not in r.text
     assert "skipped (no consent)" in r.text
     assert "needs confirmation" in r.text and "held" in r.text
 
@@ -1321,7 +1295,7 @@ def _ledger_data(tmp_path, brokers: list[str]):
     return d, catalog
 
 
-def _act(key: str, broker: str, letter=LetterKind.LISTING, person="parent-1") -> RemovalAction:
+def _act(key: str, broker: str, letter=LetterKind.DIRECT, person="parent-1") -> RemovalAction:
     return RemovalAction(
         household_id=HID,
         person_id=person,
@@ -1337,7 +1311,7 @@ def _act(key: str, broker: str, letter=LetterKind.LISTING, person="parent-1") ->
     )
 
 
-def _send(led: Ledger, key: str, broker: str, letter=LetterKind.LISTING, outcome="sent", at=T0):
+def _send(led: Ledger, key: str, broker: str, letter=LetterKind.DIRECT, outcome="sent", at=T0):
     if letter in (LetterKind.LISTING, LetterKind.DIRECT):
         led.queue(letter, "parent-1", broker, key, "https://listing.test/1", T0)
     res = led.reserve(_act(key, broker, letter), at)
@@ -1346,7 +1320,7 @@ def _send(led: Ledger, key: str, broker: str, letter=LetterKind.LISTING, outcome
 
 
 def _site(d, catalog) -> TestClient:
-    app = create_app(_settings(d), ENTRA, catalog=catalog, flows=FIXTURES / "search_flows.yaml")
+    app = create_app(_settings(d), ENTRA, catalog=catalog)
     c = TestClient(app, base_url="https://testserver")
     c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER
     return c
@@ -1363,7 +1337,7 @@ def test_each_ledger_state_renders_in_the_brokers_cell(tmp_path):
     d, catalog = _ledger_data(tmp_path, names)
     led = Ledger(d, HID)
     keys = {n: f"{i:016x}" for i, n in enumerate(names, start=1)}
-    led.queue(LetterKind.LISTING, "parent-1", "queued", keys["queued"], None, T0)
+    led.queue(LetterKind.DIRECT, "parent-1", "queued", keys["queued"], None, T0)
     for n in names[1:]:
         _send(led, keys[n], n, outcome="uncertain" if n == "uncertain" else "sent")
     later = T0 + timedelta(days=1)
@@ -1411,13 +1385,13 @@ def test_the_pages_never_write_the_ledger(tmp_path):
 def test_overview_counts_come_from_the_ledger_where_it_has_the_thread(tmp_path):
     d, catalog = _ledger_data(tmp_path, ["acme"])
     led = Ledger(d, HID)
-    led.queue(LetterKind.LISTING, "parent-1", "acme", "1" * 16, None, T0)
+    led.queue(LetterKind.DIRECT, "parent-1", "acme", "1" * 16, None, T0)
     _send(led, "2" * 16, "acme")
     _send(led, "3" * 16, "acme")
     assert led.close("3" * 16, ThreadState.CONFIRMED, T0)
     page = _site(d, catalog).get("/").text
     # requests written, sent, confirmed removed, waiting: queued and sent wait, confirmed is done.
-    assert _num_cells(page, "Avery Example")[1:5] == [3, 2, 1, 2]
+    assert _num_cells(page, "Avery Example") == [3, 2, 1, 2]
 
 
 def test_follow_ups_held_failed_or_duplicate_never_change_a_sent_request():
@@ -1517,3 +1491,22 @@ def test_history_shows_the_new_steps_and_the_letter_kind(tmp_path):
     assert "outbox_reserved" in page and "outbox_duplicate" in page
     assert "letter <code>direct</code>" in page and "response_days <code>30</code>" in page
     assert "Secret Name" not in page and "x@y.test" not in page
+
+
+NO_BROWSER = ("playwright", "selenium", "pyppeteer", "webbrowser", "dbr.search")
+
+
+def test_the_inbox_and_mail_code_import_no_browser_or_search_module():
+    files = [ROOT / "src/dbr/agents/inbox.py", *sorted((ROOT / "src/dbr/mail").glob("*.py"))]
+    assert len(files) > 2
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                bad = any(name == b or name.startswith(b + ".") for b in NO_BROWSER)
+                assert not bad, (path.name, name)

@@ -33,8 +33,8 @@ from dataclasses import dataclass
 from typing import Protocol
 from urllib.parse import unquote, urljoin, urlsplit
 
+from dbr.hosts import host_allowed
 from dbr.models import LinkStatus
-from dbr.search.flows import host_allowed
 
 TIMEOUT_S = 20  # per socket operation
 TOTAL_S = 30  # one attempt in all: connects, reads and redirect hops

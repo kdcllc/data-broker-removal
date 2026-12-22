@@ -487,8 +487,6 @@ def _run_args(tmp_path):
         str(EXAMPLE),
         "--catalog",
         str(FIXTURES / "catalog.yaml"),
-        "--fixtures",
-        str(FIXTURES / "search"),
         "--data-dir",
         str(tmp_path),
     ]

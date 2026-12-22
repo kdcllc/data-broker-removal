@@ -3,21 +3,20 @@
 {% block content %}
 <h1>Brokers</h1>
 <p>The latest status for each family member at each broker, from the evidence log and
-broker replies. A request's state outranks a later re-scan of the same broker. Turn
+broker replies. Turn
 brokers on or off for this household in <a href="/settings/brokers">Settings, Brokers</a>.</p>
 {% if ledger_problem %}<p class="notice">{{ ledger_problem }}</p>{% endif %}
 {% if ctx.household and ctx.brokers %}
 <div class="scroll">
 <table>
-  <thead><tr><th scope="col">Broker</th><th scope="col">Search flow</th>
+  <thead><tr><th scope="col">Broker</th>
   {% for m in ctx.household.members %}<th scope="col">{{ m.full_name }}</th>{% endfor %}</tr></thead>
   <tbody>
   {% for b in shown %}
   <tr>
     <th scope="row">{{ b.name }}{% if b.id in disabled %} <span class="muted">(turned off)</span>{% endif %}</th>
-    <td>{% if b.id in ctx.flows %}yes{% else %}<span class="muted">no flow</span>{% endif %}</td>
     {% for m in ctx.household.members %}{% set s = cells.get((m.id, b.id)) %}
-    <td>{% if not m.may_act %}<span class="muted">skipped (no consent)</span>{% elif s %}<span class="st st-{{ s }}">{{ status_label(s) }}</span>{% else %}<span class="muted">not searched</span>{% endif %}</td>
+    <td>{% if not m.may_act %}<span class="muted">skipped (no consent)</span>{% elif s %}<span class="st st-{{ s }}">{{ status_label(s) }}</span>{% else %}<span class="muted">no request yet</span>{% endif %}</td>
     {% endfor %}
   </tr>
   {% endfor %}
@@ -26,8 +25,7 @@ brokers on or off for this household in <a href="/settings/brokers">Settings, Br
 </div>
 {% if hidden_count %}<p class="small">{{ hidden_count }} more broker{{ "s" if hidden_count != 1 else "" }} in the catalog {{ "are" if hidden_count != 1 else "is" }} off and
 {{ "have" if hidden_count != 1 else "has" }} no status; turn them on in <a href="/settings/brokers">Settings, Brokers</a>.</p>{% endif %}
-<p class="small">found · none · blocked (a bot check, left alone) · no flow (no verified
-search flow yet) · requested (written, no channel yet) · held (waiting for the send gate)
+<p class="small">requested (written, no channel yet) · held (waiting for the send gate)
 · sent · confirmed · unverified confirmed (sender not proven) · needs info · rejected.
 Once a letter is queued, the request's own state from the request ledger is shown instead:
 queued · waiting for reply · reminder sent · final notice sent · confirmed · no record ·

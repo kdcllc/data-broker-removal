@@ -32,14 +32,10 @@ reviewed apply; see <code>docs/DEPLOY.md</code>, "The send gate". This page cann
 
 {% if ctx.household and preview %}
 <h2>Letters the next cycle would send</h2>
-<p class="small">A listing letter goes only for a listing a cycle finds and decides is this
-person, and only by email for now. No listing page is saved, so each letter below shows
-an <strong>example listing</strong> line where the page of a found listing would be:
-the evidence log keeps ids only and a cycle's results are cleared when it ends. Making
-this preview visits no site and sends nothing.{% if preview.last_cycle %} Counts of listings
-marked for removal are from the latest cycle, {{ preview.last_cycle }}.{% endif %}
-At most {{ daily_limit }} letters go a day, all kinds together.</p>
-<h3>Listing letters</h3>
+<p class="small">Each letter goes once per person and broker, by email: it covers any record that
+matches the person's name and places. A minor's letter
+is signed by the owner as parent or guardian. Making this preview visits no site and
+sends nothing. At most {{ daily_limit }} letters go a day, all kinds together.</p>
 {% if preview.letters %}
 {% for letter in preview.letters %}{% include "_letter.html" %}{% endfor %}
 {% else %}
@@ -49,22 +45,10 @@ example broker:</p>
 {% for letter in preview.samples %}{% include "_letter.html" %}{% endfor %}
 {% endif %}
 
-{% if preview.mode == "direct" %}
-<h3>Direct letters</h3>
-<p class="small">The letter mode is "Also people-search and largest brokers" (<a href="/settings/brokers">Settings, Brokers</a>):
-these go to a broker where no listing was found, once per person and broker.</p>
-{% if preview.direct %}
-{% for letter in preview.direct %}{% include "_letter.html" %}{% endfor %}
-{% else %}
-<p>No direct letter would go: no adult who agreed, or no people-search or largest broker
-that is on and takes email.</p>
-{% endif %}
-{% endif %}
-
 {% if preview.followups %}
 <h3>Follow-up samples</h3>
 <p class="small">What a later letter looks like (a reminder, an answer to a broker's
-question, a final notice, a letter for a listing that came back), to an example broker with
+question, a final notice), to an example broker with
 placeholder dates. Each goes only when its time comes and a reply (or none) calls for it.</p>
 <details>
   <summary>Show the {{ preview.followups | length }} follow-up samples</summary>

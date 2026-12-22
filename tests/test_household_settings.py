@@ -365,7 +365,6 @@ def test_the_settings_file_holds_no_personal_data(tmp_path):
         "sending_requested",
         "disabled_brokers",
         "enabled_brokers",
-        "letter_mode",
     }
 
 
@@ -422,7 +421,7 @@ def test_a_bad_owner_choice_reads_as_its_default_with_a_note_and_no_value(tmp_pa
         assert word not in s.notes[0]
 
 
-# --- letter mode, opt-in brokers, the letters pass -----------------------------------------
+# --- retired letter mode, opt-in brokers, the letters pass ---------------------------------
 
 
 def _write_raw(tmp_path, text):
@@ -434,10 +433,27 @@ def _write_raw(tmp_path, text):
 def test_an_old_file_reads_with_the_new_defaults(tmp_path):
     _write_raw(tmp_path, f"household_id: {HID}\nschedule: weekly\n")
     s = load_settings(tmp_path, HID)
-    assert s.letter_mode.value == "matched" and s.enabled_brokers == [] and s.notes == []
+    assert s.enabled_brokers == [] and s.notes == []
 
 
-def test_an_invalid_letter_mode_reads_as_matched_with_a_note_and_the_gate_is_off(tmp_path):
+@pytest.mark.parametrize("value", ["matched", "direct", "everything"])
+def test_a_retired_letter_mode_loads_with_no_note_and_is_dropped_on_save(tmp_path, value):
+    from dbr.household_settings import RETIRED_KEYS
+
+    assert frozenset({"letter_mode"}) == RETIRED_KEYS
+    _write_raw(
+        tmp_path,
+        f"household_id: {HID}\nsending_requested: true\nletter_mode: {value}\nfuture_field: kept\n",
+    )
+    s = load_settings(tmp_path, HID)
+    assert s.notes == [] and s.sending_requested is True
+    update_settings(tmp_path, HID, lambda x: x)
+    saved = yaml.safe_load(settings_path(tmp_path, HID).read_text())
+    assert "letter_mode" not in saved and saved["future_field"] == "kept"
+    assert saved["sending_requested"] is True
+
+
+def test_a_retired_letter_mode_does_not_turn_the_gate_off(tmp_path):
     from dbr.catalog import load_catalog
     from dbr.gate import load_gate
     from dbr.profiles import load_household
@@ -446,12 +462,10 @@ def test_an_invalid_letter_mode_reads_as_matched_with_a_note_and_the_gate_is_off
 
     household_switch_on(tmp_path)
     path = settings_path(tmp_path, HID)
-    path.write_text(path.read_text() + "letter_mode: everything\n")
-    s = load_settings(tmp_path, HID)
-    assert s.letter_mode.value == "matched"
-    assert s.notes == ["letter_mode: not valid, read as the default"]
+    path.write_text(path.read_text() + "letter_mode: matched\n")
+    assert load_settings(tmp_path, HID).notes == []
     gate, _ = load_gate(True, tmp_path, load_household(EXAMPLE), load_catalog())
-    assert not gate.on
+    assert gate.on
 
 
 def test_an_invalid_enabled_brokers_reads_as_empty_with_a_note(tmp_path):

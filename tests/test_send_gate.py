@@ -6,7 +6,6 @@ broker site."""
 from __future__ import annotations
 
 import io
-import sys
 import urllib.request
 from datetime import UTC, datetime
 
@@ -214,8 +213,6 @@ def _run_args(tmp_path):
         str(EXAMPLE),
         "--catalog",
         str(FIXTURES / "catalog.yaml"),
-        "--fixtures",
-        str(FIXTURES / "search"),
         "--data-dir",
         str(tmp_path),
     ]
@@ -262,7 +259,6 @@ def test_a_confirmation_link_is_opened_only_with_both_keys(
 ):
     _env(monkeypatch, azure)
     monkeypatch.setenv("DBR_IMAP_AUTHSERV_ID", "mail.example.test")
-    monkeypatch.setitem(sys.modules, "playwright", None)
     requested = []
 
     class Resp(io.BytesIO):
@@ -314,7 +310,7 @@ def test_check_shows_both_keys(tmp_path, capsys, monkeypatch):
     assert "spokeo" in off and len(off) > 1  # the owner's choice, and the default-off ones
     n_off = len(off & {b.id for b in catalog})
     assert f"{len(catalog)} brokers, {len(catalog) - n_off} on, {n_off} off" in out
-    assert "letter mode: matched" in out and "open requests: none" in out
+    assert "letter mode" not in out and "open requests: none" in out
     household_switch_on(tmp_path)
     assert main(args) == 0
     assert "Sending: on" in capsys.readouterr().out
@@ -503,15 +499,6 @@ def _catalog_with_opt_in():
     ]  # fmt: skip
 
 
-def test_letter_mode_changes_the_fingerprint():
-    from dbr.models import LetterMode
-
-    h, brokers = load_household(EXAMPLE), _catalog_with_opt_in()
-    base = HouseholdSettings(household_id="example-family")
-    direct = base.model_copy(update={"letter_mode": LetterMode.DIRECT})
-    assert _fp(h, brokers, base) != _fp(h, brokers, direct)
-
-
 def test_opting_in_to_a_default_off_broker_changes_the_fingerprint():
     h, brokers = load_household(EXAMPLE), _catalog_with_opt_in()
     base = HouseholdSettings(household_id="example-family")
@@ -530,7 +517,8 @@ def test_a_brokers_address_changes_the_fingerprint():
 @pytest.mark.parametrize(
     "name",
     [
-        "_OPENERS", "CONFIRM", "FINAL_NOTICE_DAYS", "_GUARDIAN_OPENER",
+        "_OPENERS", "CONFIRM", "FINAL_NOTICE_DAYS", "_DIRECT_GUARDIAN_OPENER",
+        "_DIRECT_VOLUNTARY_OPENER",
     ],
 )  # fmt: skip
 def test_templates_change_the_fingerprint(monkeypatch, name):
@@ -550,8 +538,16 @@ def test_templates_change_the_fingerprint(monkeypatch, name):
             ],
         }
     )
-    if name == "_OPENERS":
+    if name == "_DIRECT_VOLUNTARY_OPENER":
         h = base  # the voluntary opener is the NC family's; a state law has its own opener
+    if name == "_OPENERS":
+        ca = Address(city="Riverton", state="CA")
+        h = base.model_copy(
+            update={
+                "residence_state": "CA",
+                "members": [m.model_copy(update={"addresses": [ca]}) for m in base.members],
+            }
+        )
     brokers = _catalog_with_opt_in()
     before = _fp(h, brokers)
     value = getattr(letters, name)
@@ -567,11 +563,9 @@ def test_templates_change_the_fingerprint(monkeypatch, name):
 
 def test_direct_and_followup_templates_change_the_fingerprint(monkeypatch):
     from dbr import letters
-    from dbr.models import LetterMode
 
     h, brokers = load_household(EXAMPLE), _catalog_with_opt_in()
-    direct = HouseholdSettings(household_id="example-family", letter_mode=LetterMode.DIRECT)
-    before_direct, before = _fp(h, brokers, direct), _fp(h, brokers)
+    before = _fp(h, brokers)
     original = letters.compose_followup
 
     def changed(*a, **kw):
@@ -580,6 +574,7 @@ def test_direct_and_followup_templates_change_the_fingerprint(monkeypatch):
 
     monkeypatch.setattr("dbr.preview.compose_followup", changed)
     assert _fp(h, brokers) != before
+    before_changed = _fp(h, brokers)
     original_direct = letters.compose_direct
 
     def changed_direct(*a, **kw):
@@ -587,7 +582,7 @@ def test_direct_and_followup_templates_change_the_fingerprint(monkeypatch):
         return action.model_copy(update={"body": action.body + "\nchanged"})
 
     monkeypatch.setattr("dbr.preview.compose_direct", changed_direct)
-    assert _fp(h, brokers, direct) != before_direct
+    assert _fp(h, brokers) != before_changed
 
 
 def test_the_fingerprint_does_not_depend_on_the_date():
@@ -606,32 +601,35 @@ def test_the_fingerprint_does_not_depend_on_the_date():
 
 def test_the_preview_counts_default_off_brokers_and_shows_direct_letters():
     from dbr.letters import LetterWording
-    from dbr.models import LetterMode
+    from dbr.models import Consent
     from dbr.preview import build_preview
 
-    h, brokers = load_household(EXAMPLE), _catalog_with_opt_in()
-    matched = build_preview(h, brokers, {"beta"}, LetterWording())
-    assert matched.default_off_count == 1 and matched.direct == []
-    assert all(name != "Beta" for name, _ in matched.skipped_brokers)
-    direct = build_preview(h, brokers, {"beta"}, LetterWording(), mode=LetterMode.DIRECT)
-    assert {(x.person_id, x.broker_id) for x in direct.direct} == {
+    base = load_household(EXAMPLE)
+    guardian = base.member("child-1").model_copy(update={"consent": Consent.GUARDIAN})
+    h = base.model_copy(
+        update={"members": [m if m.id != "child-1" else guardian for m in base.members]}
+    )
+    brokers = _catalog_with_opt_in()
+    preview = build_preview(h, brokers, {"beta"}, LetterWording())
+    assert preview.default_off_count == 1
+    assert all(name != "Beta" for name, _ in preview.skipped_brokers)
+    # one direct letter per person who may be acted for (a minor included) and enabled broker
+    assert {(x.person_id, x.broker_id) for x in preview.letters} == {
         ("parent-1", "alpha"),
         ("parent-2", "alpha"),
+        ("child-1", "alpha"),
     }
-    kinds = {x.kind.removesuffix(" (no page address)") for x in direct.followups}
-    assert kinds == {"reminder", "answer_id", "answer_form", "answer_details",
-                     "answer_refused", "relisted"}  # fmt: skip
+    assert all(x.kind == "direct" and "- Page:" not in x.body for x in preview.letters)
+    kinds = {x.kind for x in preview.followups}
+    assert kinds == {"reminder", "answer_id", "answer_form", "answer_details", "answer_refused"}
 
 
-def test_the_page_lines_of_reminder_final_notice_and_relisted_are_previewed_in_both_forms():
+def test_the_followup_samples_have_no_page_line_and_no_relisted_letter():
     from dbr.letters import LetterWording
     from dbr.preview import build_preview
 
     h = load_household(EXAMPLE).model_copy(update={"residence_state": "VA"})
     p = build_preview(h, _catalog_with_opt_in(), {"beta"}, LetterWording())
-    for kind in ("reminder", "final_notice", "relisted"):
-        mine = [x for x in p.followups if x.person_id == "parent-1" and x.kind.startswith(kind)]
-        with_page = [x for x in mine if "- Page:" in x.body]
-        without = [x for x in mine if "- Page:" not in x.body]
-        assert with_page and without, kind
-        assert all("(no page address)" in x.kind for x in without)
+    mine = [x for x in p.followups if x.person_id == "parent-1"]
+    assert any(x.kind.startswith("final_notice") for x in mine)
+    assert all("- Page:" not in x.body and "relisted" not in x.kind for x in mine)

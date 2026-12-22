@@ -92,10 +92,6 @@ MAILBOX = ("--mailbox-dir", str(FIXTURES / "mail"))
 FIXTURE_CYCLE = (
     "--catalog",
     str(FIXTURES / "search_catalog.yaml"),
-    "--searcher",
-    "fixtures",
-    "--fixtures",
-    str(FIXTURES / "search"),
 )
 
 
@@ -156,9 +152,8 @@ def test_the_cycle_gets_the_same_options_as_dbr_run(tmp_path, steps):
     _write(tmp_path, schedule=Schedule.WEEKLY)
     assert _scheduled(tmp_path) == 0
     (_, args, _) = steps.calls[0]
-    assert args.searcher == "browser"  # the default: the bundled flows, which are empty
     assert args.household == EXAMPLE and args.data_dir == tmp_path
-    assert args.flows is None and args.fixtures is None
+    assert not hasattr(args, "searcher") and not hasattr(args, "fixtures")
 
 
 def test_the_inbox_is_skipped_without_a_mailbox(tmp_path, steps, capsys):
@@ -610,13 +605,25 @@ def test_a_cycle_whose_run_cycle_raises_ledger_error_runs_no_second_pass(
     assert "nothing was sent" not in captured.err and "may have been sent" in captured.err
 
 
+def _fail_cycle_setup(monkeypatch):
+    """The cycle's own catalog read fails (exit 2, before anything is queued); the letters
+    pass reads the catalog on its own and still works."""
+    import sys
+
+    real = cli.load_catalog
+
+    def load(path):
+        if sys._getframe(1).f_code.co_name == "_run_locked":
+            raise OSError("catalog unreadable")
+        return real(path)
+
+    monkeypatch.setattr(cli, "load_catalog", load)
+
+
 def test_a_real_setup_failure_runs_the_letters_pass_with_the_gate_off(
     tmp_path, monkeypatch, capsys
 ):
-    async def no_searcher(*a, **k):
-        return None
-
-    monkeypatch.setattr(cli, "_searcher", no_searcher)
+    _fail_cycle_setup(monkeypatch)
     _write(tmp_path, schedule=Schedule.WEEKLY)
     assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 2
     out = capsys.readouterr().out
@@ -631,17 +638,14 @@ def test_a_setup_failure_with_the_gate_on_sends_a_due_reminder_once(tmp_path, mo
 
     from .conftest import household_switch_on
 
-    async def no_searcher(*a, **k):
-        return None
-
-    monkeypatch.setattr(cli, "_searcher", no_searcher)
+    _fail_cycle_setup(monkeypatch)
     monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
     household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
     update_settings(tmp_path, HID, lambda st: st.model_copy(update={"schedule": Schedule.WEEKLY}))
     key, url = "abcdef0123456789", "https://spokeo.example.test/p/1"
     long_ago = datetime.now(UTC) - timedelta(days=45)
     ledger = Ledger(tmp_path, HID)
-    ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", key, url, long_ago)
+    ledger.queue(LetterKind.DIRECT, "parent-1", "spokeo", key, url, long_ago)
     first = RemovalAction(
         household_id=HID,
         person_id="parent-1",
@@ -652,7 +656,7 @@ def test_a_setup_failure_with_the_gate_on_sends_a_due_reminder_once(tmp_path, mo
         to="privacy@spokeo.example.test",
         subject="s",
         body="b",
-        letter=LetterKind.LISTING,
+        letter=LetterKind.DIRECT,
         listing_url=url,
     )
     ledger.finish(ledger.reserve(first, long_ago), SendOutcome.SENT, long_ago)
@@ -664,10 +668,6 @@ def test_a_setup_failure_with_the_gate_on_sends_a_due_reminder_once(tmp_path, mo
             tmp_path,
             "--catalog",
             str(FIXTURES / "catalog.yaml"),
-            "--searcher",
-            "fixtures",
-            "--fixtures",
-            str(FIXTURES / "search"),
         )
         == 2
     )

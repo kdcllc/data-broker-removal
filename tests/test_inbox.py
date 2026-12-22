@@ -7,10 +7,9 @@ import json
 import shutil
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
-from pathlib import Path
 
 import pytest
-from agent_framework import Agent
+from agent_framework import Agent, BaseChatClient, ChatResponse, Message
 
 from dbr.agents.inbox import (
     INBOX_INSTRUCTIONS,
@@ -49,7 +48,21 @@ from dbr.models import (
 )
 
 from .conftest import FIXTURES, NAMES
-from .test_match import CannedClient
+
+
+class CannedClient(BaseChatClient):
+    """A chat client that answers with one canned reply (or fails): no network."""
+
+    def __init__(self, reply: str, fail: bool = False) -> None:
+        super().__init__()
+        self.reply, self.fail, self.prompts = reply, fail, []
+
+    async def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        self.prompts.append(messages[-1].text)
+        if self.fail:
+            raise RuntimeError("model down")
+        return ChatResponse(messages=[Message(role="assistant", contents=[self.reply])])
+
 
 MAIL = FIXTURES / "mail"
 CONFIRM_LINK = "https://peoplefinder.example.test/optout/confirm?token=fict-0001"
@@ -581,15 +594,6 @@ async def test_confirmation_without_an_on_domain_link(brokers):
     r = await agent(brokers, sending=True, fetcher=fetcher).handle("h", InboundMail(1, raw))
     assert r.kind is ReplyKind.NEEDS_CONFIRMATION and r.link_status is LinkStatus.NO_LINK
     assert fetcher.requested == []
-
-
-def test_the_inbox_never_imports_a_browser():
-    import dbr.agents.inbox as inbox_mod
-    import dbr.mail.links as links_mod
-
-    for mod in (inbox_mod, links_mod):
-        source = Path(mod.__file__).read_text(encoding="utf-8")
-        assert "playwright" not in source.lower() and "PageFetcher" not in source
 
 
 # --- the optional model -------------------------------------------------------------
@@ -1825,7 +1829,7 @@ OPEN = "peoplefinder-example"
 
 def sent_ledger(tmp_path, *, hid="h") -> Ledger:
     led = Ledger(tmp_path, hid)
-    led.queue(LetterKind.LISTING, "p1", OPEN, LKEY, "https://peoplefinder.example.test/p/1", NOW)
+    led.queue(LetterKind.DIRECT, "p1", OPEN, LKEY, None, NOW)
     action = RemovalAction(
         household_id=hid,
         person_id="p1",
@@ -1836,7 +1840,6 @@ def sent_ledger(tmp_path, *, hid="h") -> Ledger:
         to="privacy@peoplefinder.example.test",
         subject="s",
         body="b",
-        listing_url="https://peoplefinder.example.test/p/1",
     )
     res = led.reserve(action, NOW)
     led.finish(res, "sent", NOW)

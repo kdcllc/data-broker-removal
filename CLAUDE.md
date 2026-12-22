@@ -1,7 +1,6 @@
 # data-broker-removal
 
-Agents that find a person's listings on data-broker and people-search sites and ask for
-their removal. Python 3.12 on Microsoft Agent Framework, hosted on Azure Container Apps.
+Agents that send deletion requests to data brokers and follow the replies. Python 3.12 on Microsoft Agent Framework, hosted on Azure Container Apps.
 Used first for the owner and their family; built to grow into a multi-household platform.
 Plan and scope: `docs/PLAN.md`.
 
@@ -52,15 +51,15 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
 - **Each family member is a separate profile with a recorded consent value.** `none`
   means the agents skip that person.
 - **Every record carries `household_id`** (the tenant key for the future platform).
-- **No live network calls in tests.** Use the fixture searcher, recording transport and a
-  canned MAF chat client.
+- **No live network calls in tests.** Use the recording transport and a canned MAF chat
+  client.
 - **No manual steps in the workflow.** Unsure matches are rechecked next cycle, not asked.
 - **The web UI never starts jobs, sends, searches, opens links or changes the Azure
   switch;** it is owner-only behind Entra sign-in, or loopback-only locally
   (`dbr web --local`). It writes only the household file, the household's settings file
   (`<data dir>/settings/<household id>.yaml`: the schedule, the Run page's requests and
   run times, the household's sending switch, `disabled_brokers`, `enabled_brokers`,
-  `letter_mode`, `letter_intro` and `letter_closing`), each atomically with a backup in
+  `letter_intro` and `letter_closing`), each atomically with a backup in
   the data directory, and the mailbox settings, to the mail Key Vault only, after a
   check that logs in and leaves.
   Connecting Outlook.com (Microsoft device code sign-in) also keeps the started sign-in
@@ -70,7 +69,7 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
   Its Sending page sets only the household's half of the send gate: on only after the
   owner ticks that they read the letter previews (built from files only: no site
   visited, nothing sent; changed letters refuse the post, checked again under the
-  settings lock), off at any time; changing brokers, the letter mode or wording turns
+  settings lock), off at any time; changing brokers or wording turns
   it off again. A letter's legal core (opener, listing block, confirm line, signer) is
   fixed in `dbr.letters`; the owner's words go only around it, only in letters the owner
   signs (their own and a minor's), and are checked there by an allowlist (no links,
