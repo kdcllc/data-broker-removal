@@ -49,6 +49,13 @@
       "source": "wshobson/agents",
       "sourceType": "github"
     },
+    "ui-ux-pro-max": {
+      "commit": "dfb47a4fd6861a50da10e1591ea78d74fe583e1b",
+      "computedHash": "4e96bfa8a5bf13cc1899ac9b9bbfb949d0144cec1ff7ab466b8b90f31587ad41",
+      "skillPath": ".claude/skills/ui-ux-pro-max/SKILL.md",
+      "source": "nextlevelbuilder/ui-ux-pro-max-skill",
+      "sourceType": "github"
+    },
     "web-design-guidelines": {
       "commit": "18e8440f8e9eebe072fe1617bf19af957e942a97",
       "computedHash": "5994e4cfd86144903d2ba750f862b9e36af15e3297aac983679e347b99f6cb71",

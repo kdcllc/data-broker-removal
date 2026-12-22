@@ -37,7 +37,10 @@ CSP = "default-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 
 SECURITY_HEADERS = [
     (b"content-security-policy", CSP.encode()),
     (b"x-content-type-options", b"nosniff"),
-    (b"referrer-policy", b"no-referrer"),
+    # same-origin, not no-referrer: under no-referrer a browser sends "Origin: null"
+    # and no Referer on every form post, which built-in sign-in (and same_origin below)
+    # must refuse. same-origin still sends no referrer to any other site.
+    (b"referrer-policy", b"same-origin"),
     (b"x-frame-options", b"DENY"),
     (b"cross-origin-opener-policy", b"same-origin"),
 ]
