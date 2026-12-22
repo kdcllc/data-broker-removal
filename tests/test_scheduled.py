@@ -15,6 +15,7 @@ from dbr.household_settings import (
     dump_settings,
     load_settings,
     settings_path,
+    update_settings,
 )
 from dbr.mail.vault import IMAP_SECRET, MemorySecretStore
 
@@ -57,9 +58,12 @@ class Steps:
         self.data_dir = data_dir
         self.calls: list[tuple[str, object, HouseholdSettings]] = []
         self.codes = {"inbox": 0, "cycle": 0, "letters": 0}
+        self.cycle_starts = True
 
     def step(self, name):
         async def run(args, settings):
+            if name == "cycle":
+                args.cycle_started = self.cycle_starts  # what the real `_run` reports
             self.calls.append((name, args, load_settings(self.data_dir, HID)))
             return self.codes[name]
 
@@ -554,3 +558,119 @@ def test_with_the_schedule_off_no_letters_pass_runs(tmp_path, steps):
     _write(tmp_path, schedule=Schedule.OFF)
     assert _scheduled(tmp_path, *MAILBOX) == 0
     assert steps.names == []
+
+
+def _due_cycle(tmp_path):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+
+
+def test_a_cycle_that_fails_before_it_starts_still_gets_the_letters_pass(tmp_path, steps, capsys):
+    _due_cycle(tmp_path)
+    steps.codes["cycle"] = 2
+    steps.cycle_starts = False
+    assert _scheduled(tmp_path, *MAILBOX) == 2
+    assert steps.names == ["inbox", "cycle", "letters"]
+    out = capsys.readouterr().out
+    assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
+    assert load_settings(tmp_path, HID).last_letters_exit == 0
+
+
+@pytest.mark.parametrize("code", [1, 2])
+def test_a_cycle_that_started_and_failed_runs_no_second_pass(tmp_path, steps, capsys, code):
+    _due_cycle(tmp_path)
+    steps.codes["cycle"] = code
+    assert _scheduled(tmp_path, *MAILBOX) == code
+    assert steps.names == ["inbox", "cycle"]
+    out = capsys.readouterr().out
+    assert f"letters: not run (cycle ended with code {code})" in out
+    assert "done by the cycle" not in out
+
+
+def test_a_cycle_whose_run_cycle_raises_ledger_error_runs_no_second_pass(
+    tmp_path, monkeypatch, capsys
+):
+    from dbr.ledger import LedgerError
+
+    async def boom(workflow, request):
+        raise LedgerError("unreadable")
+
+    letters: list[int] = []
+
+    async def no_letters(args, settings):
+        letters.append(1)
+        return 0
+
+    monkeypatch.setattr(cli, "run_cycle", boom)
+    monkeypatch.setattr(cli, "_letters", no_letters)
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 2
+    captured = capsys.readouterr()
+    assert letters == []
+    assert "letters: not run (cycle ended with code 2)" in captured.out
+    assert "nothing was sent" not in captured.err and "may have been sent" in captured.err
+
+
+def test_a_real_setup_failure_runs_the_letters_pass_with_the_gate_off(
+    tmp_path, monkeypatch, capsys
+):
+    async def no_searcher(*a, **k):
+        return None
+
+    monkeypatch.setattr(cli, "_searcher", no_searcher)
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 2
+    out = capsys.readouterr().out
+    assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
+    assert "Sending: off" in out
+
+
+def test_a_setup_failure_with_the_gate_on_sends_a_due_reminder_once(tmp_path, monkeypatch, capsys):
+    from dbr.ledger import Ledger, SendOutcome
+    from dbr.models import Channel, LegalBasis, LetterKind, RemovalAction
+    from dbr.outbox import RecordingTransport
+
+    from .conftest import household_switch_on
+
+    async def no_searcher(*a, **k):
+        return None
+
+    monkeypatch.setattr(cli, "_searcher", no_searcher)
+    monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
+    update_settings(tmp_path, HID, lambda st: st.model_copy(update={"schedule": Schedule.WEEKLY}))
+    key, url = "abcdef0123456789", "https://spokeo.example.test/p/1"
+    long_ago = datetime.now(UTC) - timedelta(days=45)
+    ledger = Ledger(tmp_path, HID)
+    ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", key, url, long_ago)
+    first = RemovalAction(
+        household_id=HID,
+        person_id="parent-1",
+        broker_id="spokeo",
+        listing_key=key,
+        channel=Channel.EMAIL,
+        legal_basis=LegalBasis.VOLUNTARY,
+        to="privacy@spokeo.example.test",
+        subject="s",
+        body="b",
+        letter=LetterKind.LISTING,
+        listing_url=url,
+    )
+    ledger.finish(ledger.reserve(first, long_ago), SendOutcome.SENT, long_ago)
+    ledger.mark_inbox_read(datetime.now(UTC))
+    transport = RecordingTransport()
+    monkeypatch.setattr(cli, "smtp_from_settings", lambda s, h: transport)
+    assert (
+        _scheduled(
+            tmp_path,
+            "--catalog",
+            str(FIXTURES / "catalog.yaml"),
+            "--searcher",
+            "fixtures",
+            "--fixtures",
+            str(FIXTURES / "search"),
+        )
+        == 2
+    )
+    out = capsys.readouterr().out
+    assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
+    assert "sent 1" in out and len(transport.sent) == 1

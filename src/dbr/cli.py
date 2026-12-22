@@ -45,7 +45,7 @@ from dbr.household_settings import (
     load_settings,
     record_finish,
 )
-from dbr.ledger import Ledger, LedgerError
+from dbr.ledger import Ledger, LedgerError, MessageStatus, Thread, ThreadState
 from dbr.locks import LockHeld, exclusive
 from dbr.mail import MailError
 from dbr.mail.smtp import from_settings as smtp_from_settings
@@ -55,6 +55,7 @@ from dbr.models import (
     Broker,
     CycleRequest,
     Household,
+    LetterKind,
     LetterMode,
     ReplyKind,
     inbox_counts,
@@ -204,9 +205,51 @@ def _mode(stored: HouseholdSettings | None) -> LetterMode:
     return stored.letter_mode if stored else LetterMode.MATCHED
 
 
-def _ledger_error(exc: LedgerError) -> int:
-    print(f"dbr: request ledger: {exc}; nothing was sent", file=sys.stderr)
+def _ledger_error(exc: LedgerError, *, may_have_sent: bool = False) -> int:
+    """Exit 2. "Nothing was sent" only when no letter could have gone yet; a ledger that
+    fails once letters may be on their way is rebuilt from the evidence log."""
+    tail = (
+        "letters may have been sent; the ledger will be rebuilt from the evidence log"
+        if may_have_sent
+        else "nothing was sent"
+    )
+    print(f"dbr: request ledger: {exc}; {tail}", file=sys.stderr)
     return 2
+
+
+# The words the Brokers page uses for where a request stands (dbr.web.status, STATUS_LABELS);
+# tests/test_cli.py keeps this copy equal to them.
+_CLOSED_WORDS = {
+    ThreadState.CONFIRMED: "confirmed",
+    ThreadState.NO_RECORD: "no record",
+    ThreadState.NO_ANSWER: "no answer",
+    ThreadState.REFUSED: "refused",
+    ThreadState.UNRESOLVED: "unresolved",
+}
+_OPEN_WORDS = {
+    ThreadState.QUEUED: "queued",
+    ThreadState.SENDING: "being sent",
+    ThreadState.UNCERTAIN: "not certain it was sent",
+    ThreadState.FAILED: "failed",
+}
+
+
+def _thread_word(t: Thread) -> str:
+    """One request's state in the Brokers page's words."""
+    if t.state in _CLOSED_WORDS:
+        return _CLOSED_WORDS[t.state]
+    if t.state is ThreadState.SENT:
+        for kind, word in (
+            (LetterKind.FINAL_NOTICE, "final notice sent"),
+            (LetterKind.REMINDER, "reminder sent"),
+        ):
+            if any(
+                m.kind is kind and m.epoch == t.epoch and m.status is MessageStatus.SENT
+                for m in t.messages
+            ):
+                return word
+        return "waiting for reply"
+    return _OPEN_WORDS[t.state]
 
 
 def _sending_line(gate: SendGate) -> str:
@@ -249,7 +292,8 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
         return 2
     by_state: dict[str, int] = {}
     for t in threads:
-        by_state[str(t.state)] = by_state.get(str(t.state), 0) + 1
+        word = _thread_word(t)
+        by_state[word] = by_state.get(word, 0) + 1
     print(
         "open requests: "
         + (" · ".join(f"{k} {v}" for k, v in sorted(by_state.items())) if by_state else "none")
@@ -407,10 +451,11 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
             brokers=brokers,
             disabled_brokers=sorted(_off_ids(stored, brokers)),
         )
+        args.cycle_started = True  # from here on a letter may have gone out
         try:
             report = await run_cycle(workflow, request)
         except LedgerError as exc:
-            return _ledger_error(exc)
+            return _ledger_error(exc, may_have_sent=True)
     clear_checkpoints(checkpoints)
     print("\n".join(report.summary_lines()))
     if report.waiting:
@@ -468,7 +513,7 @@ async def _letters(args: argparse.Namespace, settings: Settings) -> int:
             evidence=evidence,
         )
     except LedgerError as exc:
-        return _ledger_error(exc)
+        return _ledger_error(exc, may_have_sent=True)
     counts: dict[str, int] = {}
     for a in result.actions:
         counts[str(a.status)] = counts.get(str(a.status), 0) + 1
@@ -745,20 +790,27 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
             finished("inbox", code)
         codes.append(code)
     cycle_code: int | None = None
+    cycle_started = False
     if "cycle" not in claimed:
         if cycle_reason is None:
             _cycle_not_due(stored, now)
     else:
-        cycle_code = await _scheduled_cycle(args, settings, cycle_reason, finished)
+        cycle_code, cycle_started = await _scheduled_cycle(args, settings, cycle_reason, finished)
         codes.append(cycle_code)
     if "letters" in claimed:
         code = 1
         try:
-            if cycle_code is not None:
-                print("letters: done by the cycle in this check")
+            if cycle_code is not None and cycle_started:
+                if cycle_code == 0:
+                    print("letters: done by the cycle in this check")
+                else:
+                    # The cycle began its pass and ended badly: no second pass.
+                    print(f"letters: not run (cycle ended with code {cycle_code})")
                 code = cycle_code
             else:
-                print(f"letters: starting ({letters_reason})")
+                # No cycle in this check, or it stopped before it started: the daily pass.
+                why = "cycle failed" if cycle_code is not None else letters_reason
+                print(f"letters: starting ({why})")
                 letters_args = argparse.Namespace(
                     household=args.household, catalog=args.catalog, data_dir=args.data_dir
                 )
@@ -774,7 +826,9 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
     return max(codes, default=0)
 
 
-async def _scheduled_cycle(args: argparse.Namespace, settings: Settings, reason, finished) -> int:
+async def _scheduled_cycle(
+    args: argparse.Namespace, settings: Settings, reason, finished
+) -> tuple[int, bool]:
     print(f"cycle: starting ({reason})")
     run_args = argparse.Namespace(
         household=args.household,
@@ -785,12 +839,13 @@ async def _scheduled_cycle(args: argparse.Namespace, settings: Settings, reason,
         flows=args.flows,
         data_dir=args.data_dir,
     )
+    run_args.cycle_started = False  # set by `_run` once the cycle itself begins
     code = 1  # recorded if the cycle raises or is cut short
     try:
         code = await _run(run_args, settings)
     finally:
         finished("cycle", code)
-    return code
+    return code, run_args.cycle_started
 
 
 def _web(args: argparse.Namespace, settings: Settings) -> int:

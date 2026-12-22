@@ -527,3 +527,115 @@ def test_the_brokers_evidence_line_names_owner_choices_and_counts_default_off(
         x for x in EvidenceLog(tmp_path / "d", "example-family").read() if x["step"] == "brokers"
     )
     assert line["broker_ids"] == ["other"] and line["default_off"] == 1
+
+
+def _thread_in(state, *, kind=None, epoch=0):
+    from datetime import UTC, datetime
+
+    from dbr.ledger import Message, MessageStatus, Thread
+
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    messages = []
+    if kind is not None:
+        messages = [
+            Message(id="m1", kind=kind, epoch=epoch, reserved_at=at, status=MessageStatus.SENT)
+        ]
+    from dbr.models import LetterKind
+
+    return Thread(
+        key="k" * 16,
+        person_id="parent-1",
+        broker_id="spokeo",
+        kind=LetterKind.LISTING,
+        state=state,
+        epoch=epoch,
+        messages=messages,
+    )
+
+
+def test_the_check_words_match_the_brokers_page():
+    from dbr import cli
+    from dbr.ledger import ThreadState
+    from dbr.models import LetterKind
+    from dbr.web.app import STATUS_LABELS
+    from dbr.web.status import thread_label
+
+    cases = [(s, None) for s in ThreadState]
+    cases += [(ThreadState.SENT, LetterKind.REMINDER), (ThreadState.SENT, LetterKind.FINAL_NOTICE)]
+    for state, kind in cases:
+        t = _thread_in(state, kind=kind)
+        assert cli._thread_word(t) == STATUS_LABELS[thread_label(t)], (state, kind)
+
+
+def test_check_counts_waiting_reminder_and_final_notice_apart(tmp_path, capsys, monkeypatch):
+    from dbr import cli
+    from dbr.ledger import Ledger, ThreadState
+    from dbr.models import LetterKind
+
+    _clean_env(monkeypatch)
+    threads = [
+        _thread_in(ThreadState.SENT),
+        _thread_in(ThreadState.SENT),
+        _thread_in(ThreadState.SENT, kind=LetterKind.REMINDER),
+        _thread_in(ThreadState.SENT, kind=LetterKind.FINAL_NOTICE),
+        _thread_in(ThreadState.NO_ANSWER),
+    ]
+    monkeypatch.setattr(Ledger, "threads", lambda self: threads)
+    args = ["check", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    assert cli.main([*args, "--data-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "open requests: final notice sent 1 · no answer 1 · reminder sent 1 · waiting for reply 2"
+        in out
+    )
+
+
+def _break_ledger(tmp_path):
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "requests" / "example-family.json").write_text("{not json")
+
+
+def test_a_ledger_error_inside_the_cycle_does_not_say_nothing_was_sent(
+    tmp_path, capsys, monkeypatch
+):
+    from dbr import cli
+    from dbr.ledger import LedgerError
+
+    _clean_env(monkeypatch)
+
+    async def boom(workflow, request):
+        raise LedgerError("gone")
+
+    monkeypatch.setattr(cli, "run_cycle", boom)
+    run = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    code = main([*run, "--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 2 and "nothing was sent" not in err and "may have been sent" in err
+
+
+def test_a_ledger_error_before_the_cycle_still_says_nothing_was_sent(tmp_path, capsys, monkeypatch):
+    _clean_env(monkeypatch)
+    _break_ledger(tmp_path)
+    run = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    code = main([*run, "--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)])
+    assert code == 2 and "nothing was sent" in capsys.readouterr().err
+
+
+def test_a_ledger_error_in_the_letters_pass_does_not_say_nothing_was_sent(
+    tmp_path, capsys, monkeypatch
+):
+    from dbr import cli
+    from dbr.ledger import LedgerError
+    from dbr.outbox import RecordingTransport
+
+    _clean_env(monkeypatch, "true")
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
+
+    async def boom(**kwargs):
+        raise LedgerError("gone")
+
+    monkeypatch.setattr(cli, "letters_pass", boom)
+    monkeypatch.setattr(cli, "smtp_from_settings", lambda s, h: RecordingTransport())
+    code = main([*LETTERS, "--data-dir", str(tmp_path)])
+    err = capsys.readouterr().err
+    assert code == 2 and "nothing was sent" not in err and "may have been sent" in err
