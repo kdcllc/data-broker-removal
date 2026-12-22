@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel
 
+from dbr.filemode import restrict
 from dbr.models import Address, Household, PersonProfile
 
 MAX_BACKUPS = 20
@@ -79,7 +80,7 @@ def _write_atomic(path: Path, text: str, prefix: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
+        restrict(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -116,7 +117,7 @@ def write_with_backup(
     backup: Path | None = None
     if path.exists():
         backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(backup_dir, 0o700)
+        restrict(backup_dir, 0o700)
         backup = backup_dir / f"{prefix}{now.strftime(BACKUP_STAMP)}.yaml"
         _write_atomic(backup, path.read_text(encoding="utf-8"), ".backup-")
         _prune_backups(backup_dir, now, prefix)

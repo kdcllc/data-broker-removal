@@ -80,6 +80,7 @@ from typing import Any
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
 from dbr.evidence import EvidenceLog
+from dbr.filemode import restrict
 from dbr.locks import exclusive
 from dbr.models import (
     FIRST_LETTERS,
@@ -810,7 +811,7 @@ class Ledger:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.chmod(tmp, 0o600)
+            restrict(tmp, 0o600)
             os.replace(tmp, self.path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)

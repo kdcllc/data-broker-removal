@@ -19,6 +19,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from dbr.filemode import restrict_fd
 from dbr.locks import exclusive
 from dbr.models import (
     MatchedHit,
@@ -98,7 +99,7 @@ class SightingStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".sightings-", suffix=".tmp")
         try:
-            os.fchmod(fd, 0o600)
+            restrict_fd(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(data.model_dump_json(indent=2))
                 fh.flush()
