@@ -37,8 +37,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
-from dbr.legal import legal_basis
+from dbr.legal import StateLaw, legal_basis, state_law
 from dbr.models import (
     ActionStatus,
     Broker,
@@ -46,9 +47,11 @@ from dbr.models import (
     Consent,
     Household,
     LegalBasis,
+    LetterKind,
     MatchResult,
     PersonProfile,
     RemovalAction,
+    direct_key,
 )
 
 MAX_CHARS = 600
@@ -171,7 +174,7 @@ _OPENERS = {
     LegalBasis.STATE_PRIVACY_LAW: (
         "Under the consumer privacy law of my state of residence I request that you "
         "delete the personal information you hold about me and stop selling or sharing it."
-    ),
+    ),  # fallback only: a letter that cites a state law names it (``_state_opener``)
     LegalBasis.VOLUNTARY: (
         "I am asking you to remove my listing and delete the personal information you "
         "hold about me, and to stop selling or sharing it. Thank you for honoring this "
@@ -214,7 +217,7 @@ def compose_body(
         opener = _GUARDIAN_OPENER.format(name=person.full_name)
         signer = _guardian_signer(household)
     else:
-        opener, signer = _OPENERS[basis], person.full_name
+        opener, signer = _opener(basis, household, person), person.full_name
     if not signed_by_owner(household, person):
         # Another adult signs this letter: the owner's words are not put in their mouth.
         wording = None
@@ -239,6 +242,43 @@ def compose_body(
             signer,
         ]
     )
+
+
+STATE_NAMES = {
+    "CA": "California", "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware",
+    "IA": "Iowa", "IN": "Indiana", "KY": "Kentucky", "MD": "Maryland", "MN": "Minnesota",
+    "MT": "Montana", "NE": "Nebraska", "NH": "New Hampshire", "NJ": "New Jersey",
+    "OR": "Oregon", "RI": "Rhode Island", "TN": "Tennessee", "TX": "Texas", "UT": "Utah",
+    "VA": "Virginia",
+}  # fmt: skip
+
+
+def _state_opener(law: StateLaw) -> str:
+    return (
+        f"I am a resident of {STATE_NAMES.get(law.state, law.state)}. Under {law.name} I "
+        "request that you delete the personal information you hold about me and stop "
+        "selling or sharing it."
+    )
+
+
+def _opener(basis: LegalBasis, household: Household, person: PersonProfile) -> str:
+    """The opener for ``basis``: a state law's names the act and the state."""
+    if basis is LegalBasis.STATE_PRIVACY_LAW:
+        law = state_law(household.residence_state, person)
+        return _state_opener(law) if law is not None else _OPENERS[LegalBasis.VOLUNTARY]
+    return _OPENERS[basis]
+
+
+def law_state_for(household: Household, person: PersonProfile) -> str | None:
+    """The state whose law a first letter for ``person`` cites; None for a voluntary one."""
+    law = state_law(household.residence_state, person)
+    return law.state if law is not None else None
+
+
+def date_text(at: datetime) -> str:
+    """A date as "16 December 2026", in UTC."""
+    d = at.astimezone(UTC)
+    return f"{d.day} {d:%B %Y}"
 
 
 def subject_for(broker: Broker, listing_key: str) -> str:
@@ -294,6 +334,9 @@ def compose_request(
         "legal_basis": basis,
         "to": to,
         "subject": subject_for(broker, match.listing.key),
+        "letter": LetterKind.LISTING,
+        "listing_url": match.listing.url,
+        "law_state": law_state_for(household, person),
     }
     if channel is Channel.NONE:
         return RemovalAction(
@@ -303,3 +346,251 @@ def compose_request(
             status_reason="no channel in catalog yet",
         )
     return RemovalAction(**common, body=compose_body(person, match, basis, household, wording))
+
+
+# --- the direct letter ----------------------------------------------------------------
+
+
+_DIRECT_VOLUNTARY_OPENER = (
+    "I am asking you to delete any personal information you hold about me, and not to "
+    "sell or share it. Thank you for honoring this request."
+)
+
+
+def compose_direct(
+    household: Household, broker: Broker, person_id: str, wording: LetterWording | None = None
+) -> RemovalAction:
+    """A first letter that names no listing: it covers any record matching the person's
+    name and places (city and state only). ValueError for a guardian's person or one with
+    no consent: only an adult who agreed gets a direct letter."""
+    person = household.member(person_id)
+    if person.consent not in (Consent.SELF, Consent.AGREED):
+        raise ValueError("a direct letter goes only for an adult with consent self or agreed")
+    basis = basis_for(household, person)
+    channel, to = channel_for(broker)
+    key = direct_key(household.id, person.id, broker.id)
+    common = {
+        "household_id": household.id,
+        "person_id": person.id,
+        "broker_id": broker.id,
+        "listing_key": key,
+        "channel": channel,
+        "legal_basis": basis,
+        "to": to,
+        "subject": subject_for(broker, key),
+        "letter": LetterKind.DIRECT,
+        "law_state": law_state_for(household, person),
+    }
+    if channel is Channel.NONE:
+        return RemovalAction(
+            **common,
+            body="",
+            status=ActionStatus.SKIPPED,
+            status_reason="no channel in catalog yet",
+        )
+    if not signed_by_owner(household, person):
+        wording = None
+    wording = wording or LetterWording()
+    places = ", ".join(sorted({f"{a.city}, {a.state}" for a in person.addresses})) or "n/a"
+    intro = [wording.intro, ""] if wording.intro else []
+    closing = [wording.closing, ""] if wording.closing else []
+    body = "\n".join(
+        [
+            "Hello,",
+            "",
+            *intro,
+            _DIRECT_VOLUNTARY_OPENER
+            if basis is LegalBasis.VOLUNTARY
+            else _opener(basis, household, person),
+            "",
+            "This request covers any record you hold that matches this name and these places:",
+            f"- Name: {person.full_name}",
+            f"- Places: {places}",
+            "",
+            "Please delete any such record and do not sell or share it. Please do not let "
+            "this affect anyone else who has the same name. If nothing you hold matches, "
+            "please tell me so.",
+            "",
+            CONFIRM,
+            "",
+            *closing,
+            person.full_name,
+        ]
+    )
+    return RemovalAction(**common, body=body)
+
+
+# --- follow-up letters ----------------------------------------------------------------
+
+FOLLOWUP_KINDS = (
+    LetterKind.REMINDER,
+    LetterKind.ANSWER_ID,
+    LetterKind.ANSWER_FORM,
+    LetterKind.ANSWER_DETAILS,
+    LetterKind.ANSWER_REFUSED,
+    LetterKind.FINAL_NOTICE,
+    LetterKind.RELISTED,
+)
+FINAL_NOTICE_DAYS = 14
+
+
+@dataclass(frozen=True)
+class ThreadFacts:
+    """Plain values of a thread a follow-up needs (no ledger import): the thread's request
+    key, the date of its first letter, the state whose law it cited (None: voluntary) and
+    the listing's page while the thread is open (None: refer to date and ref only)."""
+
+    person_id: str
+    key: str
+    first_sent_at: datetime
+    law_state: str | None = None
+    listing_url: str | None = None
+
+
+def followup_law(
+    household: Household, person: PersonProfile, facts: ThreadFacts
+) -> StateLaw | None:
+    """The law a follow-up may cite: only the one the thread cited, and only while it
+    still applies to the person."""
+    law = state_law(household.residence_state, person)
+    if law is None or facts.law_state != law.state:
+        return None
+    return law
+
+
+def compose_followup(
+    kind: LetterKind,
+    household: Household,
+    broker: Broker,
+    facts: ThreadFacts,
+    now: datetime,
+) -> RemovalAction:
+    """A follow-up on a thread: "Re: " and the first letter's subject (same ref), a fixed
+    text per kind, no owner wording, no personal detail the first letter lacked.
+    ValueError for a first-letter kind, a person who may not be acted for, or a final
+    notice where no law applies."""
+    if kind not in FOLLOWUP_KINDS:
+        raise ValueError(f"{kind} is not a follow-up")
+    person = household.member(facts.person_id)
+    if not person.may_act:
+        raise ValueError("no consent: no letter goes for this person")
+    law = followup_law(household, person, facts)
+    if kind is LetterKind.FINAL_NOTICE and law is None:
+        raise ValueError("a final notice needs a law that applies")
+    guardian = person.consent is Consent.GUARDIAN
+    channel, to = channel_for(broker)
+    subject = "Re: " + subject_for(broker, facts.key)
+    if channel is Channel.NONE:
+        return RemovalAction(
+            household_id=household.id,
+            person_id=person.id,
+            broker_id=broker.id,
+            listing_key=facts.key,
+            channel=channel,
+            legal_basis=LegalBasis.VOLUNTARY if law is None else basis_for(household, person),
+            subject=subject,
+            body="",
+            status=ActionStatus.SKIPPED,
+            status_reason="no channel in catalog yet",
+            letter=kind,
+            listing_url=facts.listing_url,
+            law_state=law.state if law else None,
+        )
+    their = "their" if guardian else "my"
+    ref = facts.key[:10]
+    first = date_text(facts.first_sent_at)
+    page = ["", "The page is:", f"- Page: {facts.listing_url}"] if facts.listing_url else []
+    refer = f"On {first} I sent you a request for removal (ref {ref})."
+    basis = [f"The request rests on {law.name}."] if law else []
+    lines: list[str]
+    if kind is LetterKind.REMINDER:
+        lines = [refer, *page, "", "I have not received a confirmation that it is done."]
+        if law:
+            lines += [
+                f"{law.name[0].upper()}{law.name[1:]} sets {law.response_days} days for a reply."
+            ]
+        lines += ["Please confirm by reply once it is done."]
+    elif kind is LetterKind.ANSWER_ID:
+        lines = [
+            "Thank you for your reply.",
+            "",
+            f"I decline to send identity documents. Please handle the request of "
+            f"{first} (ref {ref}) without them.",
+            *basis,
+            CONFIRM,
+        ]
+    elif kind is LetterKind.ANSWER_FORM:
+        lines = [
+            "Thank you for your reply.",
+            "",
+            f"Please handle the request of {first} (ref {ref}) by email, from this "
+            "message, rather than through a form or portal.",
+            *basis,
+            CONFIRM,
+        ]
+    elif kind is LetterKind.ANSWER_DETAILS:
+        lines = [
+            "Thank you for your reply.",
+            "",
+            f"I have nothing further to add to the request of {first} (ref {ref}). "
+            "Please proceed with it as written.",
+            *basis,
+            CONFIRM,
+        ]
+    elif kind is LetterKind.ANSWER_REFUSED:
+        lines = [
+            "Thank you for your reply.",
+            "",
+            f"Regarding the request of {first} (ref {ref}): I ask that you at least stop "
+            f"publishing and selling {their} information, or state the reason you cannot.",
+            *basis,
+        ]
+    elif kind is LetterKind.FINAL_NOTICE:
+        assert law is not None
+        deadline = date_text(now + timedelta(days=FINAL_NOTICE_DAYS))
+        lines = [
+            refer,
+            *page,
+            "",
+            f"I have not received a reply that settles it. The request rests on {law.name}.",
+            f"If I do not receive a reply within {FINAL_NOTICE_DAYS} days of this letter "
+            f"(by {deadline}), I may file a complaint with {law.regulator}.",
+        ]
+    else:  # RELISTED
+        lines = [
+            f"Regarding the request of {first} (ref {ref}): {their} information appears "
+            "on your site.",
+            *page,
+            "",
+            "Please remove it and stop selling or sharing it.",
+            *basis,
+            CONFIRM,
+        ]
+    if guardian:
+        head = [
+            f"I am the parent or guardian of {person.full_name}, a minor, and I am "
+            "writing on their behalf.",
+            "",
+        ]
+        signer = _guardian_signer(household)
+    else:
+        head, signer = [], person.full_name
+    body = "\n".join(["Hello,", "", *head, *lines, "", signer])
+    return RemovalAction(
+        household_id=household.id,
+        person_id=person.id,
+        broker_id=broker.id,
+        listing_key=facts.key,
+        channel=channel,
+        legal_basis=(
+            LegalBasis.VOLUNTARY
+            if law is None
+            else (LegalBasis.CCPA if law.state == "CA" else LegalBasis.STATE_PRIVACY_LAW)
+        ),
+        to=to,
+        subject=subject,
+        body=body,
+        letter=kind,
+        listing_url=facts.listing_url,
+        law_state=law.state if law else None,
+    )

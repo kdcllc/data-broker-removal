@@ -408,3 +408,21 @@ def test_times_far_ahead_of_the_clock_are_shown_as_not_valid_and_block_nothing(d
 def test_weekly_and_monthly_say_the_first_cycle_starts_at_the_next_check(data_dir):
     page = _client(data_dir).get("/run").text
     assert page.count("if no cycle has run yet, the first one starts at the next check") == 2
+
+
+def test_run_page_shows_the_letters_pass_and_the_daily_limit(data_dir):
+    c = _client(data_dir)
+    assert re.search(r"Last letters pass</dt>\s*<dd>never", c.get("/run").text)
+    _write(
+        data_dir,
+        last_letters_started_at=datetime(2026, 12, 15, 13, 0, 4, tzinfo=UTC),
+        last_letters_finished_at=datetime(2026, 12, 15, 13, 1, 4, tzinfo=UTC),
+        last_letters_exit=0,
+    )
+    page = c.get("/run").text
+    assert "Last letters pass</dt>" in page
+    assert "started at 2026-12-15 13:00 UTC; finished at 2026-12-15 13:01 UTC, exit code 0" in page
+    assert "At most 10 letters go a day" in " ".join(page.split())
+    # The letters pass has no button: the page still starts nothing.
+    assert 'action="/run/letters"' not in page
+    assert page.count("Last inbox read") == 1

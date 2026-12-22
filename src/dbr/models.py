@@ -8,11 +8,12 @@ every record now means the platform needs no data migration.
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 StateCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
@@ -92,6 +93,17 @@ class Hurdle(StrEnum):
     ACCOUNT = "account"
 
 
+class BrokerTier(StrEnum):
+    PEOPLE_SEARCH = "people_search"
+    LARGEST = "largest"
+    OTHER = "other"
+
+
+_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$"
+)
+
+
 class Broker(_Record):
     id: Slug
     name: str
@@ -100,6 +112,29 @@ class Broker(_Record):
     privacy_email: str | None = None
     opt_out_url: str | None = None
     hurdles: list[Hurdle] = Field(default_factory=list)
+    tier: BrokerTier | None = None  # derived from ``kind`` when not given
+    default_off: bool = False
+    # Domain of ``privacy_email`` when it is not ``domain`` or a subdomain of it.
+    mail_domain: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_tier(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("tier") is None:
+            kind = data.get("kind")
+            data = dict(data)
+            data["tier"] = (
+                BrokerTier.PEOPLE_SEARCH
+                if kind in (BrokerKind.PEOPLE_SEARCH, "people_search")
+                else BrokerTier.OTHER
+            )
+        return data
+
+    @model_validator(mode="after")
+    def _check_mail_domain(self) -> Broker:
+        if self.mail_domain is not None and not _HOST_RE.fullmatch(self.mail_domain):
+            raise ValueError("mail_domain must be a lowercase host name")
+        return self
 
 
 class Listing(_Record):
@@ -120,7 +155,14 @@ class Listing(_Record):
     @property
     def key(self) -> str:
         """Stable id for the evidence log, so the log never needs the listing's text."""
-        return hashlib.sha256(f"{self.broker_id}|{self.url}".encode()).hexdigest()[:16]
+        raw = f"{self.broker_id}|{self.person_id}|{self.url}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def direct_key(household_id: str, person_id: str, broker_id: str) -> str:
+    """Request key of a direct letter (a listing letter's key is ``Listing.key``)."""
+    raw = f"direct|{household_id}|{person_id}|{broker_id}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 class Decision(StrEnum):
@@ -158,6 +200,34 @@ class ActionStatus(StrEnum):
     FAILED = "failed"
 
 
+class LetterKind(StrEnum):
+    LISTING = "listing"
+    DIRECT = "direct"
+    REMINDER = "reminder"
+    ANSWER_ID = "answer_id"
+    ANSWER_FORM = "answer_form"
+    ANSWER_DETAILS = "answer_details"
+    ANSWER_REFUSED = "answer_refused"
+    FINAL_NOTICE = "final_notice"
+    RELISTED = "relisted"
+
+
+FIRST_LETTERS: frozenset[LetterKind] = frozenset({LetterKind.LISTING, LetterKind.DIRECT})
+
+
+class LetterMode(StrEnum):
+    MATCHED = "matched"
+    DIRECT = "direct"
+
+
+class ReplyDetail(StrEnum):
+    ID = "id"
+    FORM = "form"
+    DETAILS = "details"
+    NO_RECORD = "no_record"
+    REFUSED = "refused"
+
+
 class RemovalAction(_Record):
     household_id: Slug
     person_id: Slug
@@ -170,6 +240,9 @@ class RemovalAction(_Record):
     body: str
     status: ActionStatus = ActionStatus.HELD
     status_reason: str = ""
+    letter: LetterKind = LetterKind.LISTING
+    listing_url: str | None = None
+    law_state: StateCode | None = None  # state whose law the letter cites; None = voluntary
 
 
 class SearchStatus(StrEnum):
@@ -248,6 +321,7 @@ class CycleReport(_Record):
     skipped_people: list[str]
     sending_enabled: bool
     searches: dict[str, int] = Field(default_factory=dict)  # search status -> count
+    waiting: int = 0  # letters queued for a later day
 
     def summary_lines(self) -> list[str]:
         """Ids and counts only: safe to print and to log."""
@@ -310,6 +384,8 @@ class InboxResult(_Record):
     link_status: LinkStatus | None = None
     link_reason: str = ""  # a fixed reason from our code, never text from the mail
     rechecked: bool = False  # looked at again (unknown, or a link held for the gate)
+    detail: ReplyDetail | None = None
+    verified: bool = False
 
 
 def inbox_counts(results: list[InboxResult]) -> tuple[dict[str, int], dict[str, int]]:

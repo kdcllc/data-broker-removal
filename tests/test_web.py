@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import shutil
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -17,6 +18,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from dbr.cli import main  # noqa: E402
 from dbr.config import Settings  # noqa: E402
+from dbr.ledger import Ledger, Reservation, ThreadState  # noqa: E402
+from dbr.models import Channel, LegalBasis, LetterKind, RemovalAction  # noqa: E402
 from dbr.profiles import load_household  # noqa: E402
 from dbr.web.app import create_app  # noqa: E402
 from dbr.web.security import CSP  # noqa: E402
@@ -258,8 +261,26 @@ def test_overview_shows_counts_and_that_sending_is_off(client):
     assert _num_cells(r.text, "Jordan Example") == [1, 1, 1, 0, 1, 0]
     assert _num_cells(r.text, "Riley Example") == [0, 0, 0, 0, 0, 0]
     assert "none: skipped" in r.text  # Riley has no consent
-    assert "2026-12-01T10:00:04+00:00" in r.text and "2026-12-03T08:00:01+00:00" in r.text
+    assert "2026-12-01 10:00 UTC" in r.text and "2026-12-03 08:00 UTC" in r.text
+    assert "T10:00:04" not in r.text and "+00:00" not in r.text
     assert "1 evidence line(s) could not be read" in r.text
+
+
+def test_overview_table_sits_in_the_scroll_wrapper_without_script(client):
+    r = client.get("/")
+    assert re.search(r'<div class="scroll">\s*<table>.*?</table>\s*</div>', r.text, re.S)
+    assert "<script" not in r.text.lower()
+    assert r.headers["content-security-policy"] == CSP
+
+
+def test_overview_survives_a_time_too_large_to_show(data_dir):
+    line = {"household_id": HID, "step": "scout", "at": "9999-12-31T23:59:59-12:00"}
+    with (data_dir / "evidence" / f"{HID}.jsonl").open("a") as fh:
+        fh.write(json.dumps(line) + "\n")
+    c = TestClient(_app(data_dir, ENTRA), base_url="https://testserver")
+    c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER
+    r = c.get("/")
+    assert r.status_code == 200 and "none yet" in r.text
 
 
 def test_overview_says_when_sending_is_on(data_dir):
@@ -1251,3 +1272,234 @@ def test_apply_member_refuses_a_blank_name_directly():
     form = MemberForm(id="x-1", full_name="  ", consent="agreed")
     updated, errors = apply_member(household, form)
     assert updated is None and any(e.startswith("full_name:") for e in errors)
+
+
+# --- the request ledger on the pages ---------------------------------------------------
+
+T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+LEDGER_STATES = [
+    ("queued", "queued"),
+    ("waiting", "waiting for reply"),
+    ("reminder", "reminder sent"),
+    ("final", "final notice sent"),
+    ("confirmed", "confirmed"),
+    ("no-record", "no record"),
+    ("no-answer", "no answer"),
+    ("refused", "refused"),
+    ("unresolved", "unresolved"),
+    ("uncertain", "not certain it was sent"),
+]
+
+
+def _ledger_data(tmp_path, brokers: list[str]):
+    d = tmp_path / "data"
+    d.mkdir()
+    shutil.copy(EXAMPLE, d / "household.yaml")
+    catalog = d / "catalog.yaml"
+    catalog.write_text(
+        "brokers:\n"
+        + "".join(
+            f"  - {{id: {b}, name: Broker {b}, domain: {b}.test, kind: people_search,"
+            f" privacy_email: privacy@{b}.test}}\n"
+            for b in brokers
+        )
+    )
+    return d, catalog
+
+
+def _act(key: str, broker: str, letter=LetterKind.LISTING, person="parent-1") -> RemovalAction:
+    return RemovalAction(
+        household_id=HID,
+        person_id=person,
+        broker_id=broker,
+        listing_key=key,
+        channel=Channel.EMAIL,
+        legal_basis=LegalBasis.VOLUNTARY,
+        to=f"privacy@{broker}.test",
+        subject="s",
+        body="b",
+        letter=letter,
+        listing_url="https://listing.test/1",
+    )
+
+
+def _send(led: Ledger, key: str, broker: str, letter=LetterKind.LISTING, outcome="sent", at=T0):
+    if letter in (LetterKind.LISTING, LetterKind.DIRECT):
+        led.queue(letter, "parent-1", broker, key, "https://listing.test/1", T0)
+    res = led.reserve(_act(key, broker, letter), at)
+    assert isinstance(res, Reservation)
+    led.finish(res, outcome, at)
+
+
+def _site(d, catalog) -> TestClient:
+    app = create_app(_settings(d), ENTRA, catalog=catalog, flows=FIXTURES / "search_flows.yaml")
+    c = TestClient(app, base_url="https://testserver")
+    c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER
+    return c
+
+
+def _cell(html: str, broker: str) -> str:
+    row = re.search(rf'<th scope="row">Broker {broker}.*?</tr>', html, re.S)
+    assert row, broker
+    return re.findall(r'<span class="st st-(\w+)">([^<]*)</span>', row.group(0))[0][1]
+
+
+def test_each_ledger_state_renders_in_the_brokers_cell(tmp_path):
+    names = [n for n, _ in LEDGER_STATES]
+    d, catalog = _ledger_data(tmp_path, names)
+    led = Ledger(d, HID)
+    keys = {n: f"{i:016x}" for i, n in enumerate(names, start=1)}
+    led.queue(LetterKind.LISTING, "parent-1", "queued", keys["queued"], None, T0)
+    for n in names[1:]:
+        _send(led, keys[n], n, outcome="uncertain" if n == "uncertain" else "sent")
+    later = T0 + timedelta(days=1)
+    _send(led, keys["reminder"], "reminder", LetterKind.REMINDER, at=later)
+    _send(led, keys["final"], "final", LetterKind.FINAL_NOTICE, at=later)
+    for n, state in (
+        ("confirmed", ThreadState.CONFIRMED),
+        ("no-record", ThreadState.NO_RECORD),
+        ("no-answer", ThreadState.NO_ANSWER),
+        ("refused", ThreadState.REFUSED),
+        ("unresolved", ThreadState.UNRESOLVED),
+    ):
+        assert led.close(keys[n], state, T0)
+    page = _site(d, catalog).get("/brokers").text
+    for broker, label in LEDGER_STATES:
+        assert _cell(page, broker) == label, broker
+
+
+def test_a_corrupt_ledger_is_a_notice_not_an_error_page(tmp_path):
+    d, catalog = _ledger_data(tmp_path, ["acme"])
+    (d / "requests").mkdir()
+    (d / "requests" / f"{HID}.json").write_text("{not json")
+    c = _site(d, catalog)
+    for path in ("/", "/brokers"):
+        r = c.get(path)
+        assert r.status_code == 200, path
+        assert "request ledger could not be read" in r.text
+        assert "{not json" not in r.text
+    assert (d / "requests" / f"{HID}.json").read_text() == "{not json"
+
+
+def test_the_pages_never_write_the_ledger(tmp_path):
+    d, catalog = _ledger_data(tmp_path, ["acme"])
+    c = _site(d, catalog)
+    for path in ("/", "/brokers", "/run", "/sending", "/history"):
+        assert c.get(path).status_code == 200
+    assert not (d / "requests").exists()
+    _send(Ledger(d, HID), "a" * 16, "acme")
+    before = (d / "requests" / f"{HID}.json").read_bytes()
+    for path in ("/", "/brokers", "/run", "/sending", "/history"):
+        c.get(path)
+    assert (d / "requests" / f"{HID}.json").read_bytes() == before
+
+
+def test_overview_counts_come_from_the_ledger_where_it_has_the_thread(tmp_path):
+    d, catalog = _ledger_data(tmp_path, ["acme"])
+    led = Ledger(d, HID)
+    led.queue(LetterKind.LISTING, "parent-1", "acme", "1" * 16, None, T0)
+    _send(led, "2" * 16, "acme")
+    _send(led, "3" * 16, "acme")
+    assert led.close("3" * 16, ThreadState.CONFIRMED, T0)
+    page = _site(d, catalog).get("/").text
+    # requests written, sent, confirmed removed, waiting: queued and sent wait, confirmed is done.
+    assert _num_cells(page, "Avery Example")[1:5] == [3, 2, 1, 2]
+
+
+def test_follow_ups_held_failed_or_duplicate_never_change_a_sent_request():
+    lines = [
+        _line(
+            "search",
+            "2026-12-01T10:00:00+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            status="found",
+        ),
+        _line(
+            "outbox",
+            "2026-12-01T10:00:01+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            listing_key=K1,
+            status="sent",
+            status_reason="m",
+            letter="listing",
+        ),
+        _line(
+            "outbox_reserved",
+            "2026-12-02T10:00:01+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            listing_key=K1,
+            letter="reminder",
+        ),
+        _line(
+            "outbox",
+            "2026-12-02T10:00:02+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            listing_key=K1,
+            status="held",
+            status_reason="sending is off",
+            letter="reminder",
+        ),
+        _line(
+            "outbox",
+            "2026-12-03T10:00:02+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            listing_key=K1,
+            status="failed",
+            status_reason="x",
+            letter="final_notice",
+        ),
+        _line(
+            "outbox_duplicate",
+            "2026-12-04T10:00:02+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            listing_key=K1,
+            letter="listing",
+        ),
+        _line(
+            "outbox",
+            "2026-12-05T10:00:02+00:00",
+            person_id="parent-1",
+            broker_id="acme",
+            listing_key=K1,
+            status="held",
+            status_reason="sending is off",
+            letter="listing",
+        ),
+    ]
+    status = build_status(lines)
+    assert status.cells[("parent-1", "acme")] == "sent"
+    assert status.people["parent-1"].sent == 1 and status.people["parent-1"].waiting == 1
+
+
+def test_history_shows_the_new_steps_and_the_letter_kind(tmp_path):
+    d, catalog = _ledger_data(tmp_path, ["acme"])
+    (d / "evidence").mkdir()
+    with (d / "evidence" / f"{HID}.jsonl").open("w") as fh:
+        for step in ("outbox_reserved", "outbox_duplicate"):
+            fh.write(
+                json.dumps(
+                    _line(
+                        step,
+                        "2026-12-01T10:00:00+00:00",
+                        person_id="parent-1",
+                        broker_id="acme",
+                        listing_key=K1,
+                        letter="direct",
+                        law_state=None,
+                        response_days=30,
+                        name="Secret Name",
+                        to="x@y.test",
+                    )
+                )
+                + "\n"
+            )
+    page = _site(d, catalog).get("/history").text
+    assert "outbox_reserved" in page and "outbox_duplicate" in page
+    assert "letter <code>direct</code>" in page and "response_days <code>30</code>" in page
+    assert "Secret Name" not in page and "x@y.test" not in page
