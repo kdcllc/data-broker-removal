@@ -78,7 +78,9 @@ records the start times and clears the honoured requests before running anything
 that write fails, nothing runs), and drops a request older than two hours with a
 one-line note. Whenever the schedule is not `off`, it also runs the letters pass
 (below) once a UTC day; with the schedule `off` the pass is not started. When a cycle
-ran in the same check, the pass is that cycle's own letters step. It takes `dbr run`'s
+ran in the same check, the pass is that cycle's own letters step. At the end of
+every check it also runs the search step (see [Sightings](#sightings)), which prints one `search:` line
+and does nothing while its gate is off. It takes `dbr run`'s
 options (`--household`, `--catalog`, `--data-dir`), and `--mailbox-dir` like `dbr inbox`:
 
 ```bash
@@ -102,6 +104,26 @@ uv sync --extra azure
 export AZURE_OPENAI_ENDPOINT=https://<your-resource>.openai.azure.com
 export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 ```
+
+## Sightings
+
+Once a month the job can ask a search engine (Tavily) where each consenting adult shows
+up on the catalog's broker sites. The query is the person's name, city and state
+from their first address. A hit is matched by rules and kept as a sighting: the URL, a
+label (confirmed, likely or possible) and dates; never the page. No result URL is
+visited, and sightings never change a letter. The web UI's **Sightings** page shows
+them with their URLs; `dbr sightings` prints ids, labels and dates. Minors and members with consent `none` are never searched.
+
+A confirmed or likely sighting missing from two search passes in a row after its broker's letter is shown as
+"gone from search". That is not confirmed deletion: the page may be hidden, not
+removed, and search coverage is unmeasured.
+
+It is off by default and has two keys like sending: the Azure switch
+`DBR_SEARCH_ENABLED` (`"false"` in Terraform) and the household's switch on the
+Sightings page. The key goes in `DBR_TAVILY_API_KEY` locally, or in the main Key Vault
+in Azure (see [docs/DEPLOY.md](docs/DEPLOY.md)). Cost: 3 queries per adult every 30
+days, within Tavily's free tier for a household. Tavily keeps queries unless its
+zero-data-retention setting is on.
 
 ## Email
 
@@ -359,6 +381,7 @@ outside Azure Container Apps. All the app's resources live in one resource group
 | Broker catalog | Built; contact channels imported |
 | Request ledger, letters pass and follow-ups (`dbr letters`) | Built; sending off |
 | Site search, matching and listing letters | Removed; parked ideas are in [docs/FEATURES.md](docs/FEATURES.md) |
+| Sightings: search-engine search (Tavily), rule matching, evidence only | Built; off behind two keys |
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Parked with site search; see [docs/FEATURES.md](docs/FEATURES.md) |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |

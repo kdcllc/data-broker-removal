@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block title %}Sightings{% endblock %}
+{% block content %}
+<h1>Sightings</h1>
+{% if changed == "on" %}<p class="ok">Your search switch is on.{% if not search.azure %} Nothing is searched until the Azure switch is on too.{% endif %}</p>{% endif %}
+{% if changed == "off" %}<p class="ok">Your search switch is off. Nothing is searched.</p>{% endif %}
+{% if changed == "off_sending" %}<p class="ok">Your search switch is off. Nothing is searched. A choice in the settings file was not valid, so saving also turned your sending switch off.</p>{% endif %}
+{% if settings_problem %}<p class="notice">{{ settings_problem }}</p>{% endif %}
+{% if search_notes %}
+<div class="notice"><p>Some search fields in the settings file are not valid and are read as off; turning the switch on or off writes a good value over them:</p>
+<ul>{% for n in search_notes %}<li>{{ n }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if stored and stored.notes %}
+<div class="notice"><p>Some choices in the settings file outside search are not valid. While this stands, turning search on is refused: save the Brokers and Letters settings again first.</p>
+<ul>{% for n in stored.notes %}<li>{{ n }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if errors %}
+<div class="errors" role="alert"><p>Not done:</p>
+<ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+{% if file_problem %}<p class="notice">{{ file_problem }}</p>{% endif %}
+
+<section class="gate {{ 'on' if search.on else 'off' }}">
+  <h2>Search: {{ search.label }}</h2>
+  <p>Searching runs only while both keys are on. {{ rule }}</p>
+  <dl class="facts">
+    <dt>Azure switch</dt><dd>{{ "on" if search.azure else "off" }}</dd>
+    <dt>Your switch</dt><dd>{% if search.household %}on{% if requested_at %}, since {{ requested_at }}{% endif %}{% elif search.household_problem %}off ({{ search.household_problem }}){% else %}off{% endif %}</dd>
+  </dl>
+</section>
+{% if not search.azure %}
+<p class="notice">The Azure switch is off, so turning your switch on has no effect yet. It is
+the setting <code>DBR_SEARCH_ENABLED</code> of the jobs, changed only by the owner with a
+reviewed apply. This page cannot change it.</p>
+{% endif %}
+
+{% if ctx.household %}
+<h2>Your switch</h2>
+{% if search.household %}
+<form method="post" action="/sightings/off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p><button type="submit" class="danger">Turn my search switch off</button></p>
+</form>
+{% else %}
+<form method="post" action="/sightings/on">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p><button type="submit">Turn my search switch on</button></p>
+</form>
+{% if stored and stored.search_requested %}
+<form method="post" action="/sightings/off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <p><button type="submit" class="danger">Turn my search switch off</button></p>
+</form>
+{% endif %}
+{% endif %}
+<p class="small">Turning your switch on records when and who (a hash of your sign-in id,
+never the id) in this household's settings file. It starts nothing and searches nothing from
+here: the jobs read it at their next run. Turning it off is always allowed. A search sends
+a person's name and town to a search service; this page shows only what earlier searches
+kept: a URL and how well it matched, never page text.</p>
+
+<h2>Who is searched</h2>
+<p class="small">“Gone from search” means the page no longer appears in search results. It
+does not mean the broker confirmed a deletion. A URL is shown as text only and is never a link.</p>
+{% for row in rows %}
+<h3>{{ row.member.full_name }}</h3>
+{% if row.reason %}<p>{{ row.reason }}</p>{% endif %}
+{% if row.table is not none %}
+<dl class="facts">
+  <dt>Last searched</dt><dd>{{ row.last_searched or "never" }}</dd>
+  <dt>Last attempt</dt><dd>{{ row.last_attempt or "never" }}</dd>
+</dl>
+{% if row.table %}
+<table>
+  <thead><tr><th scope="col">Broker</th><th scope="col">Match</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col">Status</th><th scope="col">URL</th></tr></thead>
+  <tbody>
+  {% for s in row.table %}
+  <tr>
+    <td>{{ s.broker }}</td><td>{{ s.label }}</td><td>{{ s.first_seen }}</td><td>{{ s.last_seen }}</td>
+    <td>{{ s.status }}</td><td class="small"><code>{{ s.url }}</code></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="small">No sightings kept.</p>
+{% endif %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endblock %}

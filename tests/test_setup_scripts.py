@@ -318,6 +318,20 @@ def test_azure_web_secrets_ready_is_created_false_and_never_reset(box):
     assert not [c for c in github_writes(box) if "WEB_SECRETS_READY" in c]
 
 
+def test_azure_search_key_ready_is_created_false_and_never_reset(box):
+    # The key-vaults workflow fails on a missing variable, so the script creates it; the
+    # owner turns it on after adding the Tavily key secret, and a re-run leaves it.
+    r = box.run(AZURE)
+    assert r.returncode == 0, r.stderr
+    assert box.var("SEARCH_KEY_READY") == "false"
+    (box.stub / "var_SEARCH_KEY_READY").write_text('{"value": "true"}')
+    (box.stub / "calls.log").unlink()
+    r = box.run(AZURE)
+    assert r.returncode == 0, r.stderr
+    assert box.var("SEARCH_KEY_READY") == "true"
+    assert not [c for c in github_writes(box) if "SEARCH_KEY_READY" in c]
+
+
 def test_azure_mail_oauth_ready_is_created_false_and_never_reset(box):
     # The key-vaults workflow fails on a missing variable, so the script creates it; the
     # owner turns it on after the first Outlook.com sign-in, and a re-run leaves it.

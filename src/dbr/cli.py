@@ -20,6 +20,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from pydantic import ValidationError
 
@@ -28,7 +29,7 @@ from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
 from dbr.followups import letters_pass
-from dbr.gate import LiveGate, SendGate, fingerprint_for, load_gate
+from dbr.gate import LiveGate, LiveSearchGate, SendGate, fingerprint_for, load_gate, search_gate
 from dbr.household_settings import (
     REQUEST_TTL,
     HouseholdSettings,
@@ -44,18 +45,31 @@ from dbr.ledger import Ledger, LedgerError, MessageStatus, Thread, ThreadState
 from dbr.locks import LockHeld, exclusive
 from dbr.mail import MailError
 from dbr.mail.smtp import from_settings as smtp_from_settings
-from dbr.mail.vault import MailVaultError, Side, load_mail_settings, store_for
+from dbr.mail.vault import (
+    KeyVaultSecretStore,
+    MailVaultError,
+    Side,
+    load_mail_settings,
+    store_for,
+)
 from dbr.models import (
     ActionStatus,
     Broker,
+    Consent,
     CycleRequest,
     Household,
     LetterKind,
+    MatchLabel,
     ReplyKind,
     inbox_counts,
 )
 from dbr.outbox import Outbox
 from dbr.profiles import ProfileError, load_household
+from dbr.search import SearchClient, SearchError
+from dbr.search.match import broker_for_host, match_hit, queries_for
+from dbr.search.tavily import TavilyClient
+from dbr.sightings import SightingsError, SightingStore
+from dbr.sightings import status as sighting_status
 from dbr.workflow import build_workflow, clear_checkpoints, run_cycle
 
 
@@ -109,6 +123,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     letters.add_argument(
         "--data-dir", type=Path, help="evidence and request ledger (default $DBR_DATA_DIR)"
+    )
+    sightings = sub.add_parser(
+        "sightings", help="listings seen by the search step: ids, labels and dates only"
+    )
+    sightings.add_argument(
+        "--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)"
+    )
+    sightings.add_argument(
+        "--data-dir", type=Path, help="where the sightings are kept (default $DBR_DATA_DIR)"
     )
     web = sub.add_parser(
         "web", help="the owner's web UI (needs the web extra: uv sync --extra web)"
@@ -690,6 +713,7 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
                 print("inbox: not due (already read today)")
             _cycle_not_due(stored, now)
             print("letters: not due (already done today)")
+        _search_step(args, settings, household, data_dir, stored, now)
         return 0
     try:
         claimed = claim_work(data_dir, household.id, stored, start, clear, now=now)
@@ -760,7 +784,187 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
         codes.append(code)
     elif letters_reason is not None:
         print("letters: not started (another check started it first)")
+    _search_step(args, settings, household, data_dir, stored, now)
     return max(codes, default=0)
+
+
+SEARCH_KEY_SECRET = "dbr-tavily-key"  # noqa: S105 - a secret name, not a value
+
+
+def _search_client(api_key: str) -> SearchClient:
+    """The search client of the check (tests replace this hook)."""
+    return TavilyClient(api_key)
+
+
+def _app_vault(vault_uri: str, client_id: str | None) -> Any:
+    """The main Key Vault's secret store (tests replace this hook)."""
+    return KeyVaultSecretStore(vault_uri, client_id)
+
+
+def _catalog_broker(url: str, brokers: list[Broker]) -> str | None:
+    """The catalog broker a result's host belongs to; None for a bad URL or another site."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        return None
+    return broker_for_host(host, brokers) if host else None
+
+
+def _search_step(
+    args: argparse.Namespace,
+    settings: Settings,
+    household: Household,
+    data_dir: Path,
+    stored: HouseholdSettings,
+    now: datetime,
+) -> None:
+    """The last step of every check; never changes the exit code, never writes the
+    settings file. Prints one ``search:`` line, counts only."""
+    try:
+        _search_pass(args, settings, household, data_dir, stored, now)
+    except Exception as exc:  # noqa: BLE001 - reported by class name
+        print(f"search: error {type(exc).__name__}")
+
+
+def _search_pass(
+    args: argparse.Namespace,
+    settings: Settings,
+    household: Household,
+    data_dir: Path,
+    stored: HouseholdSettings,
+    now: datetime,
+) -> None:
+    adults = [m for m in household.members if m.consent in (Consent.SELF, Consent.AGREED)]
+    store = SightingStore(data_dir, household.id)
+    store.forget({m.id for m in adults})
+    gate = search_gate(settings.search_enabled, stored)
+    if not gate.on:
+        print(f"search: {gate.label}")
+        return
+    people = [m for m in adults if m.addresses]
+    due = [m for m in people if store.due(m.id, now)]
+    if not due:
+        print("search: nothing due")
+        return
+    api_key = settings.tavily_api_key
+    if not api_key and settings.app_vault_uri:
+        api_key = _app_vault(settings.app_vault_uri, os.environ.get("AZURE_CLIENT_ID")).get(
+            SEARCH_KEY_SECRET
+        )
+    if not api_key:
+        print("search: no key")
+        return
+    brokers = load_catalog(args.catalog or settings.catalog_file)
+    client = _search_client(api_key)
+    live = LiveSearchGate(
+        azure=settings.search_enabled,
+        data_dir=data_dir,
+        household_id=household.id,
+        max_age=0.0,
+    )
+    try:
+        threads = Ledger(data_dir, household.id).threads()
+    except LedgerError:
+        threads = []  # no letter times: nothing is marked gone
+    sent: dict[str, dict[str, datetime]] = {}
+    for t in threads:
+        if t.sent_at is not None:
+            mine = sent.setdefault(t.person_id, {})
+            if t.broker_id not in mine or t.sent_at < mine[t.broker_id]:
+                mine[t.broker_id] = t.sent_at
+    totals = {"people": 0, "queries": 0, "new": 0, "seen": 0, "gone": 0, "back": 0, "other": 0}
+    failed = 0
+    for person in due:
+        if not live.on:
+            break
+        if not store.claim(person.id, now):
+            continue
+        hits = []
+        other = 0
+        queries = 0
+        ok = True
+        closed = False
+        for query in queries_for(person, brokers):
+            if not live.on:
+                closed = True
+                break
+            queries += 1
+            try:
+                results = client.search(query)
+            except SearchError:
+                ok = False
+                break
+            for result in results:
+                matched = match_hit(result, person, brokers, now.year)
+                if matched is None:
+                    if _catalog_broker(result.url, brokers) is None:
+                        other += 1
+                elif matched.label is MatchLabel.NOT_ME:
+                    other += 1
+                else:
+                    hits.append(matched)
+        totals["queries"] += queries
+        if closed:
+            break
+        if not ok:
+            failed += 1
+            continue
+        result_counts = store.record_pass(person.id, hits, sent.get(person.id, {}), now)
+        totals["people"] += 1
+        totals["other"] += other
+        for key in ("new", "seen", "gone", "back"):
+            totals[key] += getattr(result_counts, key)
+    line = (
+        f"search: {totals['people']} people · {totals['queries']} queries · "
+        f"new {totals['new']} · seen {totals['seen']} · gone {totals['gone']} · "
+        f"back {totals['back']} · other {totals['other']}"
+    )
+    if failed:
+        line += f" · failed {failed}"
+    print(line)
+
+
+def _sightings(args: argparse.Namespace, settings: Settings) -> int:
+    """Print what the search step has seen: ids, labels, dates and counts. No URL, name
+    or query."""
+    household = _load(args, settings)
+    if household is None:
+        return 2
+    data_dir = args.data_dir or settings.data_dir
+    try:
+        data = SightingStore(data_dir, household.id).load()
+    except SightingsError as exc:
+        print(f"dbr: sightings: {exc}", file=sys.stderr)
+        return 2
+    print(f"household {household.id}")
+    if not data.people and not data.sightings:
+        print("no sightings yet")
+        return 0
+
+    def day(at: datetime | None) -> str:
+        return at.astimezone(UTC).strftime("%Y-%m-%d") if at else "-"
+
+    counts = {"seen": 0, "gone": 0, "back": 0}
+    for person in data.people:
+        print(
+            f"{person.person_id}: last searched {day(person.last_searched_at)} · "
+            f"last attempt {day(person.last_attempt_at)} · passes {person.passes}"
+        )
+        for s in data.sightings:
+            if s.person_id != person.person_id:
+                continue
+            word = sighting_status(s)
+            counts[word] += 1
+            print(
+                f"  {s.broker_id}: {s.label} · {word} · first seen {day(s.first_seen)} · "
+                f"last seen {day(s.last_seen)} · gone since {day(s.gone_since)} · "
+                f"back at {day(s.back_at)}"
+            )
+    print(
+        f"totals: {len(data.sightings)} sightings · seen {counts['seen']} · "
+        f"gone {counts['gone']} · back {counts['back']}"
+    )
+    return 0
 
 
 async def _scheduled_cycle(
@@ -838,6 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_inbox(args, settings))
     if args.command == "web":
         return _web(args, settings)
+    if args.command == "sightings":
+        return _sightings(args, settings)
     if args.command == "letters":
         return asyncio.run(_letters(args, settings))
     if args.command == "scheduled":

@@ -27,6 +27,9 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     last_letters_exit: 0
     letter_intro: ...                # the owner's own words in each letter (dbr.letters)
     letter_closing: ...
+    search_requested: false          # the household's half of listing search (default off)
+    search_requested_at: ...         # when the owner turned it on
+    search_requested_by: owner       # "owner" (local) or a hash of the signed-in id
 
 Kept apart from the household file because it holds no personal data (apart from the
 owner's own letter words, if they write any) and is written by the jobs too, many times
@@ -227,13 +230,22 @@ class HouseholdSettings(BaseModel):
     enabled_brokers: list[Slug] = Field(default_factory=list)
     letter_intro: str | None = None
     letter_closing: str | None = None
+    search_requested: bool = False
+    search_requested_at: AwareDatetime | None = None
+    search_requested_by: RequestedBy | None = None
     # Which lenient fields were not valid in the file and were read as their default
     # (field names and rules only). Not written back.
     _notes: list[str] = PrivateAttr(default_factory=list)
+    # The same for the search fields, kept apart: a bad search field never holds sending.
+    _search_notes: list[str] = PrivateAttr(default_factory=list)
 
     @property
     def notes(self) -> list[str]:
         return list(self._notes)
+
+    @property
+    def search_notes(self) -> list[str]:
+        return list(self._search_notes)
 
     @property
     def wording(self) -> LetterWording:
@@ -355,6 +367,29 @@ _LENIENT: dict[str, TypeAdapter[Any]] = {
 }
 
 
+_SEARCH_LENIENT: dict[str, TypeAdapter[Any]] = {
+    "search_requested": TypeAdapter(bool),
+    "search_requested_at": TypeAdapter(AwareDatetime | None),
+    "search_requested_by": TypeAdapter(RequestedBy | None),
+}
+
+
+def _search_lenient(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """``raw`` with each search field that is not valid removed (read as its default),
+    and a note per removed field (names only). Never touches the sending notes."""
+    kept = dict(raw)
+    notes: list[str] = []
+    for field, adapter in _SEARCH_LENIENT.items():
+        if field not in kept:
+            continue
+        try:
+            adapter.validate_python(kept[field], strict=field == "search_requested")
+        except ValidationError:
+            del kept[field]
+            notes.append(f"{field}: not valid, read as the default")
+    return kept, notes
+
+
 def _lenient(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """``raw`` with each owner choice that is not valid removed (so it reads as its
     default), and a note per removed field. Names the field and the rule only."""
@@ -389,8 +424,10 @@ def _parse(text: str, household_id: str) -> HouseholdSettings:
         if not isinstance(raw, dict):
             raise SettingsError("the settings file must hold a mapping")
         raw, notes = _lenient(raw)
+        raw, search_notes = _search_lenient(raw)
         parsed = HouseholdSettings.model_validate({"household_id": household_id, **raw})
         parsed._notes = notes
+        parsed._search_notes = search_notes
     except SettingsError:
         raise
     except ValidationError as exc:
@@ -420,6 +457,9 @@ def load_settings(data_dir: Path, household_id: str) -> HouseholdSettings:
 
 def dump_settings(settings: HouseholdSettings) -> str:
     data: dict[str, Any] = settings.model_dump(mode="json", exclude_none=True)
+    if not data.get("search_requested"):
+        # Off is the default: the key appears only once the owner turns search on.
+        data.pop("search_requested", None)
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False)
 
 

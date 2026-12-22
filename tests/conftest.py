@@ -67,3 +67,16 @@ def no_microsoft_sign_in(monkeypatch):
         raise AssertionError("a test tried to build a real msal application")
 
     monkeypatch.setattr("dbr.mail.oauth.public_app", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_tavily(monkeypatch):
+    """No test reaches Tavily or sees a search key: the search environment is unset and
+    the search client's one network call raises."""
+    for name in ("DBR_TAVILY_API_KEY", "DBR_SEARCH_ENABLED", "DBR_APP_VAULT_URI"):
+        monkeypatch.delenv(name, raising=False)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test tried to reach Tavily")
+
+    monkeypatch.setattr("dbr.search.tavily.urlopen", refuse)

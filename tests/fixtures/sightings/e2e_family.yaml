@@ -1,0 +1,25 @@
+# A fictional family for the sightings end-to-end test (copied to household.yaml in tmp_path).
+id: pemberly-family
+residence_state: VA
+contact_email: removals@pemberly-family.test
+members:
+  - id: self
+    full_name: Harper Pemberly
+    birth_year: 1980
+    addresses:
+      - {city: Fairhaven, state: VA, street: 14 Larch Avenue}
+    phones: ["555-0142"]
+    emails: [harper@pemberly-family.test]
+    consent: self
+  - id: agreed
+    full_name: Rowan Pemberly
+    birth_year: 1982
+    addresses:
+      - {city: Fairhaven, state: VA}
+    consent: agreed
+  - id: guardian
+    full_name: Sage Pemberly
+    birth_year: 2013
+    addresses:
+      - {city: Fairhaven, state: VA, street: 9 Birch Court}
+    consent: guardian

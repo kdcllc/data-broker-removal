@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from dbr.config import sending_flag
+from dbr.config import search_flag, sending_flag
 from dbr.household_settings import (
     HouseholdSettings,
     SettingsError,
@@ -186,5 +186,83 @@ class LiveGate:
         self._read = (at, gate)
         return gate
 
+    def on(self) -> bool:
+        return self.current().on
+
+
+@dataclass(frozen=True)
+class SearchGate:
+    """The two keys of listing search: the Azure switch (``DBR_SEARCH_ENABLED``) and the
+    household's ``search_requested``. No fingerprint is involved. Kept apart from the
+    send gate: a search key never opens sending, a send key never opens search."""
+
+    azure: bool
+    household: bool
+    # Why the household's key reads off when that is not the owner's own choice, or None.
+    household_problem: str | None = None
+
+    @property
+    def on(self) -> bool:
+        return self.azure and self.household
+
+    @property
+    def label(self) -> str:
+        """Which key holds search, in a few words with no value."""
+        if self.on:
+            return "on"
+        reasons = []
+        if not self.azure:
+            reasons.append("Azure switch off")
+        if self.household_problem is not None:
+            reasons.append(self.household_problem)
+        elif not self.household:
+            reasons.append("household switch off")
+        return f"off ({'; '.join(reasons)})"
+
+
+def search_gate(
+    azure: bool, stored: HouseholdSettings | None, problem: str | None = None
+) -> SearchGate:
+    """The search gate from the Azure switch and the household's settings (None when they
+    could not be read; ``problem`` says why, in a few words with no value)."""
+    if stored is None:
+        return SearchGate(azure, False, problem or "no settings file")
+    return SearchGate(azure, bool(stored.search_requested))
+
+
+class LiveSearchGate:
+    """The search gate read again before each search: the settings file, and the Azure
+    switch in the environment (which can only lower ``azure``). A reading is kept for at
+    most ``max_age`` seconds. ``on`` is a property (this is not a ``Gate``)."""
+
+    def __init__(
+        self,
+        *,
+        azure: bool,
+        data_dir: Path,
+        household_id: str,
+        max_age: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+        environ: Callable[[], str | None] = lambda: os.environ.get("DBR_SEARCH_ENABLED"),
+    ) -> None:
+        self.azure = azure
+        self.data_dir = data_dir
+        self.household_id = household_id
+        self.max_age = max_age
+        self._clock = clock
+        self._environ = environ
+        self._read: tuple[float, SearchGate] | None = None
+
+    def current(self) -> SearchGate:
+        at = self._clock()
+        if self._read is not None and at - self._read[0] < self.max_age:
+            return self._read[1]
+        azure = self.azure and search_flag(self._environ())
+        stored, problem = read_settings(self.data_dir, self.household_id)
+        gate = search_gate(azure, stored, problem)
+        self._read = (at, gate)
+        return gate
+
+    @property
     def on(self) -> bool:
         return self.current().on

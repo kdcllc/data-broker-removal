@@ -12,10 +12,11 @@ module "key_vault" {
   tags                = var.tags
 }
 
-# The job's identity holds no role on the main vault: no job code reads it (the
-# mailbox settings are in the mail vault below), and the main vault holds the web UI's
-# secrets. The vault-wide Secrets User grant it once had (job_reads_secrets) is gone
-# from this file, so the next apply deletes that role assignment.
+# The job's identity holds no role on the main vault except one secret-scoped read,
+# Key Vault Secrets User on dbr-tavily-key (job_reads_search_key below); the main vault
+# holds the web UI's secrets. The vault-wide Secrets User grant it once had
+# (job_reads_secrets) is gone from this file, so the next apply deletes that role
+# assignment.
 
 # The web UI's identity reads only its own three secrets, each granted at the
 # secret's own scope. A role assignment needs its scope to exist, so this is off
@@ -31,6 +32,23 @@ module "web_reads_its_secrets" {
   }
   role_definition_name = "Key Vault Secrets User"
   principal_id         = data.azurerm_user_assigned_identity.web.principal_id
+}
+
+# The cycle job reads the Tavily search key, the main-vault secret dbr-tavily-key, which
+# the owner adds (Terraform creates no secret). Key Vault Secrets User at that one
+# secret's scope (<main vault id>/secrets/dbr-tavily-key), never on the vault. A role
+# assignment needs its scope to exist, so this is off until the owner has added the
+# secret and set the GitHub variable SEARCH_KEY_READY to true; the workflow passes it
+# as search_key_ready. Searching itself stays off (DBR_SEARCH_ENABLED = "false").
+module "job_reads_search_key" {
+  source = "../../modules/role_assignments"
+
+  scopes = {
+    for key, scope in { tavily = "${module.key_vault.id}/secrets/dbr-tavily-key" } :
+    key => scope if var.search_key_ready
+  }
+  role_definition_name = "Key Vault Secrets User"
+  principal_id         = data.azurerm_user_assigned_identity.this.principal_id
 }
 
 # The mail vault holds only the broker mailbox's settings (one JSON secret per side,
