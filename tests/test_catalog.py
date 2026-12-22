@@ -282,7 +282,7 @@ def test_page_on_a_shared_person_host_is_not_a_page(monkeypatch):
 
 
 def test_the_real_farmers_agents_host_is_excluded():
-    assert "agents.farmers.com" in ib.SHARED_PERSONAL_HOSTS
+    assert {"agents.farmers.com"} <= ib.SHARED_PERSONAL_HOSTS
     assert ib.clean_url("https://agents.farmers.com/somebody", "farmers.com") is None
 
 
