@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from dbr.config import DEFAULT_FOLDER, authserv_id, mail_folder
+from dbr.filemode import restrict
 from dbr.mail.oauth import client_id
 from dbr.mail.vault import OutlookMailbox, StoredMailbox
 from dbr.web.family import plain_address
@@ -299,7 +300,7 @@ def write_pending(data_dir: Path, key: str, pending: PendingSignin) -> None:
             fh.write(pending.to_json())
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
+        restrict(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
