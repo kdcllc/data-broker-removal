@@ -1,13 +1,14 @@
 """One removal cycle as a Microsoft Agent Framework graph workflow.
 
-scout -> match -> request -> outbox, checkpointed after each step so a Container Apps
-job can stop and the next run can resume. Every step writes the evidence log. No step
-waits for a person: the only gate is the send gate in the outbox, which stays off until
-the owner turns it on.
+scout -> match -> request -> outbox, checkpointed after each step. Nothing resumes a
+cycle from its checkpoints: a cycle that stops is not picked up again, and the next run
+starts a fresh cycle (the request ledger, not the checkpoints, keeps a letter from going
+twice). Every step writes the evidence log. No step waits for a person: the only gate is
+the send gate in the outbox, which stays off until the owner turns it on.
 
 Checkpoints hold the household's personal data (they carry the cycle's messages), so they
-live only in the data directory (an encrypted volume on Azure) and are cleared once a
-cycle finishes.
+live only in the data directory (an encrypted volume on Azure) and are cleared when a
+cycle ends, finished or failed, and again before the next cycle starts (``dbr run``).
 """
 
 from __future__ import annotations

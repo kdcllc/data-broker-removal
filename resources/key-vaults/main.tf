@@ -12,15 +12,10 @@ module "key_vault" {
   tags                = var.tags
 }
 
-# The job reads secrets in the main vault with its identity. (The mailbox settings
-# are in the mail vault below.)
-module "job_reads_secrets" {
-  source = "../../modules/role_assignment"
-
-  scope                = module.key_vault.id
-  role_definition_name = "Key Vault Secrets User"
-  principal_id         = data.azurerm_user_assigned_identity.this.principal_id
-}
+# The job's identity holds no role on the main vault: no job code reads it (the
+# mailbox settings are in the mail vault below), and the main vault holds the web UI's
+# secrets. The vault-wide Secrets User grant it once had (job_reads_secrets) is gone
+# from this file, so the next apply deletes that role assignment.
 
 # The web UI's identity reads only its own three secrets, each granted at the
 # secret's own scope. A role assignment needs its scope to exist, so this is off

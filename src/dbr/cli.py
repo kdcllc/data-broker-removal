@@ -438,6 +438,10 @@ async def _run_locked(args: argparse.Namespace, settings: Settings, household: H
         if searcher is None:
             return 2
         checkpoints = data_dir / "checkpoints" / household.id
+        # Checkpoints hold the household's personal data and nothing resumes from them:
+        # any left by a killed run go now, and this cycle's go in the finally below,
+        # whether the cycle finished or failed.
+        clear_checkpoints(checkpoints)
         outbox = Outbox(
             # Both keys (the Azure switch and the household's own, for these
             # letters), read again before each send.
@@ -469,7 +473,12 @@ async def _run_locked(args: argparse.Namespace, settings: Settings, household: H
             report = await run_cycle(workflow, request)
         except LedgerError as exc:
             return _ledger_error(exc, may_have_sent=True)
-    clear_checkpoints(checkpoints)
+        finally:
+            # A failed clear must not replace the cycle's own error (or its result).
+            try:
+                clear_checkpoints(checkpoints)
+            except OSError as exc:
+                print(f"dbr: could not clear checkpoints ({type(exc).__name__})", file=sys.stderr)
     print("\n".join(report.summary_lines()))
     if report.waiting:
         print(f"letters waiting for a later day: {report.waiting}")

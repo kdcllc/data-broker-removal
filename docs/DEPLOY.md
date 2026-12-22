@@ -24,7 +24,7 @@ every other stack reads it with a `data` block. Terraform's state keeps its own 
 | --- | --- |
 | `identity` | The group `rg-dbr-prod`, `id-kdcllc-dbr-prod`, the job's managed identity, and `id-kdcllc-dbr-web-prod`, the web UI's |
 | `observability` | `log-kdcllc-dbr-prod`, Log Analytics with a 0.5 GB daily cap |
-| `key-vaults` | `kv-kdcllc-dbr-app-prod`, RBAC-only, purge protection; job can read secrets; the web UI can read only its own three, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
+| `key-vaults` | `kv-kdcllc-dbr-app-prod`, RBAC-only, purge protection; the job's identity has no role on it (no job code reads it); the web UI can read only its own three secrets, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
 | `container-registry` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
 | `storage` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
 | `openai` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
@@ -109,7 +109,12 @@ a backend, `validate`). The Container Apps plan reads the
 data share's storage account key, so a plan on a pull request would hand that key to
 branch code.
 Plans are never uploaded as artifacts either, because a plan file can hold secret
-values; the plan is printed in the run's log only.
+values. The run's log is public too, so it shows only the plan's summary line, each
+changing resource's address with its actions (create, update, delete), the apply's
+summary line and the output names: never the plan's attribute values or `terraform
+output` values (identity client and principal ids, subscription paths). On an error it
+shows only the `Error:` headings, with ids masked; to see the whole plan, run
+`terraform plan` locally with the same `-var-file`.
 
 Run each workflow with `terraform_action: apply`, in this order. A stack's plan fails
 until the stacks it reads from exist, which is expected.
@@ -163,7 +168,9 @@ with. Changing it does nothing to an app or job that already exists.
 To roll back to an earlier commit, open that commit's **Image** run in the Actions tab
 and choose **Re-run all jobs**. A re-run, like a run you start by hand, always moves
 the apps, even to an older commit. Approve it in `prod` as usual. Each run's log lists
-a "Moved ..." line for each app or job it moved.
+a "Moved ..." line for each app or job it moved. A failed lookup or move shows only
+Azure's error code (for example `(AuthorizationFailed)`), never its message, which can
+name ids, and stops the run.
 
 **Before rolling back to an image older than the two-key send gate** (the commit that
 added the household's switch on the Sending page), make sure the Azure switch
@@ -243,6 +250,10 @@ does not work yet, it says to try again in a minute.
 
 The web UI's identity has Key Vault Secrets Officer on this vault only, so it can save
 them (and recover a deleted one) without any right on the main vault. The jobs'
+identity has no role on the main vault: no job code reads it, and it holds the web UI's
+secrets. Its old vault-wide Secrets User grant there is deleted by the next
+`key-vaults` apply, and the next `container-apps` apply stops passing the jobs the
+unused `DBR_KEY_VAULT_URI`; either order works. The jobs'
 identity has Key Vault Secrets User on this vault, and Key Vault Secrets Officer on the
 one secret `dbr-mail-oauth` (scoped to that secret, not the vault), once you have set
 `MAIL_OAUTH_READY` to `true`: Microsoft may hand a job a new refresh token each time it

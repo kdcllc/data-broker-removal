@@ -226,6 +226,8 @@ jobs:
           ALERT_EMAIL_VALUE: ${{ inputs.alert_email && secrets.ALERT_EMAIL || '' }}
           ALERT_EMAIL_WANTED: ${{ inputs.alert_email }}
         run: |
+          # A failing command anywhere in a pipe fails it (bash -e alone checks the last).
+          set -o pipefail
           echo "📋 Creating Terraform plan..."
 
           if [ "${ALERT_EMAIL_WANTED}" = "true" ]; then
@@ -256,46 +258,112 @@ jobs:
           done
           set +f
 
+          # The plan's own output goes to a file on the runner, never to the log: the
+          # logs of this public repository are public, and a plan prints identity client
+          # and principal ids, subscription paths and other values. Only the summary
+          # line is shown, or the error headings, with anything shaped like an id masked.
           set +e
           if [ "${{ inputs.terraform_action }}" = "destroy" ]; then
-            terraform plan -destroy -detailed-exitcode -var-file="${{ inputs.tfvars_file }}" -out=tfplan
+            terraform plan -no-color -destroy -detailed-exitcode -var-file="${{ inputs.tfvars_file }}" -out=tfplan >plan.log 2>&1
           else
-            terraform plan -detailed-exitcode -var-file="${{ inputs.tfvars_file }}" -out=tfplan
+            terraform plan -no-color -detailed-exitcode -var-file="${{ inputs.tfvars_file }}" -out=tfplan >plan.log 2>&1
           fi
           code=$?
           set -e
+          mask_ids() {
+            sed -E \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g' \
+              -e 's#/subscriptions/[^ "]*#/subscriptions/<masked>#g'
+          }
 
           echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
           case "${code}" in
+            0|2)
+              grep -E '^(Plan: |No changes\.|Changes to Outputs:)' plan.log | mask_ids || true
+              rm -f plan.log
+              ;;
+          esac
+          case "${code}" in
             0) echo "has_changes=false" >> "$GITHUB_OUTPUT"; echo "✅ Plan created — no changes" ;;
             2) echo "has_changes=true"  >> "$GITHUB_OUTPUT"; echo "✅ Plan created — changes pending" ;;
-            *) echo "::error::terraform plan failed"; exit 1 ;;
+            *)
+              grep -E '^(│ )?Error: ' plan.log | mask_ids || true
+              rm -f plan.log
+              echo "::error::terraform plan failed (full output kept out of this public log; run the plan locally to see it)"
+              exit 1
+              ;;
           esac
 
+      # Resource addresses and actions only, never `terraform show` of the whole plan:
+      # its attribute values (identity client and principal ids, subscription paths)
+      # would land in this public log.
       - name: Terraform Show Plan
         run: |
-          echo "📊 Displaying Terraform plan..."
-          terraform show -no-color tfplan
+          echo "📊 Planned changes (address and actions only):"
+          terraform show -json tfplan >plan.json
+          jq -r '.resource_changes[]? | select(.change.actions != ["no-op"])
+            | "  \(.change.actions | join("+"))  \(.address)"' plan.json
+          jq -r '.output_changes // {} | to_entries[]
+            | select(.value.actions != ["no-op"])
+            | "  \(.value.actions | join("+"))  output.\(.key)"' plan.json
+          rm -f plan.json
 
-      # Applies the plan file created above — never a fresh plan, so what was shown
-      # in the log is what runs. A destroy plan applied is the teardown.
+      # Applies the plan file created above — never a fresh plan, so what was planned
+      # is what runs. A destroy plan applied is the teardown. Apply prints each
+      # resource's id as it finishes, so its output goes to a file and only the
+      # summary line (or the masked error headings) reaches the log; it still fails
+      # the job on any error.
       - name: Terraform Apply
         if: inputs.terraform_action == 'apply' && steps.plan.outputs.has_changes == 'true'
         run: |
+          set -o pipefail
           echo "🚀 Applying Terraform changes..."
-          terraform apply -auto-approve tfplan
+          rc=0
+          terraform apply -no-color -auto-approve tfplan >apply.log 2>&1 || rc=$?
+          mask_ids() {
+            sed -E \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g' \
+              -e 's#/subscriptions/[^ "]*#/subscriptions/<masked>#g'
+          }
+          if [ "${rc}" != 0 ]; then
+            grep -E '^(│ )?Error: ' apply.log | mask_ids || true
+            rm -f apply.log
+            echo "::error::terraform apply failed (full output kept out of this public log)"
+            exit 1
+          fi
+          grep -E '^Apply complete!' apply.log | mask_ids || true
+          rm -f apply.log
 
       - name: Terraform Destroy
         if: inputs.terraform_action == 'destroy' && steps.plan.outputs.has_changes == 'true'
         run: |
+          set -o pipefail
           echo "🗑️ Destroying Terraform resources from the confirmed destroy plan..."
-          terraform apply -auto-approve tfplan
+          rc=0
+          terraform apply -no-color -auto-approve tfplan >apply.log 2>&1 || rc=$?
+          mask_ids() {
+            sed -E \
+              -e 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g' \
+              -e 's#/subscriptions/[^ "]*#/subscriptions/<masked>#g'
+          }
+          if [ "${rc}" != 0 ]; then
+            grep -E '^(│ )?Error: ' apply.log | mask_ids || true
+            rm -f apply.log
+            echo "::error::terraform destroy failed (full output kept out of this public log)"
+            exit 1
+          fi
+          grep -E '^(Apply|Destroy) complete!' apply.log | mask_ids || true
+          rm -f apply.log
 
+      # Output names only: the values (identity client ids, vault addresses) stay in
+      # the encrypted state, out of this public log.
       - name: Terraform Output
         if: inputs.terraform_action == 'apply'
         run: |
-          echo "📤 Displaying Terraform outputs..."
-          terraform output
+          # Without pipefail a failing `terraform output` would pass: jq reads nothing.
+          set -o pipefail
+          echo "📤 Terraform outputs (names only; values are not printed):"
+          terraform output -json | jq -r 'keys[] | "  " + .'
 
       # Plans are never uploaded: the repository is public and a plan can hold secret values.
 

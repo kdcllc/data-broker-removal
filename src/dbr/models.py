@@ -386,6 +386,10 @@ class InboxResult(_Record):
     rechecked: bool = False  # looked at again (unknown, or a link held for the gate)
     detail: ReplyDetail | None = None
     verified: bool = False
+    # A confirmation mail with no ref in its subject, tied to the household's one open
+    # recent request to that broker (dbr.agents.inbox): that request's ref. Recorded
+    # only; it is never given to the ledger as the mail's ref.
+    matched_ref: str | None = None
 
 
 def inbox_counts(results: list[InboxResult]) -> tuple[dict[str, int], dict[str, int]]:

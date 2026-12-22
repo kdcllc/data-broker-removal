@@ -107,6 +107,31 @@ jobs:
             return 2
           }
 
+          # Moves the app or job to IMAGE and returns 0, printing nothing. On any error
+          # it returns 1 and prints only the error code, like current_image: az's
+          # message can name subscription, identity and object ids, and this public
+          # repository's logs are public.
+          update_image() {
+            local kind="$1" name="$2" group="$3" err code rc=0
+            err="$(mktemp)"
+            if [ "${kind}" = app ]; then
+              az containerapp update --name "${name}" --resource-group "${group}" \
+                --image "${IMAGE}" --query properties.latestRevisionName -o tsv \
+                >/dev/null 2>"${err}" || rc=$?
+            else
+              az containerapp job update --name "${name}" --resource-group "${group}" \
+                --image "${IMAGE}" --query name -o tsv >/dev/null 2>"${err}" || rc=$?
+            fi
+            if [ "${rc}" = 0 ]; then
+              rm -f "${err}"
+              return 0
+            fi
+            code="$(grep -oE '\([A-Za-z]+\)' "${err}" | head -n 1 || true)"
+            rm -f "${err}"
+            printf '%s' "${code:-(no error code)}"
+            return 1
+          }
+
           # True when the app or job already runs a commit that is newer than this
           # one on main, and this is a first push run.
           runs_newer() {
@@ -136,13 +161,11 @@ jobs:
               echo "::notice::${name} already runs a newer commit, ${running##*:}; left as it is"
               return 0
             fi
-            if [ "${kind}" = app ]; then
-              az containerapp update --name "${name}" --resource-group "${group}" \
-                --image "${IMAGE}" --query properties.latestRevisionName -o tsv
-            else
-              az containerapp job update --name "${name}" --resource-group "${group}" \
-                --image "${IMAGE}" --query name -o tsv
-            fi
+            local result
+            result="$(update_image "${kind}" "${name}" "${group}")" || {
+              echo "::error::Updating ${name} failed ${result}; the run stops here."
+              exit 1
+            }
             echo "Moved ${name} to ${GITHUB_SHA}"
           }
 

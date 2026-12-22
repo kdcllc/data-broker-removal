@@ -1,10 +1,13 @@
 """Match agent: decides whether a listing is really this family member.
 
 Paid services get this wrong about 30% of the time, so it is the step that needs
-judgment. Clear cases are settled by rules. The grey zone goes to a Microsoft Agent
-Framework agent on a small Azure OpenAI model; with no model configured the grey zone is
-left for the next cycle ("recheck"), never filed on a guess. No person is asked: the
-workflow has no manual steps.
+judgment. Clear cases are settled by rules. The rules file a listing only when its score
+reaches ``FILE_AT`` and it shares at least one strong identifier with the person (a
+phone, an email or a relative, ``strong_identifier``): name, state, city and age alone
+are common to many people, so such a listing joins the grey zone. The grey zone goes to
+a Microsoft Agent Framework agent on a small Azure OpenAI model; with no model configured
+the grey zone is left for the next cycle ("recheck"), never filed on a guess. No person
+is asked: the workflow has no manual steps.
 """
 
 from __future__ import annotations
@@ -99,6 +102,17 @@ def rule_score(
     return max(0.0, min(1.0, score)), reasons
 
 
+def strong_identifier(person: PersonProfile, listing: Listing) -> bool:
+    """The listing shares a phone, an email or a relative with the person."""
+    phones = {_digits(p) for p in person.phones} - {""}
+    if phones & {_digits(p) for p in listing.phones}:
+        return True
+    if {e.lower() for e in person.emails} & {e.lower() for e in listing.emails}:
+        return True
+    relatives = {_norm(r) for r in person.relatives} - {""}
+    return bool(relatives & {_norm(r) for r in listing.relatives})
+
+
 def _model_payload(person: PersonProfile, listing: Listing) -> str:
     """Only what the decision needs. Phones and emails are compared by rules, not sent."""
     facts: dict[str, Any] = {
@@ -126,7 +140,8 @@ class MatchAgent:
     async def decide(self, person: PersonProfile, listing: Listing) -> MatchResult:
         score, reasons = rule_score(person, listing)
         base = {"household_id": listing.household_id, "person_id": person.id, "listing": listing}
-        if score >= FILE_AT:
+        strong = strong_identifier(person, listing)
+        if score >= FILE_AT and strong:
             return MatchResult(
                 **base, score=score, decision=Decision.FILE, decided_by="rules", reasons=reasons
             )
@@ -134,6 +149,8 @@ class MatchAgent:
             return MatchResult(
                 **base, score=score, decision=Decision.SKIP, decided_by="rules", reasons=reasons
             )
+        if score >= FILE_AT:  # a high score from name, places and age alone: not enough
+            reasons = [*reasons, "no phone, email or relative matches"]
         if self.agent is None:
             return MatchResult(
                 **base,

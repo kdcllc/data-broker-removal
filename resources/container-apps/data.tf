@@ -12,11 +12,6 @@ data "azurerm_log_analytics_workspace" "this" {
   resource_group_name = data.azurerm_resource_group.this.name
 }
 
-data "azurerm_key_vault" "this" {
-  name                = "kv-${var.organization_name}-${var.resource}-app-${var.environment}"
-  resource_group_name = data.azurerm_resource_group.this.name
-}
-
 # The mail vault: its address only, passed to the jobs as DBR_MAIL_VAULT_URI.
 data "azurerm_key_vault" "mail" {
   name                = "kv-${var.organization_name}-${var.resource}-mail-${var.environment}"

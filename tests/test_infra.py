@@ -269,20 +269,20 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
         r"for name in var\.web_secret_names :.*\n\s*if var\.web_secrets_ready", secrets
     )
     assert "for_each" in (ROOT / "modules" / "role_assignments" / "main.tf").read_text()
-    # The web identity gets no role on the main vault as a whole; the job's stays as it
-    # was. Both get one role on the mail vault (see the mail vault test).
-    roles = re.findall(r'module "(\w+)"', vault)
+    # Neither identity holds a role on the main vault as a whole: the web identity only
+    # its own three secrets, the job's none at all (no job code reads the main vault, and
+    # it holds the web UI's secrets). Both get one role on the mail vault (see the mail
+    # vault test).
+    roles = re.findall(r'module "(\w+)"', _code(ROOT / "resources" / "key-vaults" / "main.tf"))
     assert roles == [
         "key_vault",
-        "job_reads_secrets",
         "web_reads_its_secrets",
         "mail_key_vault",
         "web_writes_mail_secrets",
         "job_reads_mail_secrets",
         "job_writes_mail_oauth",
     ]
-    for name in ("job_reads_secrets", "web_reads_its_secrets"):
-        assert "mail" not in _block(vault, f'module "{name}"')
+    assert "mail" not in _block(vault, 'module "web_reads_its_secrets"')
     # Both stacks name the same three secrets.
     for stack in ("key-vaults", "web"):
         text = (ROOT / "resources" / stack / "variables.tf").read_text()
@@ -446,6 +446,8 @@ def test_both_jobs_always_exist_and_read_the_mail_vault_at_run_time():
         assert "data.azurerm_user_assigned_identity.this.id" in job
     env = _block(main, "job_env = {")
     assert re.search(r"DBR_MAIL_VAULT_URI\s*=\s*data\.azurerm_key_vault\.mail\.vault_uri", env)
+    # No job code reads the main vault, so the jobs get no address for it.
+    assert "DBR_KEY_VAULT_URI" not in env
     assert "AZURE_CLIENT_ID" in env
     moved = _block(main, "moved {")
     assert "from = module.inbox_job[0]" in moved and "to   = module.inbox_job" in moved
@@ -477,7 +479,6 @@ def test_the_mail_vault_is_rbac_only_with_purge_protection_and_two_roles():
     assert '"Key Vault Secrets User"' in job
     assert re.search(r"scope\s*=\s*module\.mail_key_vault\.id\b", job)
     assert "data.azurerm_user_assigned_identity.this.principal_id" in job
-    assert '"Key Vault Secrets User"' in _block(vault, 'module "job_reads_secrets"')
     assert "moved" not in _code(ROOT / "resources" / "key-vaults" / "main.tf")
     # It writes back a refreshed Outlook.com refresh token (dbr.mail.oauth) with Secrets
     # Officer on the one secret dbr-mail-oauth, never the vault, and only once the
@@ -608,6 +609,12 @@ case "$*" in
       *) echo "WARNING: an az warning on stderr" >&2; echo "$state"; exit 0 ;;
     esac ;;
   *" update "*)
+    if [ -f "$FAKE_AZ_STATE/$name.update-denied" ]; then
+      echo "ERROR: (AuthorizationFailed) The client 'c0ffee' with object id" \
+        "'11111111-2222-3333-4444-555555555555' has no access over scope" \
+        "'/subscriptions/0000-sub/resourceGroups/rg'." >&2
+      exit 1
+    fi
     echo "$name $image" >>"$FAKE_AZ_STATE/updates"
     echo "$image" >"$FAKE_AZ_STATE/$name"
     echo "rev-1"; exit 0 ;;
@@ -701,6 +708,19 @@ def test_roll_fails_on_any_other_lookup_error_and_logs_only_the_code(roller, fai
     assert "::error::Looking up caj-kdcllc-dbr-inbox-prod failed (" in proc.stdout
     out = proc.stdout + proc.stderr
     assert "0000-sub" not in out and "c0ffee" not in out
+
+
+def test_roll_fails_on_an_update_error_and_logs_only_the_code(roller, tmp_path):
+    (tmp_path / "state" / f"{ROLL_INBOX}.update-denied").write_text("")
+    proc, moved = roller(
+        "new", {ROLL_JOB: REG + "latest", ROLL_INBOX: REG + "latest", ROLL_WEB: REG + "latest"}
+    )
+    assert proc.returncode != 0
+    assert moved == [ROLL_JOB]  # stopped at the failed update, before the web app
+    assert f"::error::Updating {ROLL_INBOX} failed (AuthorizationFailed)" in proc.stdout
+    out = proc.stdout + proc.stderr
+    for leak in ("0000-sub", "c0ffee", "11111111-2222", "/subscriptions/"):
+        assert leak not in out, leak
 
 
 def test_a_first_push_run_never_moves_an_app_back_to_an_older_commit(roller):
@@ -837,8 +857,9 @@ def test_the_app_vault_has_one_name_in_terraform_and_in_the_sign_in_script():
     main = _block(vault, 'module "key_vault"')
     assert re.search(r'name_segment\s*=\s*"app"', main)
     pattern = r"kv-\$\{(?:var\.)?(\w+)\}-\$\{(?:var\.)?(\w+)\}-app-\$\{(?:var\.)?(\w+)\}"
+    # The container-apps stack no longer reads the main vault (the jobs need nothing
+    # from it); the web stack and the sign-in script still name it.
     for path in (
-        ROOT / "resources" / "container-apps" / "data.tf",
         WEB / "data.tf",
         ROOT / "scripts" / "setup-web-auth.sh",
     ):
@@ -979,3 +1000,206 @@ def test_deploy_docs_cover_the_outlook_grant_disconnect_and_pending_file():
     decision = (ROOT / "resources" / "key-vaults" / "stack-decision.md").read_text()
     assert "`<mail vault id>/secrets/dbr-mail-oauth`" in decision
     assert "`MAIL_OAUTH_READY`" in decision
+
+
+def test_job_identity_has_no_role_on_the_main_vault():
+    """The main vault holds the web UI's secrets and no job code reads it: the job's
+    identity gets no role scoped to it, and no job is told its address."""
+    vault = _code(ROOT / "resources" / "key-vaults" / "main.tf")
+    for header in re.findall(r'module "\w+"', vault):
+        body = _block(vault, header)
+        if "data.azurerm_user_assigned_identity.this." in body:
+            assert "module.key_vault.id" not in body, header
+    assert "job_reads_secrets" not in vault
+    src = "\n".join(p.read_text() for p in (ROOT / "src").rglob("*.py"))
+    assert "DBR_KEY_VAULT_URI" not in src
+    apps = _tf(CONTAINER_APPS)
+    assert "DBR_KEY_VAULT_URI" not in apps
+    assert "-app-${var.environment}" not in apps  # no data block for the main vault
+
+
+# --- the Terraform runner keeps ids out of the public Actions log -------------------
+
+ID = "11111111-2222-3333-4444-555555555555"
+FAKE_TERRAFORM = r"""#!/usr/bin/env bash
+# Stands in for terraform. $FAKE_TF_MODE: ok, changes or fail.
+set -u
+ID="11111111-2222-3333-4444-555555555555"
+case "$1" in
+  plan)
+    echo "  + principal_id = \"$ID\""
+    echo "  + scope        = \"/subscriptions/0000-sub/resourceGroups/rg\""
+    case "$FAKE_TF_MODE" in
+      ok) echo "No changes. Your infrastructure matches the configuration."; exit 0 ;;
+      changes) echo "Plan: 1 to add, 0 to change, 1 to destroy."; exit 2 ;;
+      *) echo "│ Error: authorization failed for client $ID"; exit 1 ;;
+    esac ;;
+  apply)
+    echo "module.x.azurerm_role_assignment.this: Creation complete after 2s" \
+      "[id=/subscriptions/0000-sub/x/$ID]"
+    case "$FAKE_TF_MODE" in
+      fail) echo "│ Error: deleting role assignment $ID failed"; exit 1 ;;
+      *) echo "Apply complete! Resources: 1 added, 0 changed, 1 destroyed."; exit 0 ;;
+    esac ;;
+  show)
+    cat <<JSON
+{"resource_changes": [
+  {"address": "module.web_reads_its_secrets.azurerm_role_assignment.this[\"dbr-web-secret\"]",
+   "change": {"actions": ["create"], "after": {"principal_id": "$ID"}}},
+  {"address": "module.job_reads_secrets.azurerm_role_assignment.this",
+   "change": {"actions": ["delete"], "before": {"principal_id": "$ID"}}},
+  {"address": "module.key_vault.azurerm_key_vault.this",
+   "change": {"actions": ["no-op"], "before": {"tenant_id": "$ID"}}}
+ ],
+ "output_changes": {"client_id": {"actions": ["update"], "after": "$ID"}}}
+JSON
+    exit 0 ;;
+  output)
+    case "$FAKE_TF_MODE" in
+      fail) echo "│ Error: state could not be read" >&2; exit 1 ;;
+    esac
+    echo "{\"client_id\": {\"value\": \"$ID\", \"sensitive\": false}}"; exit 0 ;;
+esac
+echo "unexpected terraform call: $*" >&2
+exit 99
+"""
+
+
+def _tf_step(name: str) -> str:
+    flow = yaml.safe_load((WORKFLOWS / "tf-deploy-base.yaml").read_text())
+    step = next(s for s in flow["jobs"]["terraform"]["steps"] if s.get("name") == name)
+    return (
+        step["run"]
+        .replace("${{ inputs.terraform_action }}", "apply")
+        .replace("${{ inputs.tfvars_file }}", "envs/prod.tfvars")
+        .replace("${{ inputs.environment }}", "prod")
+    )
+
+
+@pytest.fixture
+def tf_step(tmp_path):
+    """Runs one step of the Terraform runner under `bash -e`, as Actions does, with a
+    fake terraform; returns the process and what it wrote to GITHUB_OUTPUT."""
+    import os
+    import shutil
+    import subprocess
+
+    if shutil.which("bash") is None or shutil.which("jq") is None:
+        pytest.skip("needs bash and jq")
+    bin_, work = tmp_path / "bin", tmp_path / "work"
+    bin_.mkdir()
+    work.mkdir()
+    (bin_ / "terraform").write_text(FAKE_TERRAFORM)
+    (bin_ / "terraform").chmod(0o755)
+    out = tmp_path / "github_output"
+
+    def run(name: str, mode: str = "changes"):
+        out.write_text("")
+        env = {
+            **os.environ,
+            "PATH": f"{bin_}:{os.environ['PATH']}",
+            "FAKE_TF_MODE": mode,
+            "GITHUB_OUTPUT": str(out),
+            "ENVIRONMENT_TF_VARS": "",
+            "GITHUB_VARS_JSON": "{}",
+            "ALERT_EMAIL_VALUE": "",
+            "ALERT_EMAIL_WANTED": "false",
+        }
+        proc = subprocess.run(
+            ["bash", "-e", "-c", _tf_step(name)], cwd=work, env=env, capture_output=True, text=True
+        )
+        left = sorted(p.name for p in work.iterdir() if p.suffix in (".log", ".json"))
+        return proc, out.read_text(), left
+
+    return run
+
+
+def _no_ids(proc) -> None:
+    text = proc.stdout + proc.stderr
+    assert ID not in text and "0000-sub" not in text and "/subscriptions/" not in text
+
+
+@pytest.mark.parametrize(
+    ("mode", "summary", "has_changes"),
+    [
+        ("changes", "Plan: 1 to add, 0 to change, 1 to destroy.", "true"),
+        ("ok", "No changes.", "false"),
+    ],
+)
+def test_plan_logs_only_its_summary_line(tf_step, mode, summary, has_changes):
+    proc, outputs, left = tf_step("Terraform Plan", mode)
+    assert proc.returncode == 0, proc.stderr
+    assert summary in proc.stdout
+    assert f"has_changes={has_changes}" in outputs
+    assert left == []  # the full plan output is not kept on the runner either
+    _no_ids(proc)
+
+
+def test_a_failed_plan_fails_the_job_and_masks_ids(tf_step):
+    proc, outputs, _ = tf_step("Terraform Plan", "fail")
+    assert proc.returncode != 0
+    assert "exit_code=1" in outputs
+    assert "Error: authorization failed for client <id>" in proc.stdout
+    _no_ids(proc)
+
+
+def test_show_plan_lists_addresses_and_actions_only(tf_step):
+    proc, _, left = tf_step("Terraform Show Plan")
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert (
+        '  create  module.web_reads_its_secrets.azurerm_role_assignment.this["dbr-web-secret"]'
+        in lines
+    )
+    assert "  delete  module.job_reads_secrets.azurerm_role_assignment.this" in lines
+    assert "  update  output.client_id" in lines
+    assert "module.key_vault" not in proc.stdout  # no-op left out
+    assert left == []
+    _no_ids(proc)
+
+
+@pytest.mark.parametrize("step", ["Terraform Apply", "Terraform Destroy"])
+def test_apply_logs_only_its_summary_and_fails_on_errors(tf_step, step):
+    proc, _, left = tf_step(step, "changes")
+    assert proc.returncode == 0, proc.stderr
+    assert "Apply complete! Resources: 1 added, 0 changed, 1 destroyed." in proc.stdout
+    assert "Creation complete" not in proc.stdout and left == []
+    _no_ids(proc)
+    proc, _, left = tf_step(step, "fail")
+    assert proc.returncode != 0
+    assert "Error: deleting role assignment <id> failed" in proc.stdout and left == []
+    _no_ids(proc)
+
+
+def test_terraform_output_prints_names_not_values(tf_step):
+    proc, _, _ = tf_step("Terraform Output")
+    assert proc.returncode == 0, proc.stderr
+    assert "  client_id" in proc.stdout.splitlines()
+    _no_ids(proc)
+
+
+def test_a_failing_terraform_output_fails_the_step(tf_step):
+    """``terraform output -json | jq``: without pipefail jq's success would hide it."""
+    proc, _, _ = tf_step("Terraform Output", "fail")
+    assert proc.returncode != 0
+    _no_ids(proc)
+
+
+def test_every_piped_terraform_step_sets_pipefail():
+    flow = yaml.safe_load((WORKFLOWS / "tf-deploy-base.yaml").read_text())
+    names = ["Terraform Plan", "Terraform Apply", "Terraform Destroy", "Terraform Output"]
+    for step in flow["jobs"]["terraform"]["steps"]:
+        if step.get("name") not in names:
+            continue
+        code = "\n".join(ln for ln in step["run"].splitlines() if not ln.strip().startswith("#"))
+        assert re.search(r"[^|]\|[^|]", code), step["name"]  # it pipes
+        assert re.search(r"(?m)^\s*set -o pipefail\s*$", code), step["name"]
+
+
+def test_the_runner_never_prints_a_whole_plan_or_raw_outputs():
+    text = _code(WORKFLOWS / "tf-deploy-base.yaml")
+    assert "terraform show -no-color tfplan" not in text
+    assert not re.search(r"terraform show(?! -json tfplan >plan\.json)", text)
+    assert not re.search(r"(?m)^\s*terraform output\s*$", text)
+    for line in re.findall(r"(?m)^\s*terraform (?:plan|apply) .*$", text):
+        assert ">plan.log 2>&1" in line or ">apply.log 2>&1" in line, line

@@ -639,3 +639,57 @@ def test_a_ledger_error_in_the_letters_pass_does_not_say_nothing_was_sent(
     code = main([*LETTERS, "--data-dir", str(tmp_path)])
     err = capsys.readouterr().err
     assert code == 2 and "nothing was sent" not in err and "may have been sent" in err
+
+
+def test_cli_clears_checkpoints_when_a_cycle_fails(tmp_path, monkeypatch):
+    """A failed cycle leaves no personal data behind in checkpoint files, and checkpoints a
+    killed run left are cleared before the next cycle starts."""
+    import dbr.cli
+
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("DBR_SENDING_ENABLED", raising=False)
+    checkpoints = tmp_path / "checkpoints" / "example-family"
+    checkpoints.mkdir(parents=True)
+    (checkpoints / "left-by-a-killed-run.json").write_text("{}")
+    seen: list[list[str]] = []
+
+    async def failing_cycle(workflow, request):
+        seen.append(sorted(p.name for p in checkpoints.glob("*.json")))
+        (checkpoints / "mid-cycle.json").write_text("{}")
+        raise RuntimeError("cycle failed")
+
+    monkeypatch.setattr(dbr.cli, "run_cycle", failing_cycle)
+    args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    with pytest.raises(RuntimeError):
+        main(args)
+    assert seen == [[]]  # the stale checkpoint was gone before the cycle began
+    assert not list((tmp_path / "checkpoints").rglob("*.json"))
+
+
+def test_a_failed_checkpoint_clear_does_not_hide_the_cycle_error(tmp_path, monkeypatch, capsys):
+    """The cycle's own error comes out, not the clear's; the clear's error is named by its
+    class only."""
+    import dbr.cli
+
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("DBR_SENDING_ENABLED", raising=False)
+    calls = []
+
+    def clear(path):
+        calls.append(path)
+        if len(calls) > 1:  # the first clear (stale files) works; the one in finally fails
+            raise PermissionError("secret-path-detail")
+        return 0
+
+    async def failing_cycle(workflow, request):
+        raise RuntimeError("cycle failed")
+
+    monkeypatch.setattr(dbr.cli, "clear_checkpoints", clear)
+    monkeypatch.setattr(dbr.cli, "run_cycle", failing_cycle)
+    args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
+    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    with pytest.raises(RuntimeError, match="cycle failed"):
+        main(args)
+    err = capsys.readouterr().err
+    assert len(calls) == 2 and "PermissionError" in err and "secret-path-detail" not in err

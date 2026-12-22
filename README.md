@@ -22,8 +22,10 @@ scout ──▶ match ──▶ request ──▶ outbox
   is recorded as blocked and left alone. Real broker search flows are not captured yet,
   so on live brokers it records "no flow" for now.
 - **Match** decides whether a listing is really that person. Clear cases are settled by
-  rules; the grey zone goes to an MAF agent on a small Azure OpenAI model. With no model,
-  unsure listings are checked again next cycle, never filed on a guess.
+  rules; the grey zone goes to an MAF agent on a small Azure OpenAI model. The rules file
+  a listing only when it also shares a phone, an email or a relative with the person:
+  name, state, city and age alone go to the grey zone. With no model, unsure listings
+  are checked again next cycle, never filed on a guess.
 - **Request** writes the removal request from fixed templates. It cites a privacy law only
   where the person actually lives under one (California's CCPA, or another state's law);
   everywhere else, including North Carolina, it is a polite voluntary request.
@@ -157,7 +159,9 @@ own computer, with the variables below.
   topmost `Authentication-Results` header of the whole mail, only when it carries that
   authserv-id; it is `dmarc=pass` for the
   From domain, or `dkim=pass` with `header.d` equal to the From domain or to the
-  catalog broker's domain (no other parent). Headers are read raw, never decoded: a
+  catalog broker's domain (no other parent), or, where the result gives no `header.d`
+  (Gmail's form), with `header.i=@domain` (or `user@domain`) whose domain is the From
+  domain itself (not below it), or the catalog broker's domain. Headers are read raw, never decoded: a
   header holding an encoded word (`=?`), a quote, a backslash, unbalanced parentheses,
   a stray token, non-ASCII or control characters, or two DMARC results proves nothing,
   and a result naming one property twice is ignored; so does a mail whose header block
@@ -168,7 +172,13 @@ own computer, with the variables below.
   provider must add its own `Authentication-Results` header and strip incoming ones
   that carry its authserv-id (RFC 8601 section 5)**; check that before setting the id.
 - **Confirmation links.** A link is opened only when the mail answers one of our
-  requests (its `[ref ...]` matches a request this household sent to that broker),
+  requests (its `[ref ...]` matches a request this household sent to that broker; a
+  mail with no ref at all, as brokers' automatic confirmation mails often are, only
+  when this household sent that broker exactly one request, still open, in the last 45
+  days, the mail is dated (the server's arrival date where the reader has it, else its
+  one Date header) on or after that request was sent and within 45 days of it, and no
+  other no-ref link was opened for that request; the evidence log records that request
+  as the match, and the reply counts toward it),
   holds exactly one link on the broker's site (https, port 443), asks to confirm (the
   link, its anchor text or its line says confirm, verify, validate or activate), and
   says nothing about undoing, restoring, keeping or accounts (nor cancel, stop, revert,
@@ -382,7 +392,8 @@ outside Azure Container Apps. All the app's resources live in one resource group
   `.gitignore` blocks household files, `.env`, evidence and checkpoints.
 - Broker pages and replies are treated as untrusted data; nothing in them is obeyed.
 - Checkpoints hold the household's details while a cycle runs, so they stay in the data
-  directory (an encrypted volume on Azure) and are deleted when the cycle finishes.
+  directory (an encrypted volume on Azure) and are deleted when the cycle ends, finished
+  or failed, and before the next cycle starts. Nothing resumes a cycle from them.
 - A child's request is written by their parent or guardian and cites no law.
 - No CAPTCHA solvers, and one results page per person per broker per cycle.
 
