@@ -18,6 +18,13 @@ data "azurerm_key_vault" "mail" {
   resource_group_name = data.azurerm_resource_group.this.name
 }
 
+# The main vault: its address only, passed to the jobs as DBR_APP_VAULT_URI. The job
+# reads one secret there, dbr-tavily-key.
+data "azurerm_key_vault" "app" {
+  name                = "kv-${var.organization_name}-${var.resource}-app-${var.environment}"
+  resource_group_name = data.azurerm_resource_group.this.name
+}
+
 data "azurerm_container_registry" "this" {
   name                = "acr${var.organization_name}${var.resource}${var.environment}"
   resource_group_name = data.azurerm_resource_group.this.name

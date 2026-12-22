@@ -25,6 +25,12 @@ def sending_flag(value: str | None) -> bool:
     return _flag(value)
 
 
+def search_flag(value: str | None) -> bool:
+    """``DBR_SEARCH_ENABLED``'s value read as the Azure key of listing search (off
+    unless set on purpose)."""
+    return _flag(value)
+
+
 def _port(value: str | None, default: int, name: str) -> int:
     text = (value or "").strip()
     if not text:
@@ -87,15 +93,16 @@ def mail_folder(value: str | None, name: str) -> str:
     return text
 
 
-def _vault_uri(value: str | None) -> str | None:
-    """The mail Key Vault's address: https and a host name only. Not a secret."""
+def _vault_uri(value: str | None, name: str = "DBR_MAIL_VAULT_URI") -> str | None:
+    """A Key Vault's address (the mail vault by default): https and a host name only.
+    Not a secret."""
     text = (value or "").strip()
     if not text:
         return None
     scheme, sep, rest = text.partition("://")
     host = rest.rstrip("/")
     if scheme.lower() != "https" or not sep or not _HOSTLIKE.match(host.lower()):
-        raise ValueError("DBR_MAIL_VAULT_URI must be an https:// Key Vault address")
+        raise ValueError(f"{name} must be an https:// Key Vault address")
     return f"https://{host.lower()}/"
 
 
@@ -138,6 +145,11 @@ class Settings:
     # The jobs and the web UI read the same setting, so the Sending page's previews and
     # the send gate's letter fingerprint come from the catalog a cycle uses.
     catalog_file: Path | None = None
+    # Listing search (Tavily): off unless DBR_SEARCH_ENABLED is set on purpose. The API key
+    # is read from the environment or the app Key Vault and kept out of repr().
+    search_enabled: bool = False
+    tavily_api_key: str | None = field(default=None, repr=False)
+    app_vault_uri: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -166,4 +178,7 @@ class Settings:
             imap_folder=mail_folder(e.get("DBR_IMAP_FOLDER"), "DBR_IMAP_FOLDER"),
             mail_vault_uri=_vault_uri(e.get("DBR_MAIL_VAULT_URI")),
             catalog_file=Path(catalog) if (catalog := e.get("DBR_CATALOG_FILE")) else None,
+            search_enabled=search_flag(e.get("DBR_SEARCH_ENABLED")),
+            tavily_api_key=e.get("DBR_TAVILY_API_KEY") or None,
+            app_vault_uri=_vault_uri(e.get("DBR_APP_VAULT_URI"), "DBR_APP_VAULT_URI"),
         )

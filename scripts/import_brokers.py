@@ -416,6 +416,7 @@ def build(
     stats: Counter = Counter()
     cands = build_cands(source.get("brokers", {}), stats)
     seed_domains = {s["id"]: s["domain"] for s in seeds}
+    seed_aliases = {s["id"]: list(s.get("aliases") or []) for s in seeds}
     used_ids = {s["id"] for s in seeds}
 
     stats["no_domain"] = sum(1 for c in cands if not c.domain)
@@ -429,8 +430,13 @@ def build(
             (
                 sid
                 for sid, d in seed_domains.items()
-                if any(under(h, d) for h in c.hosts if h not in SEPARATE_FROM_SEED)
-                or any(under(a.split("@")[1], d) for a in c.emails)
+                if any(
+                    under(h, x)
+                    for x in (d, *seed_aliases[sid])
+                    for h in c.hosts
+                    if h not in SEPARATE_FROM_SEED
+                )
+                or any(under(a.split("@")[1], x) for x in (d, *seed_aliases[sid]) for a in c.emails)
             ),
             None,
         )

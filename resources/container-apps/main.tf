@@ -31,12 +31,18 @@ locals {
   # owner's Mailbox page is used by the next run, with no apply. DBR_MAIL_VAULT_URI is
   # an address, not a secret. `dbr run` reads only the SMTP side and `dbr inbox` only
   # the IMAP side.
+  #
+  # Search, like sending, is raised only by the owner with a reviewed apply. The Tavily
+  # key is the main-vault secret dbr-tavily-key, added by the owner; Terraform creates
+  # no secret. DBR_APP_VAULT_URI is the main vault's address, not a secret.
   job_env = {
     DBR_DATA_DIR            = "/data/state"
     DBR_HOUSEHOLD_FILE      = "/data/household.yaml"
     DBR_SENDING_ENABLED     = "false"
+    DBR_SEARCH_ENABLED      = "false"
     AZURE_CLIENT_ID         = data.azurerm_user_assigned_identity.this.client_id
     DBR_MAIL_VAULT_URI      = data.azurerm_key_vault.mail.vault_uri
+    DBR_APP_VAULT_URI       = data.azurerm_key_vault.app.vault_uri
     AZURE_OPENAI_ENDPOINT   = data.azurerm_cognitive_account.this.endpoint
     AZURE_OPENAI_DEPLOYMENT = var.openai_deployment
   }

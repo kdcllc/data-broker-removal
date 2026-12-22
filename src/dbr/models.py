@@ -13,7 +13,15 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
 StateCode = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
@@ -116,6 +124,8 @@ class Broker(_Record):
     default_off: bool = False
     # Domain of ``privacy_email`` when it is not ``domain`` or a subdomain of it.
     mail_domain: str | None = None
+    # Other hosts this broker's listings appear on (sister sites): hosts only.
+    aliases: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -134,6 +144,86 @@ class Broker(_Record):
     def _check_mail_domain(self) -> Broker:
         if self.mail_domain is not None and not _HOST_RE.fullmatch(self.mail_domain):
             raise ValueError("mail_domain must be a lowercase host name")
+        seen: set[str] = set()
+        for alias in self.aliases:
+            if not _HOST_RE.fullmatch(alias):
+                raise ValueError("aliases must be lowercase host names")
+            if alias == self.domain:
+                raise ValueError("an alias must not repeat the domain")
+            if alias in seen:
+                raise ValueError("aliases must not repeat")
+            seen.add(alias)
+        return self
+
+
+class MatchLabel(StrEnum):
+    """How sure a search hit is the person's own listing."""
+
+    CONFIRMED = "confirmed"
+    LIKELY = "likely"
+    POSSIBLE = "possible"
+    NOT_ME = "not_me"
+
+
+class MatchedHit(_Record):
+    """A search hit judged to be a listing of a person on a catalog broker. Lives here so
+    ``dbr.sightings`` and the web UI never import ``dbr.search``."""
+
+    broker_id: Slug
+    url: str
+    label: MatchLabel
+    reason: str
+
+
+class Sighting(_Record):
+    """A listing seen on a broker's site: URL and match only, never page text."""
+
+    household_id: Slug
+    person_id: Slug
+    broker_id: Slug
+    url: str = Field(max_length=2048)
+    label: MatchLabel
+    reason: str = Field(max_length=80, pattern=r"^[a-z0-9_+,]*$")
+    first_seen: AwareDatetime
+    last_seen: AwareDatetime
+    gone_since: AwareDatetime | None = None
+    back_at: AwareDatetime | None = None
+    misses: int = Field(0, ge=0)
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        if not v.startswith(("https://", "http://")):
+            raise ValueError("url must start with https:// or http://")
+        return v
+
+    @field_validator("label")
+    @classmethod
+    def _check_label(cls, v: MatchLabel) -> MatchLabel:
+        if v is MatchLabel.NOT_ME:
+            raise ValueError("a not_me hit is never kept")
+        return v
+
+
+class PersonSearch(_Record):
+    household_id: Slug
+    person_id: Slug
+    last_searched_at: AwareDatetime | None = None
+    last_attempt_at: AwareDatetime | None = None
+    passes: int = Field(0, ge=0)
+
+
+class SightingsFile(_Record):
+    version: int = 1
+    household_id: Slug
+    people: list[PersonSearch] = Field(default_factory=list)
+    sightings: list[Sighting] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _same_household(self) -> SightingsFile:
+        for rec in (*self.people, *self.sightings):
+            if rec.household_id != self.household_id:
+                raise ValueError("every record must carry the file's household_id")
         return self
 
 

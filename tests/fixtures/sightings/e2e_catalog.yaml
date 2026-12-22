@@ -1,0 +1,5 @@
+# Fictional brokers for the sightings end-to-end test. Reserved .test domains only.
+brokers:
+  - {id: finder, name: Finder, domain: finder.test, kind: people_search, aliases: [finder-sister.test], privacy_email: privacy@finder.test}
+  - {id: lookup, name: Lookup, domain: lookup.test, kind: people_search, privacy_email: privacy@lookup.test}
+  - {id: records, name: Records, domain: records.test, kind: people_search, privacy_email: privacy@records.test}

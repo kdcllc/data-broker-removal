@@ -7,11 +7,17 @@
 # own domain only. Radaris has no upstream entry and keeps no channel: the request agent
 # records "no channel" and moves on, never a guess. The imported US brokers are in
 # us_registry.yaml.
+# Intelius carries aliases: sister sites it files under in the California data broker registry
+# (Intelius, LLC: "Intelius, US Search, US Search Pro"; see the research brief's Q4 section,
+# _memory/research/search-engine-listing-discovery.md). None of the five is another catalog
+# broker's domain, so all are kept. Whether the Intelius suppression tool covers ZabaSearch
+# and Addresses.com is unconfirmed. Aliases only recognise a listing's site; they never
+# reach a letter.
 brokers:
   - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search, privacy_email: privacy@spokeo.com, opt_out_url: "https://www.spokeo.com/privacy-policy", hurdles: [email_link]}
   - {id: whitepages, name: Whitepages, domain: whitepages.com, kind: people_search, privacy_email: legal@whitepages.com, opt_out_url: "https://www.whitepages.com/privacy", hurdles: [phone]}
   - {id: radaris, name: Radaris, domain: radaris.com, kind: people_search, hurdles: [phone, account]}
-  - {id: intelius, name: Intelius, domain: intelius.com, kind: people_search, privacy_email: legal@intelius.com, opt_out_url: "https://www.intelius.com/privacy-center", hurdles: [email_link]}
+  - {id: intelius, name: Intelius, domain: intelius.com, kind: people_search, privacy_email: legal@intelius.com, opt_out_url: "https://www.intelius.com/privacy-center", hurdles: [email_link], aliases: [ussearch.com, zabasearch.com, addresses.com, peoplelookup.com, publicrecords.com]}
   - {id: beenverified, name: BeenVerified, domain: beenverified.com, kind: people_search, privacy_email: privacy@beenverified.com, opt_out_url: "https://www.beenverified.com/svc/optout/search/comprehensive_optouts", hurdles: [email_link]}
   - {id: truepeoplesearch, name: TruePeopleSearch, domain: truepeoplesearch.com, kind: people_search, privacy_email: privacy@truepeoplesearch.com, opt_out_url: "https://www.truepeoplesearch.com/privacy", hurdles: [captcha]}
   - {id: fastpeoplesearch, name: FastPeopleSearch, domain: fastpeoplesearch.com, kind: people_search, privacy_email: privacy@mtalley.zendesk.com, mail_domain: mtalley.zendesk.com, opt_out_url: "https://www.fastpeoplesearch.com/do-not-sell", hurdles: [captcha]}

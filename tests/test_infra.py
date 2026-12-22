@@ -268,13 +268,14 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
     )
     assert "for_each" in (ROOT / "modules" / "role_assignments" / "main.tf").read_text()
     # Neither identity holds a role on the main vault as a whole: the web identity only
-    # its own three secrets, the job's none at all (no job code reads the main vault, and
-    # it holds the web UI's secrets). Both get one role on the mail vault (see the mail
+    # its own three secrets, the job's only the one search-key secret (the main vault
+    # holds the web UI's secrets). Both get one role on the mail vault (see the mail
     # vault test).
     roles = re.findall(r'module "(\w+)"', _code(ROOT / "resources" / "key-vaults" / "main.tf"))
     assert roles == [
         "key_vault",
         "web_reads_its_secrets",
+        "job_reads_search_key",
         "mail_key_vault",
         "web_writes_mail_secrets",
         "job_reads_mail_secrets",
@@ -444,8 +445,10 @@ def test_both_jobs_always_exist_and_read_the_mail_vault_at_run_time():
         assert "data.azurerm_user_assigned_identity.this.id" in job
     env = _block(main, "job_env = {")
     assert re.search(r"DBR_MAIL_VAULT_URI\s*=\s*data\.azurerm_key_vault\.mail\.vault_uri", env)
-    # No job code reads the main vault, so the jobs get no address for it.
+    # The jobs get the main vault's address only to read the one search-key secret.
+    assert re.search(r"DBR_APP_VAULT_URI\s*=\s*data\.azurerm_key_vault\.app\.vault_uri", env)
     assert "DBR_KEY_VAULT_URI" not in env
+    assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"false"', env)
     assert "AZURE_CLIENT_ID" in env
     moved = _block(main, "moved {")
     assert "from = module.inbox_job[0]" in moved and "to   = module.inbox_job" in moved
@@ -539,7 +542,7 @@ def test_workflows_pass_the_ready_flags_from_github_variables():
     flow = (WORKFLOWS / "terraform-key-vaults.yaml").read_text()
     assert (
         "environment_tf_vars: web_secrets_ready=WEB_SECRETS_READY "
-        "mail_oauth_ready=MAIL_OAUTH_READY\n" in flow
+        "mail_oauth_ready=MAIL_OAUTH_READY search_key_ready=SEARCH_KEY_READY\n" in flow
     )
     users = [f.name for f in WORKFLOWS.glob("terraform-*.yaml") if "_READY" in f.read_text()]
     assert users == ["terraform-key-vaults.yaml"]
@@ -855,8 +858,8 @@ def test_the_app_vault_has_one_name_in_terraform_and_in_the_sign_in_script():
     main = _block(vault, 'module "key_vault"')
     assert re.search(r'name_segment\s*=\s*"app"', main)
     pattern = r"kv-\$\{(?:var\.)?(\w+)\}-\$\{(?:var\.)?(\w+)\}-app-\$\{(?:var\.)?(\w+)\}"
-    # The container-apps stack no longer reads the main vault (the jobs need nothing
-    # from it); the web stack and the sign-in script still name it.
+    # The container-apps stack reads it only for its address (the jobs' one search-key
+    # secret); the web stack and the sign-in script name it too.
     for path in (
         WEB / "data.tf",
         ROOT / "scripts" / "setup-web-auth.sh",
@@ -1000,20 +1003,46 @@ def test_deploy_docs_cover_the_outlook_grant_disconnect_and_pending_file():
     assert "`MAIL_OAUTH_READY`" in decision
 
 
-def test_job_identity_has_no_role_on_the_main_vault():
-    """The main vault holds the web UI's secrets and no job code reads it: the job's
-    identity gets no role scoped to it, and no job is told its address."""
+def test_job_identity_reads_only_the_search_key_on_the_main_vault():
+    """The main vault holds the web UI's secrets: the job's identity gets one role on it,
+    Secrets User on the single secret dbr-tavily-key, behind search_key_ready."""
     vault = _code(ROOT / "resources" / "key-vaults" / "main.tf")
+    touching = []
     for header in re.findall(r'module "\w+"', vault):
         body = _block(vault, header)
-        if "data.azurerm_user_assigned_identity.this." in body:
-            assert "module.key_vault.id" not in body, header
+        if "data.azurerm_user_assigned_identity.this." in body and "module.key_vault.id" in body:
+            touching.append(header)
+    assert touching == ['module "job_reads_search_key"']
+    body = _block(vault, 'module "job_reads_search_key"')
+    assert "../../modules/role_assignments" in body
+    assert re.findall(r'"\$\{module\.key_vault\.id\}([^"]*)"', body) == ["/secrets/dbr-tavily-key"]
+    assert re.search(r"key => scope if var\.search_key_ready\b", body)
+    assert re.search(r'role_definition_name\s*=\s*"Key Vault Secrets User"', body)
     assert "job_reads_secrets" not in vault
     src = "\n".join(p.read_text() for p in (ROOT / "src").rglob("*.py"))
     assert "DBR_KEY_VAULT_URI" not in src
     apps = _tf(CONTAINER_APPS)
     assert "DBR_KEY_VAULT_URI" not in apps
-    assert "-app-${var.environment}" not in apps  # no data block for the main vault
+    # The only main-vault data block in the container-apps stack is the address read.
+    assert apps.count("-app-${var.environment}") == 1
+    assert 'data "azurerm_key_vault" "app"' in apps
+    # The web identity gets no role on the search key.
+    web_roles = re.findall(r'module "\w+"[^{]*\{.*?\n\}\n', vault, re.S)
+    for role in web_roles:
+        if "data.azurerm_user_assigned_identity.web." in role:
+            assert "dbr-tavily-key" not in role
+    variables = (ROOT / "resources" / "key-vaults" / "variables.tf").read_text()
+    assert re.search(r'variable "search_key_ready" \{.*?default\s*=\s*false', variables, re.S)
+
+
+def test_search_stays_off_in_terraform_and_no_secret_is_created():
+    for stack in (CONTAINER_APPS, WEB):
+        assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"false"', (stack / "main.tf").read_text())
+    for path in (ROOT / "resources").rglob("*.tf"):
+        for value in re.findall(r"DBR_SEARCH_ENABLED\s*=\s*(\S+)", _code(path)):
+            assert value == '"false"', path
+    for path in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
+        assert 'resource "azurerm_key_vault_secret"' not in path.read_text(), path
 
 
 # --- the Terraform runner keeps ids out of the public Actions log -------------------

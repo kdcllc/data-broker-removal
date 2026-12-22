@@ -58,7 +58,7 @@ import dbr.mail.oauth as mail_oauth
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
-from dbr.gate import SendGate, fingerprint_for, load_gate, send_gate
+from dbr.gate import SendGate, fingerprint_for, load_gate, search_gate, send_gate
 from dbr.household_settings import (
     BROKER_FIELDS,
     CHECK_INTERVAL,
@@ -103,9 +103,11 @@ from dbr.mail.vault import (
     save_outlook,
     store_for,
 )
-from dbr.models import Broker, BrokerTier, Consent, Household
+from dbr.models import Broker, BrokerTier, Consent, Household, PersonSearch, Sighting
 from dbr.preview import build_preview, example_person, sample_letter
 from dbr.profiles import ProfileError, load_household, save_household
+from dbr.sightings import SightingsError, SightingStore
+from dbr.sightings import status as sighting_status
 from dbr.web.family import (
     CONSENT_CHOICES,
     LAST_MEMBER,
@@ -268,6 +270,17 @@ def _when_iso(text: str | None) -> str | None:
         return _when(at.replace(tzinfo=UTC) if at and at.tzinfo is None else at)
     except (ValueError, OverflowError):
         return None
+
+
+def _sighting_status_text(s: Sighting) -> str:
+    """A sighting's status in plain words. Gone means the page no longer appears in
+    search results, not that the broker confirmed anything."""
+    state = sighting_status(s)
+    if state == "gone" and s.gone_since is not None:
+        return f"gone from search since {s.gone_since.astimezone(UTC):%Y-%m-%d}"
+    if state == "back" and s.back_at is not None:
+        return f"back since {s.back_at.astimezone(UTC):%Y-%m-%d}"
+    return "seen"
 
 
 def create_app(
@@ -1409,6 +1422,153 @@ def create_app(
                 ],
             )
         return RedirectResponse("/sending?changed=off", status_code=303)
+
+    # --- sightings: the household's key of listing search, and the history ----------------
+
+    SEARCH_RULE = (
+        "Adults with consent self or agreed are searched every 30 days; minors are never searched."
+    )
+
+    def sightings_page(
+        request: Request, status: int = 200, *, errors: list[str] | None = None, **extra: Any
+    ) -> Response:
+        ctx = context()
+        stored, problem = read_settings(ctx)
+        gate = search_gate(settings.search_enabled, stored, problem)
+        people: dict[str, PersonSearch] = {}
+        found: list[Sighting] = []
+        file_problem = None
+        if ctx.household is not None:
+            try:
+                data = SightingStore(settings.data_dir, ctx.household.id).load()
+                people = {p.person_id: p for p in data.people}
+                found = list(data.sightings)
+            except SightingsError:
+                file_problem = "The sightings file could not be read, so no history is shown."
+        names = {b.id: b.name for b in ctx.brokers}
+        rows: list[dict[str, Any]] = []
+        for m in ctx.household.members if ctx.household else []:
+            row: dict[str, Any] = {"member": m, "reason": None, "table": None}
+            if m.consent is Consent.GUARDIAN:
+                row["reason"] = "not searched: a minor, never searched"
+            elif m.consent is Consent.NONE:
+                row["reason"] = "not searched: no consent recorded"
+            else:
+                if not m.addresses:
+                    row["reason"] = "not searched: no address"
+                person = people.get(m.id)
+                row["last_searched"] = _when(person.last_searched_at) if person else None
+                row["last_attempt"] = _when(person.last_attempt_at) if person else None
+                row["table"] = [
+                    {
+                        "broker": names.get(s.broker_id, s.broker_id),
+                        "label": s.label.value,
+                        "first_seen": _when(s.first_seen),
+                        "last_seen": _when(s.last_seen),
+                        "status": _sighting_status_text(s),
+                        "url": s.url,
+                    }
+                    for s in found
+                    if s.person_id == m.id
+                ]
+            rows.append(row)
+        data_ = {
+            "ctx": ctx,
+            "stored": stored,
+            "settings_problem": problem,
+            "search": gate,
+            "search_notes": stored.search_notes if stored else [],
+            "requested_at": _when(stored.search_requested_at) if stored else None,
+            "rule": SEARCH_RULE,
+            "file_problem": file_problem,
+            "rows": rows,
+            "errors": errors or [],
+            **extra,
+        }
+        return render(request, "sightings.html", data_, status_code=status)
+
+    @app.get("/sightings", response_class=HTMLResponse)
+    async def sightings(request: Request) -> Response:
+        changed = request.query_params.get("changed")
+        return sightings_page(
+            request, changed=changed if changed in ("on", "off", "off_sending") else None
+        )
+
+    class SearchBlocked(Exception):
+        """The settings file holds a broken owner choice: turning search on is refused."""
+
+    async def set_search_key(household_id: str, on: bool, by: str | None, at: datetime) -> None:
+        def change(current: HouseholdSettings) -> HouseholdSettings:
+            if on and current.notes:
+                raise SearchBlocked
+            return current.model_copy(
+                update={
+                    "search_requested": on,
+                    "search_requested_at": at if on else None,
+                    "search_requested_by": by if on else None,
+                }
+            )
+
+        await asyncio.to_thread(update_settings, settings.data_dir, household_id, change, now=at)
+
+    @app.post("/sightings/on", response_class=HTMLResponse)
+    async def sightings_on(request: Request) -> Response:
+        await checked_form(request)  # nothing typed is read but the CSRF token
+        ctx = context()
+        if ctx.household is None:
+            return sightings_page(
+                request, 409, errors=["The household file is needed. Nothing changed."]
+            )
+        stored, problem = read_settings(ctx)
+        if stored is None:
+            return sightings_page(request, 409, errors=[f"{problem} Nothing changed."])
+        blocked = [
+            "A choice in the settings file is not valid (see Sending). Save the "
+            "Brokers and Letters settings again first. Nothing changed."
+        ]
+        if stored.notes:
+            # A write would make the broken choice's default stick.
+            return sightings_page(request, 409, errors=blocked)
+        try:
+            await set_search_key(ctx.household.id, True, who_turned_on(request), now())
+        except SearchBlocked:
+            return sightings_page(request, 409, errors=blocked)
+        except (SettingsError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+            return sightings_page(
+                request,
+                500,
+                errors=[f"The settings file could not be written ({reason}). Nothing changed."],
+            )
+        return RedirectResponse("/sightings?changed=on", status_code=303)
+
+    @app.post("/sightings/off", response_class=HTMLResponse)
+    async def sightings_off(request: Request) -> Response:
+        """Always allowed: nothing in the form is read but the CSRF token."""
+        await checked_form(request)
+        ctx = context()
+        if ctx.household is None:
+            return sightings_page(
+                request, 409, errors=["The household file is needed. Nothing changed."]
+            )
+        before, _ = read_settings(ctx)
+        # A write over a broken owner choice also turns the sending switch off.
+        also = bool(before and before.notes and before.sending_requested)
+        try:
+            await set_search_key(ctx.household.id, False, None, now())
+        except (SettingsError, OSError) as exc:
+            reason = str(exc) if isinstance(exc, SettingsError) else type(exc).__name__
+            return sightings_page(
+                request,
+                500,
+                errors=[
+                    f"The settings file could not be written ({reason}). While it cannot be "
+                    "read your switch counts as off, so nothing is searched."
+                ],
+            )
+        return RedirectResponse(
+            "/sightings?changed=" + ("off_sending" if also else "off"), status_code=303
+        )
 
     def turn_off_if(changed: bool, current: HouseholdSettings) -> dict[str, Any]:
         """The update that turns the household's key off when the letters changed, so the

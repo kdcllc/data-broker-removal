@@ -24,8 +24,10 @@ branch `feat/verified-search-flows` at commit `f729da0` (items 4 to 6 exist only
 - Parked: sites block automated visits (see above).
 - To return: a broker flow captured and verified on its live site, with the owner's yes;
   no CAPTCHA solving; one page per person per broker per cycle.
-- Code: `src/dbr/search/`, `src/dbr/agents/scout.py`, the `browser` extra, the Dockerfile
-  Playwright lines.
+- Code: `src/dbr/agents/scout.py`, the `browser` extra, the Dockerfile Playwright lines,
+  and the old broker-site search under `src/dbr/search/`. That package now holds only the
+  Tavily client and matching for the search-engine sightings (see below); no broker
+  site is searched.
 
 ### 2. Match agent and listing letters
 - Did: matched a found listing to a person (rules, then a model for the grey zone) and
@@ -73,6 +75,14 @@ An old listing thread that was sent, is uncertain or closed blocks a direct lett
 person and broker (no double send), and a sent one keeps its follow-ups. An old queued or
 failed one never sends and does not block. Such threads are not migrated. Sending was never
 on, so none exist in practice.
+
+## Delivered: search-engine sightings (evidence only)
+
+- Does: asks Tavily where each consenting adult is listed on catalog brokers, matches by
+  rules, and keeps the URL, label and dates (`dbr sightings`, the web **Sightings** page).
+  No site is visited and no result URL is fetched.
+- Evidence only: sightings never change a letter. Citing found URLs in letters stays a
+  possible feature (it needs item 2 above and the owner's yes).
 
 ## Possible features (never built)
 

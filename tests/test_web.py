@@ -684,6 +684,12 @@ SENDING_ROUTES = {
     ("/sending/on", "POST"),
     ("/sending/off", "POST"),
 }
+# The household's key of listing search, and the read-only history of sightings.
+SIGHTINGS_ROUTES = {
+    ("/sightings", "GET"),
+    ("/sightings/on", "POST"),
+    ("/sightings/off", "POST"),
+}
 RUN_ROUTES = {
     ("/run", "GET"),
     ("/run/schedule", "POST"),
@@ -717,6 +723,7 @@ EXPECTED_ROUTES = {
     ("/settings/letters", "POST"),
     *RUN_ROUTES,
     *SENDING_ROUTES,
+    *SIGHTINGS_ROUTES,
 }
 
 
@@ -732,7 +739,9 @@ def test_the_ui_has_no_route_that_sends_searches_or_changes_the_gate(data_dir):
     assert routes == EXPECTED_ROUTES
     for path, method in routes:
         for word in ("send", "search", "scan", "gate", "run", "open", "link", "approve"):
-            assert word not in path or (path, method) in RUN_ROUTES | SENDING_ROUTES
+            assert (
+                word not in path or (path, method) in RUN_ROUTES | SENDING_ROUTES | SIGHTINGS_ROUTES
+            )
 
 
 FORBIDDEN_IMPORTS = (
@@ -741,8 +750,8 @@ FORBIDDEN_IMPORTS = (
     "dbr.workflow",
     "dbr.agents",
     "dbr.llm",
-    "dbr.search.fetch",
-    "dbr.search.searcher",
+    "dbr.search",
+    "dbr.cli",
     "smtplib",
     "imaplib",
     "urllib.request",

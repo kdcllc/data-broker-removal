@@ -517,3 +517,66 @@ def test_entries_are_sorted_by_id_not_domain():
     )  # fmt: skip
     assert [e["id"] for e in entries] == ["big-test", "big-village-test"]
     assert [e["domain"] for e in entries] == ["big.test", "big-village.test"]
+
+
+# --- aliases -------------------------------------------------------------------------------
+
+_INTELIUS_ALIASES = ["ussearch.com", "zabasearch.com", "addresses.com", "peoplelookup.com",
+                     "publicrecords.com"]  # fmt: skip
+
+
+def _catalog_file(tmp_path, rows):
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump({"brokers": rows}))
+    return path
+
+
+def test_alias_repeating_another_brokers_domain_or_alias_fails_to_load(tmp_path):
+    a = {"id": "a-test", "name": "A", "domain": "a.test", "kind": "people_search"}
+    b = {"id": "b-test", "name": "B", "domain": "b.test", "kind": "people_search"}
+    with pytest.raises(ValueError, match="must be unique"):
+        load_catalog(_catalog_file(tmp_path, [a, {**b, "aliases": ["a.test"]}]))
+    with pytest.raises(ValueError, match="must be unique"):
+        load_catalog(_catalog_file(tmp_path, [{**a, "aliases": ["x.test"]},
+                                              {**b, "aliases": ["x.test"]}]))  # fmt: skip
+    ok = load_catalog(_catalog_file(tmp_path, [{**a, "aliases": ["x.test"]}, b]))
+    assert ok[0].aliases == ["x.test"]
+
+
+def test_bundled_catalog_loads_and_intelius_has_its_aliases():
+    catalog = load_catalog()
+    by_id = {b.id: b for b in catalog}
+    assert by_id["intelius"].aliases == _INTELIUS_ALIASES
+    domains = {b.domain for b in catalog}
+    assert not domains & set(_INTELIUS_ALIASES)
+
+
+def test_importer_folds_a_company_on_an_alias_domain_into_the_seed():
+    seeds = [
+        {"id": "seedco", "name": "SeedCo", "domain": "seedco.test", "kind": "people_search",
+         "aliases": ["sister.test"]},
+        {"id": "bigco", "name": "BigCo", "domain": "bigco.test", "kind": "registered_broker"},
+    ]  # fmt: skip
+    source = {"brokers": {
+        "k1": entry("Sister Co", "sister.test", "privacy@sister.test"),
+        "k2": entry("Other", "x.test", "privacy@x.test"),
+    }}  # fmt: skip
+    entries, channels, _ = ib.build(source, seeds, PS, BIG)
+    assert [e["domain"] for e in entries] == ["x.test"]
+    assert channels["seedco"][0] == "privacy@sister.test"
+    # without the alias the same company is imported on its own, as before
+    plain = [{k: v for k, v in s.items() if k != "aliases"} for s in seeds]
+    entries, _, _ = ib.build(source, plain, PS, BIG)
+    assert [e["domain"] for e in entries] == ["sister.test", "x.test"]
+
+
+def test_aliases_do_not_change_the_letters_fingerprint(household):
+    from dbr.letters import LetterWording
+    from dbr.preview import letters_fingerprint
+
+    catalog = load_catalog()
+    bare = [b.model_copy(update={"aliases": []}) for b in catalog]
+    wording = LetterWording(None, None)
+    assert letters_fingerprint(household, catalog, set(), wording) == letters_fingerprint(
+        household, bare, set(), wording
+    )

@@ -53,3 +53,15 @@ variable "mail_oauth_ready" {
   type        = bool
   default     = false
 }
+
+variable "search_key_ready" {
+  description = <<-EOT
+    Let the job's identity read the main vault's secret dbr-tavily-key (and no other),
+    the Tavily search key.
+    Passed by the workflow from the GitHub variable SEARCH_KEY_READY, not set in tfvars.
+    Set it to true only after the owner has added that secret: a role assignment at a
+    secret's scope fails while the secret does not exist.
+  EOT
+  type        = bool
+  default     = false
+}

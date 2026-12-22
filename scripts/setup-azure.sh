@@ -418,6 +418,8 @@ ensure_var "${ENV_VARS}" ACR_NAME "${ACR_NAME}" set
 ensure_var "${ENV_VARS}" WEB_SECRETS_READY false absent
 # The owner sets it to true after the first Outlook.com sign-in (docs/DEPLOY.md).
 ensure_var "${ENV_VARS}" MAIL_OAUTH_READY false absent
+# The owner sets it to true after adding the Tavily key secret dbr-tavily-key.
+ensure_var "${ENV_VARS}" SEARCH_KEY_READY false absent
 REPO_VARS="repos/${REPO}/actions/variables"
 ensure_var "${REPO_VARS}" TFSTATE_RESOURCE_GROUP "${STATE_RG}" set
 ensure_var "${REPO_VARS}" TFSTATE_STORAGE_ACCOUNT "${STATE_ACCOUNT}" set

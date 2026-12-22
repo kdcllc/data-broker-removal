@@ -42,5 +42,6 @@ def load_catalog(path: Path | None = None) -> list[Broker]:
         brokers = _read(path.read_text("utf-8"))
     _unique("ids", [b.id for b in brokers])
     _unique("domains", [b.domain for b in brokers])
+    _unique("domains and aliases", [h for b in brokers for h in (b.domain, *b.aliases)])
     _unique("mailboxes", [b.privacy_email.lower() for b in brokers if b.privacy_email])
     return brokers

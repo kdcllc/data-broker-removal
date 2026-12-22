@@ -24,7 +24,7 @@ every other stack reads it with a `data` block. Terraform's state keeps its own 
 | --- | --- |
 | `identity` | The group `rg-dbr-prod`, `id-kdcllc-dbr-prod`, the job's managed identity, and `id-kdcllc-dbr-web-prod`, the web UI's |
 | `observability` | `log-kdcllc-dbr-prod`, Log Analytics with a 0.5 GB daily cap |
-| `key-vaults` | `kv-kdcllc-dbr-app-prod`, RBAC-only, purge protection; the job's identity has no role on it (no job code reads it); the web UI can read only its own three secrets, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
+| `key-vaults` | `kv-kdcllc-dbr-app-prod`, RBAC-only, purge protection; the job's identity reads only the secret `dbr-tavily-key` there, behind `SEARCH_KEY_READY` (no other job code reads it); the web UI can read only its own three secrets, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
 | `container-registry` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
 | `storage` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
 | `openai` | An Azure OpenAI account and the `match` model deployment (the name is kept; it now serves only the inbox's reply reading); only the job's identity may call it (Cognitive Services OpenAI User) |
@@ -250,8 +250,9 @@ does not work yet, it says to try again in a minute.
 
 The web UI's identity has Key Vault Secrets Officer on this vault only, so it can save
 them (and recover a deleted one) without any right on the main vault. The jobs'
-identity has no role on the main vault: no job code reads it, and it holds the web UI's
-secrets. Its old vault-wide Secrets User grant there is deleted by the next
+identity reads only the one secret `dbr-tavily-key` on the main vault (Key Vault Secrets User
+scoped to that secret, behind `SEARCH_KEY_READY`; see [Sightings search](#sightings-search)),
+because the vault holds the web UI's secrets. Its old vault-wide Secrets User grant there is deleted by the next
 `key-vaults` apply, and the next `container-apps` apply stops passing the jobs the
 unused `DBR_KEY_VAULT_URI`; either order works. The jobs'
 identity has Key Vault Secrets User on this vault, and Key Vault Secrets Officer on the
@@ -520,6 +521,47 @@ and memory as in [Alerts and budget](#alerts-and-budget).
 
 Changing a job's trigger from manual to scheduled makes Terraform replace the job; the
 plan shows it. A deployment made from this code already has the scheduled job.
+
+## Sightings search
+
+The last step of each `dbr scheduled` check asks Tavily where each consenting adult is listed on
+catalog brokers (3 queries per adult every 30 days; minors and consent `none` never).
+It visits no broker site and fetches no result URL; sightings are kept as evidence only
+(`<data dir>/sightings/<household id>.json`: URL, label and dates). It has its own
+two-key gate in `dbr.gate`, like [the send gate](#the-send-gate): the Azure switch
+`DBR_SEARCH_ENABLED` (`"false"` in `resources/container-apps/main.tf` and
+`resources/web/main.tf`) and the household's `search_requested`, set on the web UI's
+**Sightings** page. Either key alone searches nothing, and the job asks the gate before
+each query. `dbr sightings` prints what the step has seen (ids, labels, dates).
+
+To set it up, in order:
+
+1. Add the Tavily key to the main vault `kv-kdcllc-dbr-app-prod` without typing it into
+   shell history, putting it on a command line or writing it to disk:
+
+   ```bash
+   read -rs KEY
+   az keyvault secret set --vault-name kv-kdcllc-dbr-app-prod --name dbr-tavily-key \
+     --file <(printf %s "$KEY") --output none
+   unset KEY
+   ```
+
+2. Set the GitHub variable `SEARCH_KEY_READY` to `true` (`prod` environment; `setup-azure.sh`
+   creates it as `false`) and run **Terraform Key Vaults** (plan, then apply, owner
+   approved). That grants the job's identity Key Vault Secrets User on that one secret.
+   Do not set it before the secret exists: a role on a missing secret fails the apply.
+3. In your Tavily account, turn on the zero-data-retention setting. Tavily keeps queries
+   otherwise.
+4. Turn on the household's switch on the web UI's **Sightings** page.
+5. Raise `DBR_SEARCH_ENABLED` to `"true"` only with a reviewed Terraform apply, the way
+   the send gate's Azure switch is raised. No agent session applies it.
+
+Accepted limits. Tavily keeps queries unless its zero-retention setting is on. Search
+coverage is unmeasured: a person not found may still be listed. "Gone from search" (a
+confirmed or likely sighting missing from two search passes after its broker's letter)
+is not confirmed deletion. The inbox job shares the job's identity, so it could read
+`dbr-tavily-key` too; its code never does. The web UI holds no role on the key and
+never searches. Locally, set `DBR_TAVILY_API_KEY` (see `.env.example`).
 
 ## The send gate
 
