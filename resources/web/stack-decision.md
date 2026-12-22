@@ -109,3 +109,5 @@ port 8000, 0.25 vCPU and 0.5Gi, min 0 and max 1 replicas, so it scales to zero.
   a one-off `-replace` of the action, which the deploy workflow does not offer.
 
 2026-12-22: the web app gets `DBR_SEARCH_ENABLED` (shown read-only on the Sightings page; `"true"` since the owner raised search in PR #24) and no new role.
+
+2026-12-22: every form post on `dbr.moedim.dev` got an empty 403 from built-in sign-in, before the container: the platform refuses a cookie-signed POST whose `Origin` is not an allowed external redirect URL (or a CORS origin), and it knows the app only by its default hostname. The auth config now lists the web UI's own address, `https://<web_subdomain>.<dns_zone_name>`, in `login.allowedExternalRedirectUrls` (module `container_app_auth`, variable `allowed_external_redirect_urls`, default empty, https origins only). The app's own CSRF token and origin checks still apply to every post.

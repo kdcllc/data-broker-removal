@@ -77,6 +77,8 @@ module "web_auth" {
   tenant_id                     = data.azurerm_client_config.current.tenant_id
   client_secret_setting_name    = "microsoft-provider-authentication-secret"
   unauthenticated_client_action = "RedirectToLoginPage"
+  # The web UI's own address, or built-in sign-in refuses every form post from it.
+  allowed_external_redirect_urls = ["https://${var.web_subdomain}.${var.dns_zone_name}"]
 }
 
 # The hostname dbr.<zone>: two DNS records, the domain, a free managed certificate

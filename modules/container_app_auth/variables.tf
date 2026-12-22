@@ -29,3 +29,14 @@ variable "unauthenticated_client_action" {
     error_message = "Use RedirectToLoginPage or Return401; anonymous access is never allowed."
   }
 }
+
+variable "allowed_external_redirect_urls" {
+  description = "The app's own https origins (its custom domain), so signed-in form posts from them pass built-in sign-in's cross-site check"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for u in var.allowed_external_redirect_urls : can(regex("^https://[a-z0-9.-]+$", u))])
+    error_message = "Each entry is an https origin with no path, such as https://dbr.example.test."
+  }
+}
