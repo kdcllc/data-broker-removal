@@ -274,6 +274,7 @@ def test_web_identity_has_only_pull_and_its_three_secrets():
     roles = re.findall(r'module "(\w+)"', _code(ROOT / "resources" / "key-vaults" / "main.tf"))
     assert roles == [
         "key_vault",
+        "job_reads_secrets",  # empty placeholder until the old grant is deleted
         "web_reads_its_secrets",
         "job_reads_search_key",
         "mail_key_vault",
@@ -448,7 +449,8 @@ def test_both_jobs_always_exist_and_read_the_mail_vault_at_run_time():
     # The jobs get the main vault's address only to read the one search-key secret.
     assert re.search(r"DBR_APP_VAULT_URI\s*=\s*data\.azurerm_key_vault\.app\.vault_uri", env)
     assert "DBR_KEY_VAULT_URI" not in env
-    assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"false"', env)
+    # Search is on in Azure (the owner raised it in PR #24); sending stays off.
+    assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"true"', env)
     assert "AZURE_CLIENT_ID" in env
     moved = _block(main, "moved {")
     assert "from = module.inbox_job[0]" in moved and "to   = module.inbox_job" in moved
@@ -1018,7 +1020,12 @@ def test_job_identity_reads_only_the_search_key_on_the_main_vault():
     assert re.findall(r'"\$\{module\.key_vault\.id\}([^"]*)"', body) == ["/secrets/dbr-tavily-key"]
     assert re.search(r"key => scope if var\.search_key_ready\b", body)
     assert re.search(r'role_definition_name\s*=\s*"Key Vault Secrets User"', body)
-    assert "job_reads_secrets" not in vault
+    # The old vault-wide grant survives only as an empty placeholder (its module brings
+    # back the provider the state needs to delete it): plural module, no scopes at all.
+    old = _block(vault, 'module "job_reads_secrets"')
+    assert "../../modules/role_assignments" in old
+    assert re.search(r"scopes\s*=\s*\{\}", old)
+    assert "module.key_vault" not in old and "var." not in old
     src = "\n".join(p.read_text() for p in (ROOT / "src").rglob("*.py"))
     assert "DBR_KEY_VAULT_URI" not in src
     apps = _tf(CONTAINER_APPS)
@@ -1035,12 +1042,16 @@ def test_job_identity_reads_only_the_search_key_on_the_main_vault():
     assert re.search(r'variable "search_key_ready" \{.*?default\s*=\s*false', variables, re.S)
 
 
-def test_search_stays_off_in_terraform_and_no_secret_is_created():
+def test_search_is_on_in_terraform_while_sending_stays_off_and_no_secret_is_created():
+    """The owner raised the Azure search switch (PR #24); the household switch on the
+    Sightings page is still the second key. Sending is a separate gate and stays off."""
     for stack in (CONTAINER_APPS, WEB):
-        assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"false"', (stack / "main.tf").read_text())
+        text = (stack / "main.tf").read_text()
+        assert re.search(r'DBR_SEARCH_ENABLED\s*=\s*"true"', text)
+        assert re.search(r'DBR_SENDING_ENABLED\s*=\s*"false"', text)
     for path in (ROOT / "resources").rglob("*.tf"):
         for value in re.findall(r"DBR_SEARCH_ENABLED\s*=\s*(\S+)", _code(path)):
-            assert value == '"false"', path
+            assert value == '"true"', path
     for path in [*(ROOT / "resources").rglob("*.tf"), *(ROOT / "modules").rglob("*.tf")]:
         assert 'resource "azurerm_key_vault_secret"' not in path.read_text(), path
 

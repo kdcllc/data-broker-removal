@@ -19,7 +19,8 @@ per domain, `envs/prod.tfvars`, `stack-decision.md`). Follow the kdcllc-azure
 blocks only, never apply or destroy from an agent session; an agent may start the
 GitHub apply workflows when the owner asks, each waiting for the owner's approval in
 the `prod` environment. The job's (and the web
-app's) `DBR_SENDING_ENABLED` stays `"false"`, and so does `DBR_SEARCH_ENABLED`. The web UI lives in its own stack,
+app's) `DBR_SENDING_ENABLED` stays `"false"`. `DBR_SEARCH_ENABLED` is `"true"`: the owner
+raised it on 2026-12-22 (PR #24); any change to it is the owner's, with a reviewed apply. The web UI lives in its own stack,
 `resources/web`, and its container app is created internal and made external only after
 built-in sign-in is in place. All app resources live in one resource group,
 `rg-dbr-prod`, created by the identity stack and read by the others with a `data` block;
@@ -42,7 +43,7 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
   nothing. The only other outward data is a search query to Tavily (the name, city and
   state of a consenting adult's first address), sent only from the jobs' search step
   behind its own two-key gate in `dbr.gate` (the Azure switch `DBR_SEARCH_ENABLED`,
-  `"false"` in Terraform, and the household's `search_requested`), asked before each
+  raised by the owner in Terraform, and the household's `search_requested`), asked before each
   query (`LiveSearchGate`). Minors and consent `none` are never searched. Results are
   evidence only: they never change a letter, and no result URL is ever fetched. Accepted
   limits: Tavily keeps queries unless its zero-retention setting is on; search coverage
