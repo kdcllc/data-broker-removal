@@ -261,8 +261,26 @@ def test_overview_shows_counts_and_that_sending_is_off(client):
     assert _num_cells(r.text, "Jordan Example") == [1, 1, 1, 0, 1, 0]
     assert _num_cells(r.text, "Riley Example") == [0, 0, 0, 0, 0, 0]
     assert "none: skipped" in r.text  # Riley has no consent
-    assert "2026-12-01T10:00:04+00:00" in r.text and "2026-12-03T08:00:01+00:00" in r.text
+    assert "2026-12-01 10:00 UTC" in r.text and "2026-12-03 08:00 UTC" in r.text
+    assert "T10:00:04" not in r.text and "+00:00" not in r.text
     assert "1 evidence line(s) could not be read" in r.text
+
+
+def test_overview_table_sits_in_the_scroll_wrapper_without_script(client):
+    r = client.get("/")
+    assert re.search(r'<div class="scroll">\s*<table>.*?</table>\s*</div>', r.text, re.S)
+    assert "<script" not in r.text.lower()
+    assert r.headers["content-security-policy"] == CSP
+
+
+def test_overview_survives_a_time_too_large_to_show(data_dir):
+    line = {"household_id": HID, "step": "scout", "at": "9999-12-31T23:59:59-12:00"}
+    with (data_dir / "evidence" / f"{HID}.jsonl").open("a") as fh:
+        fh.write(json.dumps(line) + "\n")
+    c = TestClient(_app(data_dir, ENTRA), base_url="https://testserver")
+    c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER
+    r = c.get("/")
+    assert r.status_code == 200 and "none yet" in r.text
 
 
 def test_overview_says_when_sending_is_on(data_dir):

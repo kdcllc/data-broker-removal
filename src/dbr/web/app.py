@@ -232,6 +232,15 @@ def _when(at: datetime | None) -> str | None:
     return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if at else None
 
 
+def _when_iso(text: str | None) -> str | None:
+    """An evidence line's ISO time in the Run page's format (``None`` if absent or odd)."""
+    try:
+        at = datetime.fromisoformat(text) if text else None
+        return _when(at.replace(tzinfo=UTC) if at and at.tzinfo is None else at)
+    except (ValueError, OverflowError):
+        return None
+
+
 def create_app(
     settings: Settings,
     web: WebSettings | None = None,
@@ -414,7 +423,13 @@ def create_app(
         if ctx.household is not None and status is not None:
             for m in ctx.household.members:
                 rows.append({"member": m, "counts": status.people.get(m.id)})
-        return render(request, "overview.html", {"ctx": ctx, "rows": rows, "status": status})
+        times = {
+            "last_cycle": _when_iso(status.last_cycle_at) if status else None,
+            "last_inbox": _when_iso(status.last_inbox_at) if status else None,
+        }
+        return render(
+            request, "overview.html", {"ctx": ctx, "rows": rows, "status": status, "times": times}
+        )
 
     @app.get("/family", response_class=HTMLResponse)
     async def family(request: Request) -> Response:
