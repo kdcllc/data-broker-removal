@@ -1,13 +1,12 @@
-"""The broker-outreach goal, end to end: the whole life of a request (search, letter,
+"""The broker-outreach goal, end to end: the whole life of a request (direct letter,
 reminder, reply, answer, final notice), the send gate, a crash between reserve and finish,
-and direct mode on the bundled catalog. Every outside service is a fake: the fixture
-searcher, a recording transport, saved mail in a directory, FastAPI's TestClient. A socket
+and a cycle on the bundled catalog. Every outside service is a fake: a recording
+transport, saved mail in a directory, FastAPI's TestClient. A socket
 guard fails any live network call in this module. Fictional ``.test`` data only; every file
 is written under ``tmp_path``."""
 
 from __future__ import annotations
 
-import json
 import re
 import socket
 import urllib.request
@@ -16,9 +15,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from dbr.agents.inbox import InboxAgent, InboxState, LinkOpener, run_inbox
-from dbr.agents.match import MatchAgent
 from dbr.agents.request import RequestAgent
-from dbr.agents.scout import FixtureSearcher, ScoutAgent
 from dbr.catalog import load_catalog
 from dbr.evidence import EvidenceLog
 from dbr.followups import letters_pass
@@ -27,20 +24,12 @@ from dbr.household_settings import default_off_ids, update_settings
 from dbr.ledger import DAILY_LIMIT, Ledger, ThreadState
 from dbr.legal import STATE_LAWS
 from dbr.letters import channel_for
-from dbr.models import (
-    ActionStatus,
-    BrokerTier,
-    Channel,
-    CycleRequest,
-    LetterKind,
-    LetterMode,
-    Listing,
-)
+from dbr.models import ActionStatus, Channel, CycleRequest, LetterKind, direct_key
 from dbr.outbox import Outbox, RecordingTransport
 from dbr.profiles import load_household
 from dbr.workflow import build_workflow, run_cycle
 
-from .conftest import EXAMPLE, FIXTURES, household_switch_on
+from .conftest import EXAMPLE, household_switch_on
 
 HID = "example-family"
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
@@ -48,22 +37,11 @@ DAY = timedelta(days=1)
 AUTHSERV = "mail.example.test"
 PF = "peoplefinder.example.test"
 BROKER = "peoplefinder-example"
-URL = f"https://{PF}/p/avery-example-1"
 CATALOG = (
     "brokers:\n"
     f"  - {{id: {BROKER}, name: PeopleFinder Example, domain: {PF}, kind: people_search,"
     f" privacy_email: privacy@{PF}}}\n"
 )
-LISTING = {
-    "listings": [
-        {
-            "url": URL,
-            "name": "Avery Example",
-            "locations": ["Springfield, NC", "Riverton, VA"],
-            "relatives": ["Jordan Example"],
-        }
-    ]
-}
 ID_ASK = (
     "Before we can process your request, please send a copy of your government-issued photo ID."
 )
@@ -143,22 +121,20 @@ class Rig:
     """One household's files under ``tmp_path`` and the fakes around them. Each call to
     ``cycle`` / ``letters`` builds a fresh outbox (a new job) reading the gate again."""
 
-    def __init__(self, tmp_path, *, state="VA", bundled=False, found=True) -> None:
+    def __init__(self, tmp_path, *, state="VA", bundled=False, one_adult=True) -> None:
         self.data = tmp_path / "data"
         self.data.mkdir()
         self.household_file = self.data / "household.yaml"
         text = EXAMPLE.read_text().replace("residence_state: NC", f"residence_state: {state}")
         assert f"residence_state: {state}" in text
+        if one_adult:  # one adult gets the letters, so a catalog of one broker means one thread
+            text = text.replace("consent: agreed", "consent: none")
         self.household_file.write_text(text)
         self.catalog_path = None if bundled else tmp_path / "catalog.yaml"
         if self.catalog_path is not None:
             self.catalog_path.write_text(CATALOG)
         self.brokers = load_catalog(self.catalog_path)
         self.household = load_household(self.household_file)
-        self.search_dir = tmp_path / "search"
-        self.search_dir.mkdir()
-        if found:
-            (self.search_dir / f"{BROKER}.json").write_text(json.dumps(LISTING))
         self.mailbox = tmp_path / "mailbox"
         self.mailbox.mkdir()
         self.now = T0
@@ -176,9 +152,7 @@ class Rig:
         self.ledger = Ledger(self.data, HID)
 
     # the owner's side
-    def turn_on(self, mode: LetterMode | None = None) -> None:
-        if mode is not None:
-            update_settings(self.data, HID, lambda s: s.model_copy(update={"letter_mode": mode}))
+    def turn_on(self) -> None:
         household_switch_on(
             self.data, HID, catalog=self.catalog_path, household_file=self.household_file
         )
@@ -188,10 +162,6 @@ class Rig:
 
     def stored(self):
         return read_settings(self.data, HID)[0]
-
-    def mode(self) -> LetterMode:
-        stored = self.stored()
-        return stored.letter_mode if stored else LetterMode.MATCHED
 
     def off_ids(self) -> set[str]:
         stored = self.stored()
@@ -218,13 +188,10 @@ class Rig:
 
     async def cycle(self):
         workflow = build_workflow(
-            scout=ScoutAgent(FixtureSearcher(self.search_dir)),
-            matcher=MatchAgent(None),
             requester=RequestAgent(),
             outbox=self.outbox(),
             evidence=self.evidence,
             ledger=self.ledger,
-            letter_mode=self.mode(),
             clock=lambda: self.now,
         )
         request = CycleRequest(
@@ -240,7 +207,6 @@ class Rig:
         return await letters_pass(
             household=self.household,
             brokers_on=[b for b in self.brokers if b.id not in self.off_ids()],
-            mode=self.mode(),
             ledger=self.ledger,
             outbox=self.outbox(),
             requester=RequestAgent(),
@@ -319,14 +285,14 @@ def rig(tmp_path):
 # --- a whole life ------------------------------------------------------------------------
 
 
-async def test_a_virginia_adult_goes_from_listing_to_unresolved(rig):
+async def test_a_virginia_adult_goes_from_direct_letter_to_unresolved(rig):
     rig.turn_on()
     law = STATE_LAWS["VA"]
     cited = law.name.lower()
 
-    # Day 0: the search finds the listing, the letter goes in the same cycle.
+    # Day 0: the direct letter goes in the first cycle.
     report = await rig.cycle()
-    assert report.filed == 1 and report.waiting == 0
+    assert report.queued == 1 and report.waiting == 0
     assert [a.status for a in report.actions] == [ActionStatus.SENT]
     assert len(rig.transport.sent) == 1
     first = rig.transport.sent[0]
@@ -337,19 +303,19 @@ async def test_a_virginia_adult_goes_from_listing_to_unresolved(rig):
     assert (thread.law_state, thread.response_days) == ("VA", law.response_days)
     assert thread.due_at == T0 + timedelta(days=law.response_days)
 
-    # Nothing is due while the broker has time; the same page found again is not a new letter.
+    # Nothing is due while the broker has time; the same pair again is not a new letter.
     await rig.day(10)
     assert len(rig.transport.sent) == 1
     again = await rig.cycle()
     assert len(rig.transport.sent) == 1
-    assert [a.status for a in again.actions] == []  # the listing is already a thread
+    assert [a.status for a in again.actions] == []  # the pair is already a thread
     assert len(rig.ledger.threads()) == 1
 
     # The reminder goes on the deadline, not the day before.
     await rig.day(law.response_days - 1)
-    assert rig.kinds() == [LetterKind.LISTING]
+    assert rig.kinds() == [LetterKind.DIRECT]
     await rig.day(law.response_days)
-    assert rig.kinds() == [LetterKind.LISTING, LetterKind.REMINDER]
+    assert rig.kinds() == [LetterKind.DIRECT, LetterKind.REMINDER]
     assert cited in rig.transport.sent[-1]["body"].lower()
 
     # A mail that only claims to be the broker changes nothing.
@@ -379,7 +345,7 @@ async def test_a_virginia_adult_goes_from_listing_to_unresolved(rig):
     await rig.day(120)
     assert len(rig.transport.sent) == 4
     assert rig.kinds() == [
-        LetterKind.LISTING,
+        LetterKind.DIRECT,
         LetterKind.REMINDER,
         LetterKind.ANSWER_ID,
         LetterKind.FINAL_NOTICE,
@@ -399,7 +365,7 @@ async def test_a_north_carolina_adult_ends_without_a_law_or_a_final_notice(tmp_p
     await rig.day(29)
     assert len(rig.transport.sent) == 1
     await rig.day(30)
-    assert rig.kinds() == [LetterKind.LISTING, LetterKind.REMINDER]
+    assert rig.kinds() == [LetterKind.DIRECT, LetterKind.REMINDER]
     await rig.day(31, ID_ASK)
     assert rig.kinds()[-1] is LetterKind.ANSWER_ID
     result = await rig.day(35, REFUSAL)  # another ask after our answer: no law, so it ends
@@ -417,7 +383,7 @@ async def test_a_north_carolina_silence_closes_no_answer_after_the_reminder(tmp_
     rig.turn_on()
     await rig.cycle()
     await rig.day(30)
-    assert rig.kinds() == [LetterKind.LISTING, LetterKind.REMINDER]
+    assert rig.kinds() == [LetterKind.DIRECT, LetterKind.REMINDER]
     await rig.day(43)
     assert rig.thread().state is ThreadState.SENT
     result = await rig.day(44)
@@ -471,14 +437,14 @@ async def test_with_either_key_off_no_follow_up_goes(rig, key):
     await rig.cycle()
     await rig.letters()
     assert len(rig.transport.sent) == 1
-    assert rig.kinds() == [LetterKind.LISTING]
+    assert rig.kinds() == [LetterKind.DIRECT]
     assert len(rig.reserved_lines()) == 1
     key_on(rig, key)
     await rig.letters()
-    assert rig.kinds() == [LetterKind.LISTING, LetterKind.ANSWER_ID]  # the held ask is answered
+    assert rig.kinds() == [LetterKind.DIRECT, LetterKind.ANSWER_ID]  # the held ask is answered
 
 
-async def test_a_mode_change_on_the_web_holds_the_job_until_the_previews_are_read_again(
+async def test_a_broker_change_on_the_web_holds_the_job_until_the_previews_are_read_again(
     rig, tmp_path
 ):
     pytest.importorskip("fastapi")
@@ -502,7 +468,6 @@ async def test_a_mode_change_on_the_web_holds_the_job_until_the_previews_are_rea
         settings,
         web,
         catalog=rig.catalog_path,
-        flows=FIXTURES / "search_flows.yaml",
         clock=lambda: T0,
     )
     client = TestClient(app, base_url="https://testserver")
@@ -523,33 +488,32 @@ async def test_a_mode_change_on_the_web_holds_the_job_until_the_previews_are_rea
 
     assert read_previews().status_code == 200
     assert rig.stored().sending_requested is True
-    assert rig.stored().letter_mode is LetterMode.MATCHED
 
-    # The owner switches the letter mode: sending turns itself off again.
+    # The owner turns the broker off and on again: sending turns itself off at the first
+    # change and stays off until the previews are read again.
+    fields = hidden(client.get("/settings/brokers").text, "/settings/brokers")
+    posted = client.post("/settings/brokers", data=fields, follow_redirects=False)
+    assert posted.status_code == 303 and posted.headers["location"].endswith("saved=off")
+    assert rig.stored().sending_requested is False
     fields = hidden(client.get("/settings/brokers").text, "/settings/brokers")
     posted = client.post(
-        "/settings/brokers",
-        data={**fields, f"broker_{BROKER}": "on", "letter_mode": "direct"},
-        follow_redirects=False,
+        "/settings/brokers", data={**fields, f"broker_{BROKER}": "on"}, follow_redirects=False
     )
-    assert posted.status_code == 303 and posted.headers["location"].endswith("saved=off")
-    assert rig.stored().letter_mode is LetterMode.DIRECT
-    assert rig.stored().sending_requested is False
+    assert posted.status_code == 303 and not rig.stored().sending_requested
 
-    # The job (a new process, reading the files) finds its letters held: the listing letter
-    # for Avery and, in direct mode, a direct letter for Jordan (nothing found there).
+    # The job (a new process, reading the files) finds its letter held: Avery's direct letter.
     report = await rig.cycle()
-    assert [a.status for a in report.actions] == [ActionStatus.HELD] * 2
-    assert {a.letter for a in report.actions} == {LetterKind.LISTING, LetterKind.DIRECT}
+    assert [a.status for a in report.actions] == [ActionStatus.HELD]
+    assert {a.letter for a in report.actions} == {LetterKind.DIRECT}
     await rig.day(1)
     assert rig.transport.sent == []
-    assert [t.state for t in rig.ledger.threads()] == [ThreadState.QUEUED] * 2
+    assert [t.state for t in rig.ledger.threads()] == [ThreadState.QUEUED]
 
     # Reading the previews again turns it on for the new letters, and the letter goes.
     assert read_previews().status_code == 200
     assert rig.stored().sending_requested is True
     await rig.day(2)
-    assert len(rig.transport.sent) == 2
+    assert len(rig.transport.sent) == 1
     assert {t.state for t in rig.ledger.threads()} == {ThreadState.SENT}
 
 
@@ -572,8 +536,8 @@ async def test_letters_changed_since_the_switch_was_turned_on_hold_sending(rig):
 
 
 def queue_first_letter(rig: Rig) -> None:
-    key = Listing(household_id=HID, person_id="parent-1", broker_id=BROKER, url=URL, name="x").key
-    rig.ledger.queue(LetterKind.LISTING, "parent-1", BROKER, key, URL, rig.now)
+    key = direct_key(HID, "parent-1", BROKER)
+    rig.ledger.queue(LetterKind.DIRECT, "parent-1", BROKER, key, None, rig.now)
 
 
 CRASH_POINTS = [
@@ -615,10 +579,10 @@ async def test_a_crash_after_reserving_never_sends_a_second_time(rig, where, wen
     for n in (0, 1, 2):
         rig.now = T0 + n * DAY
         await rig.letters()
-        await rig.cycle()  # the search finds the same page again: no new request
+        await rig.cycle()  # the same pair again: no new request
     assert len(rig.transport.sent) == went
     assert [t.state for t in rig.ledger.threads()] == [state]
-    assert [m.kind for m in rig.thread().messages] == [LetterKind.LISTING]
+    assert [m.kind for m in rig.thread().messages] == [LetterKind.DIRECT]
 
     # Nor does silence bring a reminder for a letter that may or may not have gone.
     if state is ThreadState.UNCERTAIN:
@@ -648,22 +612,19 @@ async def test_a_crash_while_a_reminder_goes_never_sends_a_second_reminder(rig):
     for n in (45, 46, 50):
         await rig.day(n)
     assert len(rig.transport.sent) == 2
-    assert rig.kinds() == [LetterKind.LISTING, LetterKind.REMINDER]
+    assert rig.kinds() == [LetterKind.DIRECT, LetterKind.REMINDER]
 
 
-# --- direct mode on the bundled catalog ----------------------------------------------------------
+# --- a cycle on the bundled catalog ----------------------------------------------------------
 
 
-async def test_direct_mode_sends_at_most_ten_a_day_to_the_two_tiers_and_never_for_the_minor(
+async def test_a_cycle_sends_at_most_ten_a_day_to_every_enabled_email_broker_not_the_minor(
     tmp_path,
 ):
-    rig = Rig(tmp_path, state="NC", bundled=True, found=False)
-    rig.turn_on(LetterMode.DIRECT)
-    tiers = (BrokerTier.PEOPLE_SEARCH, BrokerTier.LARGEST)
+    rig = Rig(tmp_path, state="NC", bundled=True, one_adult=False)
+    rig.turn_on()
     eligible = [
-        b
-        for b in rig.brokers
-        if b.id not in rig.off_ids() and b.tier in tiers and channel_for(b)[0] is Channel.EMAIL
+        b for b in rig.brokers if b.id not in rig.off_ids() and channel_for(b)[0] is Channel.EMAIL
     ]
     adults = [m for m in rig.household.members if m.may_act]
     minors = [m for m in rig.household.members if not m.may_act]
@@ -677,7 +638,7 @@ async def test_direct_mode_sends_at_most_ten_a_day_to_the_two_tiers_and_never_fo
     assert len(rig.reserved_lines()) == DAILY_LIMIT
 
     # Each later day sends at most ten more, until every pair has its one letter.
-    for n in range(1, 8):
+    for n in range(1, wanted // DAILY_LIMIT + 2):
         rig.now = T0 + n * DAY
         before = len(rig.transport.sent)
         await rig.letters()
@@ -696,11 +657,3 @@ async def test_direct_mode_sends_at_most_ten_a_day_to_the_two_tiers_and_never_fo
     for secret in ("Riley", "555-0100", "avery@example.test", "1980", "Jordan Example 1982"):
         assert secret not in text
     assert all(m["reply_to"] == rig.household.contact_email for m in sent)
-
-
-async def test_direct_mode_sends_nothing_while_the_mode_is_matched(tmp_path):
-    rig = Rig(tmp_path, state="NC", bundled=True, found=False)
-    rig.turn_on(LetterMode.MATCHED)
-    await rig.cycle()
-    await rig.letters()
-    assert rig.transport.sent == [] and rig.ledger.threads() == []

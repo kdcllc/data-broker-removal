@@ -9,7 +9,7 @@ every 15 minutes: it honours the requests you make on the web UI's **Run** page 
 follows the schedule you pick there, which is off until you choose weekly or monthly
 (see [Schedule and run now](#schedule-and-run-now)). On a schedule it also runs the
 daily letters pass, which sends nothing while sending is off.
-While the bundled search flows are empty, a scheduled cycle visits no broker site.
+A scheduled cycle visits no broker site.
 
 Everything below runs in **your** Azure subscription and GitHub repository settings.
 No subscription, tenant or client ID is ever committed; they live in GitHub secrets.
@@ -27,7 +27,7 @@ every other stack reads it with a `data` block. Terraform's state keeps its own 
 | `key-vaults` | `kv-kdcllc-dbr-app-prod`, RBAC-only, purge protection; the job's identity has no role on it (no job code reads it); the web UI can read only its own three secrets, once they exist. `kv-kdcllc-dbr-mail-prod`, the mail vault, the same way: only the mailbox settings; the web UI may write them, the jobs read them |
 | `container-registry` | `acrkdcllcdbrprod`, Basic, admin off; job and web UI pull, pipeline pushes |
 | `storage` | `stkdcllcdbrprod` with the `dbr-data` file share (your `/data`) |
-| `openai` | An Azure OpenAI account and the `match` model deployment; only the job's identity may call it (Cognitive Services OpenAI User) |
+| `openai` | An Azure OpenAI account and the `match` model deployment (the name is kept; it now serves only the inbox's reply reading); only the job's identity may call it (Cognitive Services OpenAI User) |
 | `container-apps` | `cae-kdcllc-dbr-prod` environment, the `caj-kdcllc-dbr-prod` job (`dbr scheduled`, every 15 minutes) and the `caj-kdcllc-dbr-inbox-prod` inbox job (manual; it reads only the IMAP settings) |
 | `monitoring` | An email action group, an alert on failed job runs, and a monthly cost budget (default $25) for `rg-dbr-prod` and the state group |
 | `web` | `ca-kdcllc-dbr-web-prod`, the web UI, in the job's environment, served at `https://dbr.moedim.dev` with two DNS records in the owner's zone and a free managed certificate (see [Web UI](#web-ui)) |
@@ -490,10 +490,9 @@ share. The web UI's identity is kept out of that: a compromise of the web app ge
 web app's own rights (the settings file, the household file, the mailbox settings) and
 no more. Nothing typed on the page is stored or reaches a job.
 
-**A scheduled cycle visits no broker site** while the bundled search flows
-(`src/dbr/catalog/search_flows.yaml`) are empty: every broker is recorded as
-`no_flow`. A flow is added only after it is captured and verified against that
-broker's live site, and only with your yes. Sending stays off either way.
+**A scheduled cycle visits no broker site**: it writes one direct letter per
+consenting member and enabled email broker and hands it to the outbox, which sends
+nothing while sending is off.
 
 **Cost (an estimate).** A check every 15 minutes is about 96 job runs a day, roughly
 2,900 a month. Most find nothing to do and exit within seconds (start-up of the image
@@ -536,7 +535,7 @@ Every run combines them in one place (`dbr.gate`): `dbr check`, `dbr run`, `dbr 
 `dbr letters` and `dbr scheduled` print `Sending: off (Azure switch off)`, `Sending:
 off (your switch off)` or `Sending: on`. Your switch also reads off while the settings
 file cannot be read or holds a choice that is not valid, and it is turned off again
-whenever you change the brokers, the letter mode or the letter wording, so the letters
+whenever you change the brokers or the letter wording, so the letters
 you approved are the ones that go.
 
 Turning your switch on stores a fingerprint of the letters you read
@@ -558,8 +557,7 @@ The web app and the jobs read the broker catalog from the same setting,
 fingerprint are made from the catalog a cycle uses.
 
 **Turning the Azure switch on later** is the owner's decision, made once the letter
-previews, the catalog's contact channels and the verified search flows are what you
-want. It is a change to this repository's Terraform (`DBR_SENDING_ENABLED = "true"` in
+previews and the catalog's contact channels are what you want. It is a change to this repository's Terraform (`DBR_SENDING_ENABLED = "true"` in
 `resources/container-apps/main.tf` and `resources/web/main.tf`, with the guard tests in
 `tests/test_infra.py` changed in the same reviewed pull request), then **Terraform
 Container Apps** and **Terraform Web** run from GitHub, each waiting for your approval

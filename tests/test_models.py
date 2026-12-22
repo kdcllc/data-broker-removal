@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from dbr.catalog import load_catalog
-from dbr.models import Consent, InboxResult, Listing, RemovalAction
+from dbr.models import Consent, InboxResult, RemovalAction
 from dbr.profiles import ProfileError, load_household
 
 from .test_catalog import role_rank
@@ -37,12 +37,6 @@ def test_unknown_fields_rejected(tmp_path: Path):
     f.write_text("id: h\nresidence_state: NC\nssn: x\nmembers: []\n")
     with pytest.raises(ValueError):
         load_household(f)
-
-
-def test_listing_key_is_stable_and_hides_text():
-    a = Listing(household_id="h", person_id="p", broker_id="b", url="https://x/1", name="N M")
-    b = Listing(household_id="h", person_id="p", broker_id="b", url="https://x/1", name="Other")
-    assert a.key == b.key and len(a.key) == 16 and "N M" not in a.key
 
 
 def test_every_catalog_email_is_a_role_mailbox():
@@ -87,20 +81,13 @@ def test_direct_key_is_stable_and_distinct():
     assert k != direct_key("x", "p", "b") and k != direct_key("h", "p", "x")
 
 
-def test_listing_key_differs_per_person():
-    kw = {"household_id": "h", "broker_id": "b", "url": "https://b.test/r", "name": "N M"}
-    a = Listing(person_id="p1", **kw)
-    b = Listing(person_id="p2", **kw)
-    assert a.key != b.key
-
-
 def test_new_record_defaults():
-    from dbr.models import FIRST_LETTERS, CycleReport, LetterKind, LetterMode
+    from dbr.models import FIRST_LETTERS, CycleReport, LetterKind
 
+    # listing is a legacy kind kept for readers of old sent letters
     assert {LetterKind.LISTING, LetterKind.DIRECT} == FIRST_LETTERS
-    assert LetterMode("matched") and LetterMode("direct")
     assert CycleReport.model_fields["waiting"].default == 0
     action, result = RemovalAction.model_fields, InboxResult.model_fields
-    assert action["letter"].default is LetterKind.LISTING
+    assert action["letter"].default is LetterKind.DIRECT
     assert action["listing_url"].default is None and action["law_state"].default is None
     assert result["detail"].default is None and result["verified"].default is False

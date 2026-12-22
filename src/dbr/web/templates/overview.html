@@ -33,21 +33,19 @@ Terraform, changed only with the owner's yes) and your own switch, on the
   <caption>Per family member</caption>
   <thead><tr>
     <th scope="col">Member</th><th scope="col">Consent</th>
-    <th scope="col" class="num">Listings found</th><th scope="col" class="num">Requests written</th>
+    <th scope="col" class="num">Requests written</th>
     <th scope="col" class="num">Sent</th><th scope="col" class="num">Confirmed removed</th>
-    <th scope="col" class="num">Waiting</th><th scope="col" class="num">Blocked / skipped</th>
+    <th scope="col" class="num">Waiting</th>
   </tr></thead>
   <tbody>
   {% for row in rows %}{% set c = row.counts %}
   <tr>
     <th scope="row">{{ row.member.full_name }}</th>
     <td>{% if row.member.may_act %}{{ row.member.consent }}{% else %}<span class="badge off">none: skipped</span>{% endif %}</td>
-    <td class="num">{{ c.listings_found if c else 0 }}</td>
     <td class="num">{{ c.requests_written if c else 0 }}</td>
     <td class="num">{{ c.sent if c else 0 }}</td>
     <td class="num">{{ c.confirmed if c else 0 }}</td>
     <td class="num">{{ c.waiting if c else 0 }}</td>
-    <td class="num">{{ c.blocked_skipped if c else 0 }}</td>
   </tr>
   {% endfor %}
   </tbody>
@@ -56,9 +54,8 @@ Terraform, changed only with the owner's yes) and your own switch, on the
 <p class="small">Where the request ledger has a request, its state decides the counts.
 Waiting: requests written and not yet closed (queued, sent, not certain it was sent, or
 asking for more); a reminder, an answer or a held or failed follow-up never changes a
-sent request's state. Blocked / skipped: broker searches that were blocked, have no
-search flow yet or failed, and requests with no channel. Confirmed counts only replies
-from an authenticated broker sender.</p>
+sent request's state. Confirmed counts only replies from an authenticated broker
+sender.</p>
 {% elif ctx.household %}
 <p>No family members yet. <a href="/family/new">Add one</a>.</p>
 {% endif %}

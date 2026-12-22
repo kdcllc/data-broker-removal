@@ -1,8 +1,8 @@
 """Follow-ups and the letters pass (design.md § When a follow-up is due, § Order of work).
 
 ``plan`` is a pure function of the ledger's threads, the household and the time: it says
-which letters are due, in the order they are sent (due follow-ups, then queued listing
-letters, then queued direct letters, each oldest first). ``closures`` says which threads
+which letters are due, in the order they are sent (due follow-ups, then queued direct
+letters, each oldest first). ``closures`` says which threads
 are over. ``letters_pass`` holds the pass lock, recovers, closes what is over, then
 dispatches through the ``Outbox`` until the daily limit, the gate turning off, an
 unavailable mailbox, an evidence line that cannot be written or a ledger problem.
@@ -29,15 +29,9 @@ from dbr.locks import LockHeld
 from dbr.models import (
     ActionStatus,
     Broker,
-    BrokerTier,
     Channel,
-    Consent,
-    Decision,
     Household,
     LetterKind,
-    LetterMode,
-    Listing,
-    MatchResult,
     PersonProfile,
     RemovalAction,
     ReplyDetail,
@@ -46,7 +40,6 @@ from dbr.models import (
 INBOX_MAX_AGE = timedelta(hours=48)
 NOTICE_WAIT = timedelta(days=14)
 HOLD_CLOSE = timedelta(days=60)
-RELISTED_AFTER = timedelta(days=30)
 DEFAULT_RESPONSE_DAYS = 30
 
 _ANSWER_FOR = {
@@ -55,7 +48,6 @@ _ANSWER_FOR = {
     ReplyDetail.DETAILS: LetterKind.ANSWER_DETAILS,
     ReplyDetail.REFUSED: LetterKind.ANSWER_REFUSED,
 }
-_DIRECT_TIERS = {BrokerTier.PEOPLE_SEARCH, BrokerTier.LARGEST}
 
 
 @dataclass(frozen=True)
@@ -103,8 +95,6 @@ def _decide(
     """What a thread beyond its first letter is due for now (table in design.md)."""
     if t.in_flight:
         return None
-    if t.state in (ThreadState.CONFIRMED, ThreadState.NO_RECORD):
-        return _relisted(t, now)
     if t.state is not ThreadState.SENT:
         return None
     fresh = inbox_read_at is not None and now - inbox_read_at <= INBOX_MAX_AGE
@@ -159,18 +149,6 @@ def _decide(
     return None
 
 
-def _relisted(t: Thread, now: datetime) -> Planned | None:
-    if t.rematch_at is None or t.rematch_url is None or t.closed_at is None:
-        return None
-    if t.rematch_at - t.closed_at < RELISTED_AFTER:
-        return None
-    if t.used(LetterKind.RELISTED):
-        return None
-    if t.reopened_at is not None and now - t.reopened_at < timedelta(days=45):
-        return None
-    return Planned(LetterKind.RELISTED, t.key, t.person_id, t.broker_id, listing_url=t.rematch_url)
-
-
 def _person(household: Household, person_id: str) -> PersonProfile | None:
     for m in household.members:
         if m.id == person_id:
@@ -182,24 +160,15 @@ def _may_send(
     t: Thread,
     household: Household,
     brokers: dict[str, Broker],
-    mode: LetterMode,
 ) -> bool:
     """The rechecks before any letter: the person is still in the household and may be
-    acted for, the broker is in the catalog, on and has an email channel."""
+    acted for (self, agreed or guardian), the broker is in the catalog, on and has an
+    email channel."""
     person = _person(household, t.person_id)
     broker = brokers.get(t.broker_id)
     if person is None or not person.may_act or broker is None:
         return False
-    if channel_for(broker)[0] is not Channel.EMAIL:
-        return False
-    if t.kind is LetterKind.DIRECT:
-        if mode is not LetterMode.DIRECT:
-            return False
-        if person.consent not in (Consent.SELF, Consent.AGREED):
-            return False
-        if broker.tier not in _DIRECT_TIERS:
-            return False
-    return True
+    return channel_for(broker)[0] is Channel.EMAIL
 
 
 def _evaluate(
@@ -207,55 +176,34 @@ def _evaluate(
     inbox_read_at: datetime | None,
     household: Household,
     brokers_on: Collection[Broker],
-    mode: LetterMode,
     now: datetime,
 ) -> tuple[list[Planned], list[Closure]]:
     brokers = {b.id: b for b in brokers_on}
     follow: list[Planned] = []
     closures: list[Closure] = []
-    listing: list[Planned] = []
     direct: list[Planned] = []
     for t in threads:
         if t.state is ThreadState.QUEUED:
-            if not _may_send(t, household, brokers, mode):
-                continue
-            if t.kind is LetterKind.LISTING:
-                if t.listing_url and _listing_key(household, t) == t.key:
-                    listing.append(
-                        Planned(LetterKind.LISTING, t.key, t.person_id, t.broker_id, t.listing_url)
-                    )
-            elif t.kind is LetterKind.DIRECT:
+            # An old queued listing thread is never sent: skipped, nothing logged.
+            if t.kind is LetterKind.DIRECT and _may_send(t, household, brokers):
                 direct.append(Planned(LetterKind.DIRECT, t.key, t.person_id, t.broker_id))
             continue
         decided = _decide(t, household, inbox_read_at, now)
         if isinstance(decided, Closure):
             closures.append(decided)  # a closure needs no letter, so no channel
-        elif decided is not None and _may_send(t, household, brokers, mode):
+        elif decided is not None and _may_send(t, household, brokers):
             follow.append(decided)
-    return follow + listing + direct, closures
-
-
-def _listing_key(household: Household, t: Thread) -> str:
-    return Listing(
-        household_id=household.id,
-        person_id=t.person_id,
-        broker_id=t.broker_id,
-        url=t.listing_url or "",
-        name="x",
-    ).key
+    return follow + direct, closures
 
 
 def plan(
     household: Household,
     brokers_on: Collection[Broker],
-    mode: LetterMode,
     ledger: Ledger,
     now: datetime,
 ) -> list[Planned]:
     """The letters due now, in the order they are sent. Reads the ledger, writes nothing."""
-    letters, _ = _evaluate(
-        ledger.threads(), ledger.inbox_read_at(), household, brokers_on, mode, now
-    )
+    letters, _ = _evaluate(ledger.threads(), ledger.inbox_read_at(), household, brokers_on, now)
     return letters
 
 
@@ -264,11 +212,10 @@ def plan_threads(
     inbox_read_at: datetime | None,
     household: Household,
     brokers_on: Collection[Broker],
-    mode: LetterMode,
     now: datetime,
 ) -> tuple[list[Planned], list[Closure]]:
     """The pure core of ``plan``, with the threads given: letters due and threads over."""
-    return _evaluate(threads, inbox_read_at, household, brokers_on, mode, now)
+    return _evaluate(threads, inbox_read_at, household, brokers_on, now)
 
 
 @dataclass
@@ -289,24 +236,6 @@ def _action(
     requester,
     now: datetime,
 ) -> RemovalAction:
-    if planned.kind is LetterKind.LISTING:
-        person = household.member(planned.person_id)
-        listing = Listing(
-            household_id=household.id,
-            person_id=person.id,
-            broker_id=broker.id,
-            url=planned.listing_url or "",
-            name=person.full_name,
-        )
-        match = MatchResult(
-            household_id=household.id,
-            person_id=person.id,
-            listing=listing,
-            score=1.0,
-            decision=Decision.FILE,
-            decided_by="rules",
-        )
-        return requester.compose(household, broker, match)
     if planned.kind is LetterKind.DIRECT:
         return requester.compose_direct(household, broker, planned.person_id)
     first = t.sent_at or t.last_seen_at or now
@@ -321,7 +250,7 @@ def _action(
 
 
 def _response_days(action: RemovalAction, household: Household) -> int:
-    if action.law_state is None or action.letter not in (LetterKind.LISTING, LetterKind.DIRECT):
+    if action.law_state is None or action.letter is not LetterKind.DIRECT:
         return DEFAULT_RESPONSE_DAYS
     from dbr.legal import state_law
 
@@ -333,7 +262,6 @@ async def letters_pass(
     *,
     household: Household,
     brokers_on: Collection[Broker],
-    mode: LetterMode,
     ledger: Ledger,
     outbox,
     requester,
@@ -347,9 +275,7 @@ async def letters_pass(
         return result
     try:
         with ledger.pass_lock():
-            await _pass(
-                result, household, brokers_on, mode, ledger, outbox, requester, now, evidence
-            )
+            await _pass(result, household, brokers_on, ledger, outbox, requester, now, evidence)
     except LockHeld:
         result.busy = True
         result.notes.append("letters: another letters pass is running; the letters stay queued")
@@ -360,7 +286,6 @@ async def _pass(
     result: PassResult,
     household: Household,
     brokers_on: Collection[Broker],
-    mode: LetterMode,
     ledger: Ledger,
     outbox,
     requester,
@@ -370,7 +295,7 @@ async def _pass(
     ledger.recover(now)
     ledger.drop_stale(now)
     threads = ledger.threads()
-    letters, closures = _evaluate(threads, ledger.inbox_read_at(), household, brokers_on, mode, now)
+    letters, closures = _evaluate(threads, ledger.inbox_read_at(), household, brokers_on, now)
     for c in closures:
         if ledger.close(c.key, c.state, now):
             result.closed.append(c)

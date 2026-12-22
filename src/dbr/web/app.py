@@ -22,7 +22,7 @@ shown above the button (and only for the letters they read: changed letters refu
 post, checked again under the settings lock, and the letters' fingerprint is stored so
 the jobs hold sending if the letters change later); off, at any time. Nothing is sent
 until the Azure switch is on as well, and even then only by the jobs, through the
-outbox. Changing the letter wording, the letter mode or the
+outbox. Changing the letter wording or the
 brokers turned off turns the household's key off again, so the owner reads the new
 letters before any of them can go.
 
@@ -103,10 +103,9 @@ from dbr.mail.vault import (
     save_outlook,
     store_for,
 )
-from dbr.models import Broker, BrokerTier, Consent, Household, LetterMode
+from dbr.models import Broker, BrokerTier, Consent, Household
 from dbr.preview import build_preview, example_person, sample_letter
 from dbr.profiles import ProfileError, load_household, save_household
-from dbr.search.flows import load_flows
 from dbr.web.family import (
     CONSENT_CHOICES,
     LAST_MEMBER,
@@ -147,11 +146,6 @@ MAX_FORM_BYTES = 64 * 1024
 MAX_FORM_FIELDS = 40
 
 STATUS_LABELS = {
-    "found": "found",
-    "none": "none",
-    "blocked": "blocked",
-    "no_flow": "no flow",
-    "error": "error",
     "requested": "requested",
     "held": "held",
     "sent": "sent",
@@ -188,7 +182,6 @@ class Context:
     household: Household | None
     household_error: str | None
     brokers: list[Broker]
-    flows: set[str]
 
 
 MailCheck = Callable[..., Awaitable[CheckResult]]
@@ -282,7 +275,6 @@ def create_app(
     web: WebSettings | None = None,
     *,
     catalog: Path | None = None,
-    flows: Path | None = None,
     secret_store: SecretStore | None = None,
     mail_check: MailCheck = check_mailbox,
     clock: Callable[[], datetime] | None = None,
@@ -347,11 +339,7 @@ def create_app(
             brokers = load_catalog(catalog)
         except (OSError, ValueError):
             brokers = []
-        try:
-            flow_ids = set(load_flows(flows, brokers))
-        except (OSError, ValueError):
-            flow_ids = set()
-        return Context(household, error, brokers, flow_ids)
+        return Context(household, error, brokers)
 
     def principal(request: Request) -> str:
         return str(request.scope["state"]["principal"])
@@ -1268,15 +1256,12 @@ def create_app(
     def wording_of(stored: HouseholdSettings | None) -> LetterWording:
         return stored.wording if stored is not None else LetterWording()
 
-    def preview_of(
-        ctx: Context, stored: HouseholdSettings | None, lines: list[dict[str, Any]]
-    ) -> Any:
-        """The letters as a run composes them: the brokers off by choice or by default,
-        the letter mode and the wording (the same inputs as the send gate's fingerprint)."""
+    def preview_of(ctx: Context, stored: HouseholdSettings | None) -> Any:
+        """The letters as a run composes them: the brokers off by choice or by default
+        and the wording (the same inputs as the send gate's fingerprint)."""
         assert ctx.household is not None
         off = stored.brokers_off(ctx.brokers) if stored else default_off_ids(ctx.brokers)
-        mode = stored.letter_mode if stored else LetterMode.MATCHED
-        return build_preview(ctx.household, ctx.brokers, off, wording_of(stored), lines, mode=mode)
+        return build_preview(ctx.household, ctx.brokers, off, wording_of(stored))
 
     def sending_page(
         request: Request, status: int = 200, *, errors: list[str] | None = None, **extra: Any
@@ -1285,10 +1270,7 @@ def create_app(
         stored, problem = read_settings(ctx)
         preview = None
         if ctx.household is not None:
-            lines, _ = read_evidence(
-                EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
-            )
-            preview = preview_of(ctx, stored, lines)
+            preview = preview_of(ctx, stored)
         data = {
             "ctx": ctx,
             "stored": stored,
@@ -1372,10 +1354,7 @@ def create_app(
                     "Brokers and Letters settings again first. Nothing changed."
                 ],
             )
-        lines, _ = read_evidence(
-            EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
-        )
-        current = preview_of(ctx, stored, lines)
+        current = preview_of(ctx, stored)
         if posted.get("version") != current.version:
             return sending_page(
                 request,
@@ -1464,8 +1443,6 @@ def create_app(
             "ctx": ctx,
             "stored": stored,
             "groups": groups,
-            "modes": [str(m) for m in LetterMode],
-            "mode": str(stored.letter_mode) if stored else str(LetterMode.MATCHED),
             "settings_problem": problem,
             "version": stored.owner_version(BROKER_FIELDS) if stored else "none",
             "errors": errors or [],
@@ -1502,14 +1479,6 @@ def create_app(
                     errors=["brokers: only catalog brokers can be chosen. Nothing was saved."],
                 )
             ticked.add(broker_id)
-        mode_value = posted.get("letter_mode")
-        if mode_value is not None and mode_value not in {str(m) for m in LetterMode}:
-            # Names the rule only: the posted value is not echoed.
-            return brokers_page(
-                request,
-                400,
-                errors=["letter_mode: choose one of the two options. Nothing was saved."],
-            )
         stored, problem = read_settings(ctx)
         if stored is None:
             return brokers_page(request, 409, errors=[f"{problem} Nothing was saved."])
@@ -1530,18 +1499,13 @@ def create_app(
             defaults = default_off_ids(ctx.brokers)
             gone_off = {x for x in current.disabled_brokers if x not in known}
             gone_opted = {x for x in current.enabled_brokers if x not in known}
-            mode = LetterMode(mode_value) if mode_value is not None else current.letter_mode
             chosen = {
                 "disabled_brokers": sorted(((known - ticked) - defaults) | gone_off),
                 "enabled_brokers": sorted((ticked & defaults) | gone_opted),
-                "letter_mode": mode,
             }
             new = current.model_copy(update=chosen)
             # A change is what the letters would show: who is off, or who gets a letter.
-            changed = (
-                new.brokers_off(ctx.brokers) != current.brokers_off(ctx.brokers)
-                or mode is not current.letter_mode
-            )
+            changed = new.brokers_off(ctx.brokers) != current.brokers_off(ctx.brokers)
             update = turn_off_if(changed, current)
             turned_off = bool(update)
             return new.model_copy(update=update)

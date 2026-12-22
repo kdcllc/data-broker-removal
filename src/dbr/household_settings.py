@@ -22,7 +22,6 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     sending_fingerprint: 0123abcd...   # the letters' fingerprint when it was turned on
     disabled_brokers: [radaris]      # catalog brokers turned off for this household
     enabled_brokers: [acme]          # opt-ins for catalog brokers that are off by default
-    letter_mode: matched             # matched | direct (letters that name no listing)
     last_letters_started_at: ...     # the daily letters pass, as for a cycle
     last_letters_finished_at: ...
     last_letters_exit: 0
@@ -39,7 +38,7 @@ Files share where ``flock`` does not) from the read to the write, so two writers
 interleave, and writes atomically, with the previous version kept in
 ``<data dir>/backups/settings-*.yaml`` (the same rules as the household file's
 backups). A field this code does not know is kept on every write, so an older image
-rolled back to never drops a newer setting.
+rolled back to never drops a newer setting (except ``RETIRED_KEYS``, which are dropped).
 
 The owner's sending switch, broker choices and letter wording are read leniently: a
 value that is not valid is replaced by its default and a note says which field (never
@@ -105,7 +104,7 @@ from pydantic import (
 
 from dbr.letters import LetterWording, check_text
 from dbr.locks import LockHeld, exclusive
-from dbr.models import Broker, LetterMode, Slug
+from dbr.models import Broker, Slug
 from dbr.profiles import write_with_backup
 
 
@@ -142,7 +141,10 @@ SENDING_FIELDS = (
     "sending_requested_by",
     "sending_fingerprint",
 )
-BROKER_FIELDS = ("disabled_brokers", "enabled_brokers", "letter_mode")
+BROKER_FIELDS = ("disabled_brokers", "enabled_brokers")
+# Keys an older version wrote and this one no longer reads: dropped on load, so they are
+# not written back (the one exception to "a field this code does not know is kept").
+RETIRED_KEYS = frozenset({"letter_mode"})
 LETTER_FIELDS = ("letter_intro", "letter_closing")
 # Who turned sending on: "owner" (loopback, no sign-in) or 12 hex characters of a hash
 # of the signed-in principal id (never the id itself).
@@ -223,7 +225,6 @@ class HouseholdSettings(BaseModel):
     sending_fingerprint: Fingerprint | None = None
     disabled_brokers: list[Slug] = Field(default_factory=list)
     enabled_brokers: list[Slug] = Field(default_factory=list)
-    letter_mode: LetterMode = LetterMode.MATCHED
     letter_intro: str | None = None
     letter_closing: str | None = None
     # Which lenient fields were not valid in the file and were read as their default
@@ -349,7 +350,6 @@ _LENIENT: dict[str, TypeAdapter[Any]] = {
     "sending_fingerprint": TypeAdapter(Fingerprint | None),
     "disabled_brokers": TypeAdapter(list[Slug]),
     "enabled_brokers": TypeAdapter(list[Slug]),
-    "letter_mode": TypeAdapter(LetterMode),
     "letter_intro": TypeAdapter(str | None),
     "letter_closing": TypeAdapter(str | None),
 }
@@ -358,7 +358,8 @@ _LENIENT: dict[str, TypeAdapter[Any]] = {
 def _lenient(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """``raw`` with each owner choice that is not valid removed (so it reads as its
     default), and a note per removed field. Names the field and the rule only."""
-    kept, notes = dict(raw), []
+    kept = {k: v for k, v in raw.items() if k not in RETIRED_KEYS}
+    notes: list[str] = []
     for field, adapter in _LENIENT.items():
         if field not in kept:
             continue

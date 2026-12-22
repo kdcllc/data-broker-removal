@@ -70,11 +70,9 @@ def test_the_main_job_checks_every_15_minutes_and_the_inbox_job_stays_manual():
     assert re.search(r'variable "job_args".*?default\s*=\s*\["check"\]', variables, re.S)
 
 
-def test_a_scheduled_cycle_visits_no_broker_site_until_flows_are_added():
-    # The 15-minute check runs `dbr run`'s cycle with the bundled flows, which stay empty
-    # until each broker's flow is verified on its live site, with the owner's yes.
-    flows = yaml.safe_load((ROOT / "src" / "dbr" / "catalog" / "search_flows.yaml").read_text())
-    assert flows == {"flows": []}
+def test_a_scheduled_cycle_visits_no_broker_site():
+    # A cycle composes direct letters from files only: no bundled search flows exist.
+    assert not (ROOT / "src" / "dbr" / "catalog" / "search_flows.yaml").exists()
     deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
     assert "visits no broker site" in deploy
 

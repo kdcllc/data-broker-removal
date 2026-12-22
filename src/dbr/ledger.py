@@ -13,11 +13,12 @@ Public interface (``L`` is a ``Ledger``; every change is one locked read-change-
     Ledger(data_dir: Path, household_id: str)
     L.threads() -> list[Thread]                    oldest first (insertion order)
     L.thread(key: str) -> Thread | None
+    L.legacy_blocked_pairs() -> set[tuple[str, str]]  (person_id, broker_id) with an old
+                                                   listing thread that went (any state
+                                                   but queued or failed): no direct letter
     L.inbox_read_at() -> datetime | None
     L.queue(kind: LetterKind, person_id, broker_id, key: str,
-            listing_url: str | None, now) -> QueueResult
-    L.settle_queue(person_id, broker_id, outcome: SearchStatus,
-                   filed_keys: Collection[str]) -> list[str]     dropped keys
+            listing_url: str | None, now) -> QueueResult   only DIRECT (ValueError else)
     L.drop_stale(now) -> list[str]                 queued threads unseen for 45 days
     L.reserve(action: RemovalAction, now, *, response_days: int = 30)
         -> Reservation | Refusal                   Refusal.reason: RefusalReason
@@ -33,8 +34,9 @@ Public interface (``L`` is a ``Ledger``; every change is one locked read-change-
     L.sent_today(now) -> int                       reserved messages in the UTC day
     L.remaining_today(now) -> int                  DAILY_LIMIT - sent_today, at least 0
 
-``Thread`` (pydantic) fields: key, person_id, broker_id, kind (listing | direct), state
-(``ThreadState``), listing_url, last_seen_at, legal_basis, law_state, response_days,
+``Thread`` (pydantic) fields: key, person_id, broker_id, kind (direct; a legacy listing
+loads and follows up but is never queued), state (``ThreadState``),
+listing_url, last_seen_at, legal_basis, law_state, response_days,
 sent_at, due_at (fixed at send time), closed_at, epoch (bumped by each reopening),
 reopened_at, rematch_url, rematch_at, pending_answer (a ``ReplyDetail`` to answer),
 ask_at, second_ask_at (another ask after our answer), hold_at (the mark an unverified or
@@ -44,7 +46,7 @@ Helpers: ``used(kind)`` (a follow-up kind, an answer kind counts any answer, is 
 flight, sent, uncertain or failed three times in this epoch), ``letter_at(*kinds)`` (when
 the latest used message of those kinds was done) and ``in_flight``.
 
-Dropped threads: a queued thread removed by ``queue``, ``settle_queue``, ``drop_stale``,
+Dropped threads: a queued thread removed by ``queue``, ``drop_stale``,
 ``reserve`` or ``release`` keeps its messages in the file's ``dropped`` record (per key).
 They still count in ``sent_today`` and come back, tries included, when the key is queued
 again. Proof of sending: a verified reply of any kind except suspicious, unrelated or
@@ -68,7 +70,6 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Collection
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -87,14 +88,12 @@ from dbr.models import (
     RemovalAction,
     ReplyDetail,
     ReplyKind,
-    SearchStatus,
 )
 
 VERSION = 1
 DAILY_LIMIT = 10
 MAX_TRIES = 3
 STALE_DAYS = 45
-RELISTED_GAP_DAYS = 45
 DEFAULT_RESPONSE_DAYS = 30
 MAX_REPLY_KEYS = 500
 
@@ -176,8 +175,7 @@ class RefusalReason(StrEnum):
 
 class QueueResult(StrEnum):
     QUEUED = "queued"  # added or refreshed
-    REMATCHED = "rematched"  # recorded as a re-match on a thread beyond queued
-    IGNORED = "ignored"  # a queued direct letter the pair's listing thread makes moot
+    IGNORED = "ignored"  # a thread that already went: nothing queued
 
 
 class ReplyEffect(StrEnum):
@@ -339,6 +337,15 @@ def _delete(state: _State, key: str) -> None:
     t = state.threads.pop(key)
     if t.messages:
         state.dropped[key] = list(t.messages)
+
+
+def _listing_went(st: _State, person_id: str, broker_id: str) -> bool:
+    """Whether an old (legacy) listing letter to this person and broker was sent or is
+    unsettled: a queued or failed one never went."""
+    return any(
+        t.state not in (ThreadState.QUEUED, ThreadState.FAILED)
+        for t in st.pair(person_id, broker_id, LetterKind.LISTING)
+    )
 
 
 def _new_thread(state: _State, **fields: Any) -> Thread:
@@ -556,6 +563,13 @@ class Ledger:
     def thread(self, key: str) -> Thread | None:
         return self._load().threads.get(key)
 
+    def legacy_blocked_pairs(self) -> set[tuple[str, str]]:
+        st = self._load()
+        pairs = {
+            (t.person_id, t.broker_id) for t in st.threads.values() if t.kind is LetterKind.LISTING
+        }
+        return {p for p in pairs if _listing_went(st, *p)}
+
     def inbox_read_at(self) -> datetime | None:
         return self._load().inbox_read_at
 
@@ -579,32 +593,17 @@ class Ledger:
         listing_url: str | None,
         now: datetime,
     ) -> QueueResult:
-        if kind not in FIRST_LETTERS:
-            raise ValueError("only a first letter is queued")
+        if kind is not LetterKind.DIRECT:
+            raise ValueError("only a direct letter is queued")
         now = _utc(now)
 
         def go(st: _State) -> QueueResult:
-            direct = st.pair(person_id, broker_id, LetterKind.DIRECT)
-            listings = st.pair(person_id, broker_id, LetterKind.LISTING)
-            if kind is LetterKind.LISTING:
-                absorbing = next(
-                    (t for t in direct if t.state not in (ThreadState.QUEUED, ThreadState.FAILED)),
-                    None,
-                )
-                if absorbing is not None:
-                    if listing_url:
-                        absorbing.rematch_url = listing_url
-                        absorbing.rematch_at = now
-                    return QueueResult.REMATCHED
-                for t in direct:
-                    if t.state is ThreadState.QUEUED:
-                        _delete(st, t.key)
-            else:
-                if any(t.state is not ThreadState.FAILED for t in listings):
-                    for t in direct:
-                        if t.state is ThreadState.QUEUED:
-                            _delete(st, t.key)
-                    return QueueResult.IGNORED
+            if _listing_went(st, person_id, broker_id):
+                # An old listing letter already went to this pair: no second letter.
+                for q in st.pair(person_id, broker_id, LetterKind.DIRECT):
+                    if q.state is ThreadState.QUEUED:
+                        _delete(st, q.key)
+                return QueueResult.IGNORED
             t = st.threads.get(key)
             if t is None:
                 _new_thread(
@@ -621,38 +620,7 @@ class Ledger:
                 t.listing_url = listing_url or t.listing_url
                 t.last_seen_at = now
                 return QueueResult.QUEUED
-            if listing_url:
-                t.rematch_url = listing_url
-                t.rematch_at = now
-            return QueueResult.REMATCHED
-
-        return self._change(go)
-
-    def settle_queue(
-        self,
-        person_id: str,
-        broker_id: str,
-        outcome: SearchStatus,
-        filed_keys: Collection[str],
-    ) -> list[str]:
-        if outcome not in (SearchStatus.FOUND, SearchStatus.NONE):
-            return []
-
-        def go(st: _State) -> list[str]:
-            gone = [
-                t.key
-                for t in st.threads.values()
-                if t.person_id == person_id
-                and t.broker_id == broker_id
-                and t.state is ThreadState.QUEUED
-                and (
-                    (t.kind is LetterKind.LISTING and t.key not in filed_keys)
-                    or (t.kind is LetterKind.DIRECT and outcome is SearchStatus.FOUND)
-                )
-            ]
-            for key in gone:
-                _delete(st, key)
-            return gone
+            return QueueResult.IGNORED
 
         return self._change(go)
 
@@ -684,36 +652,22 @@ class Ledger:
         def go(st: _State) -> Reservation | Refusal:
             t = st.threads.get(key)
             created = False
+            if kind in (LetterKind.LISTING, LetterKind.RELISTED):
+                # Legacy kinds: never reserved again (old threads load and follow up only).
+                return Refusal(RefusalReason.NOT_OPEN)
             if kind in FIRST_LETTERS:
                 if t is not None and t.state is not ThreadState.QUEUED:
                     return Refusal(RefusalReason.ALREADY_SENT)
-                if kind is LetterKind.DIRECT:
-                    listings = st.pair(action.person_id, action.broker_id, LetterKind.LISTING)
-                    if any(x.state is not ThreadState.FAILED for x in listings):
-                        if t is not None:
-                            _delete(st, key)
-                        return Refusal(RefusalReason.ALREADY_SENT)
-                else:
-                    direct = st.pair(action.person_id, action.broker_id, LetterKind.DIRECT)
-                    if any(x.state not in (ThreadState.QUEUED, ThreadState.FAILED) for x in direct):
-                        return Refusal(RefusalReason.ALREADY_SENT)
+                if _listing_went(st, action.person_id, action.broker_id):
+                    if t is not None:
+                        _delete(st, key)
+                    return Refusal(RefusalReason.ALREADY_SENT)
             else:
                 if t is None or (t.person_id, t.broker_id) != (action.person_id, action.broker_id):
                     return Refusal(RefusalReason.NOT_OPEN)
-                want = (
-                    {ThreadState.CONFIRMED, ThreadState.NO_RECORD}
-                    if kind is LetterKind.RELISTED
-                    else {ThreadState.SENT}
-                )
-                if t.state not in want:
+                if t.state is not ThreadState.SENT:
                     return Refusal(RefusalReason.NOT_OPEN)
                 if t.in_flight or t.used(kind):
-                    return Refusal(RefusalReason.ALREADY_SENT)
-                if (
-                    kind is LetterKind.RELISTED
-                    and t.reopened_at is not None
-                    and now - t.reopened_at < timedelta(days=RELISTED_GAP_DAYS)
-                ):
                     return Refusal(RefusalReason.ALREADY_SENT)
             if _count_today(st, now) >= DAILY_LIMIT:
                 return Refusal(RefusalReason.DAILY_LIMIT)

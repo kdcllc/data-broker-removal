@@ -48,7 +48,6 @@ from dbr.models import (
     Household,
     LegalBasis,
     LetterKind,
-    MatchResult,
     PersonProfile,
     RemovalAction,
     direct_key,
@@ -192,56 +191,14 @@ def channel_for(broker: Broker) -> tuple[Channel, str | None]:
     return Channel.NONE, None
 
 
-_GUARDIAN_OPENER = (
+_DIRECT_GUARDIAN_OPENER = (
     "I am the parent or guardian of {name}, a minor, and I am writing on their behalf. "
-    "Please remove their listing, delete the personal information you hold about them, "
-    "and stop selling or sharing it."
+    "I am asking you to delete any personal information you hold about them, and not to "
+    "sell or share it. Thank you for honoring this request."
 )
 
 
 CONFIRM = "Please confirm by reply once it is done."
-
-
-def compose_body(
-    person: PersonProfile,
-    match: MatchResult,
-    basis: LegalBasis,
-    household: Household,
-    wording: LetterWording | None = None,
-) -> str:
-    """The letter. ``wording`` adds the owner's intro and closing, already checked by
-    ``check_text``, only to a letter the owner signs (``signed_by_owner``); they are
-    separate paragraphs, so the fixed lines stay whole."""
-    places = ", ".join(sorted({f"{a.city}, {a.state}" for a in person.addresses})) or "n/a"
-    if person.consent is Consent.GUARDIAN:
-        opener = _GUARDIAN_OPENER.format(name=person.full_name)
-        signer = _guardian_signer(household)
-    else:
-        opener, signer = _opener(basis, household, person), person.full_name
-    if not signed_by_owner(household, person):
-        # Another adult signs this letter: the owner's words are not put in their mouth.
-        wording = None
-    wording = wording or LetterWording()
-    intro = [wording.intro, ""] if wording.intro else []
-    closing = [wording.closing, ""] if wording.closing else []
-    return "\n".join(
-        [
-            "Hello,",
-            "",
-            *intro,
-            opener,
-            "",
-            "The listing is:",
-            f"- Page: {match.listing.url}",
-            f"- Name: {person.full_name}",
-            f"- Places: {places}",
-            "",
-            CONFIRM,
-            "",
-            *closing,
-            signer,
-        ]
-    )
 
 
 STATE_NAMES = {
@@ -317,37 +274,6 @@ def _guardian_signer(household: Household) -> str:
     return owner.full_name if owner is not None else "Parent or guardian"
 
 
-def compose_request(
-    household: Household, broker: Broker, match: MatchResult, wording: LetterWording | None = None
-) -> RemovalAction:
-    """The removal request for ``match`` at ``broker``: channel and address from the
-    catalog only, the legal basis from ``dbr.legal``, the letter from ``compose_body``."""
-    person = household.member(match.person_id)
-    basis = basis_for(household, person)
-    channel, to = channel_for(broker)
-    common = {
-        "household_id": household.id,
-        "person_id": person.id,
-        "broker_id": broker.id,
-        "listing_key": match.listing.key,
-        "channel": channel,
-        "legal_basis": basis,
-        "to": to,
-        "subject": subject_for(broker, match.listing.key),
-        "letter": LetterKind.LISTING,
-        "listing_url": match.listing.url,
-        "law_state": law_state_for(household, person),
-    }
-    if channel is Channel.NONE:
-        return RemovalAction(
-            **common,
-            body="",
-            status=ActionStatus.SKIPPED,
-            status_reason="no channel in catalog yet",
-        )
-    return RemovalAction(**common, body=compose_body(person, match, basis, household, wording))
-
-
 # --- the direct letter ----------------------------------------------------------------
 
 
@@ -361,11 +287,12 @@ def compose_direct(
     household: Household, broker: Broker, person_id: str, wording: LetterWording | None = None
 ) -> RemovalAction:
     """A first letter that names no listing: it covers any record matching the person's
-    name and places (city and state only). ValueError for a guardian's person or one with
-    no consent: only an adult who agreed gets a direct letter."""
+    name and places (city and state only). A minor's (consent ``guardian``) is signed by the
+    household owner as parent or guardian, with no law cited. ValueError for a person with
+    no consent."""
     person = household.member(person_id)
-    if person.consent not in (Consent.SELF, Consent.AGREED):
-        raise ValueError("a direct letter goes only for an adult with consent self or agreed")
+    if not person.may_act:
+        raise ValueError("no consent: no letter goes for this person")
     basis = basis_for(household, person)
     channel, to = channel_for(broker)
     key = direct_key(household.id, person.id, broker.id)
@@ -392,6 +319,16 @@ def compose_direct(
         wording = None
     wording = wording or LetterWording()
     places = ", ".join(sorted({f"{a.city}, {a.state}" for a in person.addresses})) or "n/a"
+    if person.consent is Consent.GUARDIAN:
+        opener = _DIRECT_GUARDIAN_OPENER.format(name=person.full_name)
+        signer = _guardian_signer(household)
+    else:
+        opener = (
+            _DIRECT_VOLUNTARY_OPENER
+            if basis is LegalBasis.VOLUNTARY
+            else _opener(basis, household, person)
+        )
+        signer = person.full_name
     intro = [wording.intro, ""] if wording.intro else []
     closing = [wording.closing, ""] if wording.closing else []
     body = "\n".join(
@@ -399,9 +336,7 @@ def compose_direct(
             "Hello,",
             "",
             *intro,
-            _DIRECT_VOLUNTARY_OPENER
-            if basis is LegalBasis.VOLUNTARY
-            else _opener(basis, household, person),
+            opener,
             "",
             "This request covers any record you hold that matches this name and these places:",
             f"- Name: {person.full_name}",
@@ -414,7 +349,7 @@ def compose_direct(
             CONFIRM,
             "",
             *closing,
-            person.full_name,
+            signer,
         ]
     )
     return RemovalAction(**common, body=body)
@@ -429,7 +364,6 @@ FOLLOWUP_KINDS = (
     LetterKind.ANSWER_DETAILS,
     LetterKind.ANSWER_REFUSED,
     LetterKind.FINAL_NOTICE,
-    LetterKind.RELISTED,
 )
 FINAL_NOTICE_DAYS = 14
 
@@ -545,7 +479,7 @@ def compose_followup(
             f"publishing and selling {their} information, or state the reason you cannot.",
             *basis,
         ]
-    elif kind is LetterKind.FINAL_NOTICE:
+    else:  # FINAL_NOTICE
         assert law is not None
         deadline = date_text(now + timedelta(days=FINAL_NOTICE_DAYS))
         lines = [
@@ -555,16 +489,6 @@ def compose_followup(
             f"I have not received a reply that settles it. The request rests on {law.name}.",
             f"If I do not receive a reply within {FINAL_NOTICE_DAYS} days of this letter "
             f"(by {deadline}), I may file a complaint with {law.regulator}.",
-        ]
-    else:  # RELISTED
-        lines = [
-            f"Regarding the request of {first} (ref {ref}): {their} information appears "
-            "on your site.",
-            *page,
-            "",
-            "Please remove it and stop selling or sharing it.",
-            *basis,
-            CONFIRM,
         ]
     if guardian:
         head = [

@@ -10,7 +10,7 @@ Sending (and opening a broker's confirmation link) is on only while both keys ar
 
 The household's switch counts as on only for the letters the owner read: turning it on
 stores the letters' fingerprint (``sending_fingerprint``, ``dbr.preview``), and while
-the fingerprint of the letters now (household file, catalog, broker choices, letter mode, wording)
+the fingerprint of the letters now (household file, catalog, broker choices, wording)
 differs from it, sending is held with "letters changed since you turned sending on".
 
 A run reads the gate again before each send and each confirmation link (``LiveGate``),
@@ -39,7 +39,7 @@ from dbr.household_settings import (
     load_settings,
 )
 from dbr.letters import LetterWording
-from dbr.models import Broker, Household, LetterMode
+from dbr.models import Broker, Household
 from dbr.preview import letters_fingerprint
 
 LETTERS_CHANGED = "letters changed since you turned sending on; read the new previews"
@@ -114,8 +114,7 @@ def fingerprint_for(
     wording (the defaults when None)."""
     off = stored.brokers_off(brokers) if stored else default_off_ids(brokers)
     wording = stored.wording if stored else LetterWording()
-    mode = stored.letter_mode if stored else LetterMode.MATCHED
-    return letters_fingerprint(household, brokers, off, wording, mode)
+    return letters_fingerprint(household, brokers, off, wording)
 
 
 def read_settings(data_dir: Path, household_id: str) -> tuple[HouseholdSettings | None, str | None]:

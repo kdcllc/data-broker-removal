@@ -32,7 +32,6 @@ from dbr.models import (
     RemovalAction,
     ReplyDetail,
     ReplyKind,
-    SearchStatus,
     direct_key,
 )
 
@@ -48,7 +47,7 @@ def ledger(tmp_path: Path, hid: str = HID) -> Ledger:
 
 
 def action(
-    letter: LetterKind = LetterKind.LISTING,
+    letter: LetterKind = LetterKind.DIRECT,
     key: str = KEY,
     person: str = "avery",
     broker: str = "acme",
@@ -78,7 +77,7 @@ def reserve(led: Ledger, act: RemovalAction, now: datetime = T0, **kw) -> Reserv
 
 
 def send_first(led: Ledger, key: str = KEY, now: datetime = T0, **kw) -> Reservation:
-    led.queue(LetterKind.LISTING, "avery", "acme", key, URL, now)
+    led.queue(LetterKind.DIRECT, "avery", "acme", key, URL, now)
     res = reserve(led, action(key=key, **kw), now)
     led.finish(res, "sent", now)
     return res
@@ -95,7 +94,7 @@ def reply(led: Ledger, kind, detail=None, mk="m1", now=T0, verified=True, by="ru
 
 def test_first_letter_sent_fixes_due_date_and_legal_basis(tmp_path: Path) -> None:
     led = ledger(tmp_path)
-    assert led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0) is QueueResult.QUEUED
+    assert led.queue(LetterKind.DIRECT, "avery", "acme", KEY, URL, T0) is QueueResult.QUEUED
     assert led.thread(KEY).state is ThreadState.QUEUED
     res = reserve(led, action(), T0, response_days=45)
     mid = led.thread(KEY)
@@ -110,7 +109,7 @@ def test_first_letter_sent_fixes_due_date_and_legal_basis(tmp_path: Path) -> Non
 
 def test_certain_failure_returns_to_queue_three_tries_then_failed(tmp_path: Path) -> None:
     led = ledger(tmp_path)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
+    led.queue(LetterKind.DIRECT, "avery", "acme", KEY, URL, T0)
     for n in range(2):
         led.finish(reserve(led, action(), T0 + n * DAY), "not_sent", T0 + n * DAY)
         assert led.thread(KEY).state is ThreadState.QUEUED
@@ -288,7 +287,7 @@ def test_future_timestamp_never_frees_quota(tmp_path: Path) -> None:
 
 def test_release_frees_quota_and_counts_no_try(tmp_path: Path) -> None:
     led = ledger(tmp_path)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
+    led.queue(LetterKind.DIRECT, "avery", "acme", KEY, URL, T0)
     for _ in range(5):  # more than three: a release is never a try
         led.release(reserve(led, action()))
     t = led.thread(KEY)
@@ -309,85 +308,14 @@ def test_release_of_a_follow_up_removes_only_the_message(tmp_path: Path) -> None
     send_first(led)
     led.release(reserve(led, action(LetterKind.REMINDER), T0 + 31 * DAY))
     t = led.thread(KEY)
-    assert [m.kind for m in t.messages] == [LetterKind.LISTING]
+    assert [m.kind for m in t.messages] == [LetterKind.DIRECT]
     assert not t.used(LetterKind.REMINDER)
-
-
-def test_direct_refused_when_pair_has_a_listing_thread(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    dkey = direct_key(HID, "avery", "acme")
-    led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
-    # the queued listing thread removed the queued direct one
-    assert led.thread(dkey) is None
-    assert led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0) is QueueResult.IGNORED
-    assert led.thread(dkey) is None
-    assert led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0) == Refusal(
-        RefusalReason.ALREADY_SENT
-    )
-    # beyond queued too
-    send_first(led)
-    assert led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0) == Refusal(
-        RefusalReason.ALREADY_SENT
-    )
-    # another person's or broker's thread does not matter
-    other = action(LetterKind.DIRECT, key="d" * 16, person="riley", url=None)
-    assert isinstance(led.reserve(other, T0), Reservation)
-
-
-def test_failed_listing_thread_does_not_block_a_direct_letter(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
-    for n in range(3):
-        led.finish(reserve(led, action(), T0 + n * DAY), "not_sent", T0 + n * DAY)
-    assert led.thread(KEY).state is ThreadState.FAILED
-    dkey = direct_key(HID, "avery", "acme")
-    assert isinstance(
-        led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0 + 4 * DAY), Reservation
-    )
-
-
-def test_listing_refused_after_direct_sent_and_records_the_rematch(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    dkey = direct_key(HID, "avery", "acme")
-    res = reserve(led, action(LetterKind.DIRECT, key=dkey, url=None, law=None))
-    led.finish(res, "sent", T0)
-    assert led.reserve(action(), T0 + DAY) == Refusal(RefusalReason.ALREADY_SENT)
-    assert (
-        led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0 + DAY) is QueueResult.REMATCHED
-    )
-    assert led.thread(KEY) is None
-    t = led.thread(dkey)
-    assert (t.rematch_url, t.rematch_at) == (URL, T0 + DAY)
-    assert t.state is ThreadState.SENT
-
-
-def test_failed_direct_thread_does_not_absorb_a_listing(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    dkey = direct_key(HID, "avery", "acme")
-    led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0)
-    for _ in range(3):
-        led.finish(reserve(led, action(LetterKind.DIRECT, key=dkey, url=None), T0), "not_sent", T0)
-    assert led.thread(dkey).state is ThreadState.FAILED
-    assert led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0 + DAY) is QueueResult.QUEUED
-    assert isinstance(led.reserve(action(), T0 + DAY), Reservation)
-
-
-def test_queue_on_a_thread_beyond_queued_changes_only_the_rematch(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    before = led.thread(KEY)
-    r = led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/new", T0 + DAY)
-    assert r is QueueResult.REMATCHED
-    after = led.thread(KEY)
-    assert after.rematch_url == "https://broker.test/new" and after.rematch_at == T0 + DAY
-    assert after.model_copy(update={"rematch_url": None, "rematch_at": None}) == before
 
 
 def test_queue_refreshes_a_queued_thread_and_drop_stale(tmp_path: Path) -> None:
     led = ledger(tmp_path)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/2", T0 + 10 * DAY)
+    led.queue(LetterKind.DIRECT, "avery", "acme", KEY, URL, T0)
+    led.queue(LetterKind.DIRECT, "avery", "acme", KEY, "https://broker.test/2", T0 + 10 * DAY)
     t = led.thread(KEY)
     assert t.listing_url == "https://broker.test/2" and t.last_seen_at == T0 + 10 * DAY
     assert led.drop_stale(T0 + 10 * DAY + 45 * DAY - timedelta(seconds=1)) == []
@@ -406,38 +334,13 @@ def test_queue_rejects_a_follow_up_kind(tmp_path: Path) -> None:
         ledger(tmp_path).queue(LetterKind.REMINDER, "avery", "acme", KEY, None, T0)
 
 
-def test_settle_queue(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    k2, k3, dkey = "b" * 16, "c" * 16, "d" * 16
-    for k in (KEY, k2):
-        led.queue(LetterKind.LISTING, "avery", "acme", k, URL, T0)
-    led.queue(LetterKind.LISTING, "riley", "acme", k3, URL, T0)
-    # other outcomes leave the queue alone
-    assert led.settle_queue("avery", "acme", SearchStatus.ERROR, []) == []
-    assert led.settle_queue("avery", "acme", SearchStatus.BLOCKED, []) == []
-    assert led.settle_queue("avery", "acme", SearchStatus.FOUND, [KEY]) == [k2]
-    assert {t.key for t in led.threads()} == {KEY, k3}
-    assert led.settle_queue("avery", "acme", SearchStatus.NONE, []) == [KEY]
-    # found drops the queued direct thread; none does not
-    led.queue(LetterKind.DIRECT, "avery", "beta", dkey, None, T0)
-    assert led.settle_queue("avery", "beta", SearchStatus.NONE, []) == []
-    assert led.settle_queue("avery", "beta", SearchStatus.FOUND, []) == [dkey]
-
-
-def test_settle_queue_keeps_threads_beyond_queued(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    assert led.settle_queue("avery", "acme", SearchStatus.NONE, []) == []
-    assert led.thread(KEY) is not None
-
-
 # ---- Replies -----------------------------------------------------------------------
 
 
 def test_reply_for_unknown_ref_or_unsent_thread_changes_nothing(tmp_path: Path) -> None:
     led = ledger(tmp_path)
     assert reply(led, ReplyKind.CONFIRMED) is ReplyEffect.IGNORED
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
+    led.queue(LetterKind.DIRECT, "avery", "acme", KEY, URL, T0)
     assert reply(led, ReplyKind.CONFIRMED) is ReplyEffect.IGNORED  # only queued
     reserve(led, action())
     assert reply(led, ReplyKind.CONFIRMED, key="9" * 16) is ReplyEffect.IGNORED
@@ -571,105 +474,6 @@ def test_confirmed_reply_on_an_uncertain_thread_proves_then_closes(tmp_path: Pat
     assert led.thread(KEY).state is ThreadState.CONFIRMED
 
 
-# ---- relisted ----------------------------------------------------------------------
-
-
-def test_relisted_sent_reopens_the_thread_and_clears_marks(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    reply(led, ReplyKind.NEEDS_INFO, ReplyDetail.ID, "k0", T0 + DAY)
-    led.finish(reserve(led, action(LetterKind.ANSWER_ID), T0 + 2 * DAY), "sent", T0 + 2 * DAY)
-    led.finish(reserve(led, action(LetterKind.REMINDER), T0 + 31 * DAY), "sent", T0 + 31 * DAY)
-    reply(led, ReplyKind.CONFIRMED, None, "k1", T0 + 33 * DAY)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/again", T0 + 70 * DAY)
-    assert led.thread(KEY).state is ThreadState.CONFIRMED  # closed until the message is sent
-    res = reserve(led, action(LetterKind.RELISTED), T0 + 71 * DAY, response_days=45)
-    assert led.thread(KEY).state is ThreadState.CONFIRMED
-    led.finish(res, "sent", T0 + 71 * DAY)
-    t = led.thread(KEY)
-    assert t.state is ThreadState.SENT
-    assert t.sent_at == T0 + 71 * DAY and t.due_at == T0 + 116 * DAY
-    assert t.listing_url == "https://broker.test/again"
-    assert t.rematch_url is None and t.closed_at is None
-    for kind in (LetterKind.REMINDER, LetterKind.ANSWER_ID, LetterKind.FINAL_NOTICE):
-        assert not t.used(kind)
-    assert t.pending_answer is None and t.second_ask_at is None
-    # at most once per 45 days
-    reply(led, ReplyKind.CONFIRMED, None, "k2", T0 + 72 * DAY)
-    assert led.reserve(action(LetterKind.RELISTED), T0 + 115 * DAY) == Refusal(
-        RefusalReason.ALREADY_SENT
-    )
-    assert isinstance(led.reserve(action(LetterKind.RELISTED), T0 + 116 * DAY), Reservation)
-
-
-def test_relisted_needs_a_closed_confirmed_or_no_record_thread(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    assert led.reserve(action(LetterKind.RELISTED), T0 + 40 * DAY) == Refusal(
-        RefusalReason.NOT_OPEN
-    )
-    led.close(KEY, ThreadState.NO_ANSWER, T0 + 60 * DAY)
-    assert led.reserve(action(LetterKind.RELISTED), T0 + 90 * DAY) == Refusal(
-        RefusalReason.NOT_OPEN
-    )
-
-
-def test_relisted_certain_failure_stays_closed_and_retries_three_times(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    reply(led, ReplyKind.REJECTED, ReplyDetail.NO_RECORD, "k1", T0 + DAY)
-    for n in range(3):
-        res = reserve(led, action(LetterKind.RELISTED), T0 + (50 + n) * DAY)
-        led.finish(res, "not_sent", T0 + (50 + n) * DAY)
-        assert led.thread(KEY).state is ThreadState.NO_RECORD
-    assert led.reserve(action(LetterKind.RELISTED), T0 + 60 * DAY) == Refusal(
-        RefusalReason.ALREADY_SENT
-    )
-
-
-def test_relisted_uncertain_makes_the_thread_uncertain_and_a_reply_reopens_it(
-    tmp_path: Path,
-) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    reply(led, ReplyKind.CONFIRMED, None, "k1", T0 + DAY)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/again", T0 + 50 * DAY)
-    res = reserve(led, action(LetterKind.RELISTED), T0 + 51 * DAY)
-    led.finish(res, "uncertain", T0 + 51 * DAY)
-    assert led.thread(KEY).state is ThreadState.UNCERTAIN
-    assert led.reserve(action(LetterKind.RELISTED), T0 + 99 * DAY) == Refusal(
-        RefusalReason.NOT_OPEN
-    )
-    reply(led, ReplyKind.UNKNOWN, None, "k2", T0 + 52 * DAY)
-    t = led.thread(KEY)
-    assert t.state is ThreadState.SENT and t.sent_at == T0 + 51 * DAY
-    assert t.listing_url == "https://broker.test/again"
-
-
-def test_relisted_crash_before_finish_is_uncertain_after_recover(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    reply(led, ReplyKind.CONFIRMED, None, "k1", T0 + DAY)
-    reserve(led, action(LetterKind.RELISTED), T0 + 51 * DAY)
-    led.recover(T0 + 52 * DAY)
-    assert led.thread(KEY).state is ThreadState.UNCERTAIN
-
-
-def test_relisted_daily_limit_or_crash_before_reserve_keeps_the_rematch(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    reply(led, ReplyKind.CONFIRMED, None, "k1", T0 + DAY)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/again", T0 + 50 * DAY)
-    day = T0 + 51 * DAY
-    for n in range(DAILY_LIMIT):
-        reserve(led, action(key=f"{n + 1:016x}"), day)
-    assert led.reserve(action(LetterKind.RELISTED), day) == Refusal(RefusalReason.DAILY_LIMIT)
-    t = led.thread(KEY)
-    assert t.state is ThreadState.CONFIRMED and t.rematch_url == "https://broker.test/again"
-    # a new process still sees it, and the next day the letter goes
-    assert isinstance(ledger(tmp_path).reserve(action(LetterKind.RELISTED), day + DAY), Reservation)
-
-
 # ---- Rebuild from the evidence log -------------------------------------------------
 
 
@@ -682,7 +486,7 @@ def write_evidence(tmp_path: Path, lines: list[dict]) -> None:
 
 
 def reserved_line(
-    at: datetime, key: str = KEY, letter: str = "listing", days: int = 30, law="CA"
+    at: datetime, key: str = KEY, letter: str = "direct", days: int = 30, law="CA"
 ) -> dict:
     return {
         "step": "outbox_reserved",
@@ -808,26 +612,6 @@ def test_rebuild_counts_todays_reserved_lines_against_quota(tmp_path: Path) -> N
     assert led.remaining_today(T0 + timedelta(hours=1)) == 0
     assert led.reserve(action(key="e" * 16), T0) == Refusal(RefusalReason.DAILY_LIMIT)
     assert led.remaining_today(T0 + DAY) == DAILY_LIMIT
-
-
-def test_rebuild_relisted_and_second_ask(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    ev = []
-    send_first(led)
-    ev += [reserved_line(T0), outbox_line(T0, "sent")]
-    reply(led, ReplyKind.CONFIRMED, None, "k1", T0 + DAY)
-    ev.append(inbox_line(T0 + DAY, "confirmed", "k1"))
-    res = reserve(led, action(LetterKind.RELISTED), T0 + 60 * DAY)
-    ev.append(reserved_line(T0 + 60 * DAY, KEY, "relisted", 30))
-    led.finish(res, "sent", T0 + 60 * DAY)
-    ev.append(outbox_line(T0 + 60 * DAY, "sent"))
-    reply(led, ReplyKind.NEEDS_INFO, ReplyDetail.ID, "k2", T0 + 61 * DAY)
-    ev.append(inbox_line(T0 + 61 * DAY, "needs_info", "k2", "id"))
-    write_evidence(tmp_path, ev)
-    rebuilt = lose_file(tmp_path)
-    assert comparable(rebuilt) == comparable(led)
-    t = rebuilt.thread(KEY)
-    assert t.state is ThreadState.SENT and t.epoch == 1 and t.pending_answer is ReplyDetail.ID
 
 
 def test_rebuild_replays_a_confirmed_reply_only_once(tmp_path: Path) -> None:
@@ -1021,35 +805,19 @@ def test_letter_at_after_three_certain_failures(tmp_path: Path) -> None:
     assert t.used(LetterKind.REMINDER) and t.letter_at(LetterKind.REMINDER) == T0 + 34 * DAY
 
 
-def test_close_clears_a_rematch_recorded_before_it(tmp_path: Path) -> None:
-    led = ledger(tmp_path)
-    send_first(led)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/x", T0 + DAY)
-    assert led.thread(KEY).rematch_url
-    reply(led, ReplyKind.CONFIRMED, None, "k1", T0 + 2 * DAY)
-    t = led.thread(KEY)
-    assert t.state is ThreadState.CONFIRMED and t.rematch_url is None and t.rematch_at is None
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, "https://broker.test/y", T0 + 40 * DAY)
-    assert led.thread(KEY).rematch_url == "https://broker.test/y"  # one after the close stays
-
-
 # a dropped queued thread keeps its messages: quota and tries
 
 
 def failed_try(led: Ledger, key: str, now: datetime) -> None:
-    led.queue(LetterKind.LISTING, "avery", "acme", key, URL, now)
+    led.queue(LetterKind.DIRECT, "avery", "acme", key, URL, now)
     led.finish(reserve(led, action(key=key), now), "not_sent", now)
-
-
-def drop_by_settle(led: Ledger) -> None:
-    assert led.settle_queue("avery", "acme", SearchStatus.NONE, []) == [KEY]
 
 
 def drop_by_stale(led: Ledger) -> None:
     assert led.drop_stale(T0 + 45 * DAY) == [KEY]
 
 
-@pytest.mark.parametrize("drop", [drop_by_settle, drop_by_stale])
+@pytest.mark.parametrize("drop", [drop_by_stale])
 def test_dropping_a_queued_thread_keeps_quota_and_tries(tmp_path: Path, drop) -> None:
     led = ledger(tmp_path)
     failed_try(led, KEY, T0)
@@ -1057,7 +825,7 @@ def test_dropping_a_queued_thread_keeps_quota_and_tries(tmp_path: Path, drop) ->
     drop(led)
     assert led.thread(KEY) is None
     assert led.sent_today(T0) == 2  # still on record
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0 + 46 * DAY)
+    led.queue(LetterKind.DIRECT, "avery", "acme", KEY, URL, T0 + 46 * DAY)
     assert len(led.thread(KEY).messages) == 2
     led.finish(reserve(led, action(), T0 + 46 * DAY), "not_sent", T0 + 46 * DAY)
     assert led.thread(KEY).state is ThreadState.FAILED  # the third try, not the first
@@ -1067,20 +835,9 @@ def test_dropping_cannot_beat_the_daily_limit(tmp_path: Path) -> None:
     led = ledger(tmp_path)
     for n in range(DAILY_LIMIT):
         failed_try(led, f"{n:016x}", T0)
-    led.settle_queue("avery", "acme", SearchStatus.NONE, [])
+    led.drop_stale(T0 + 45 * DAY)
     assert led.threads() == [] and led.sent_today(T0) == DAILY_LIMIT
     assert led.reserve(action(key="e" * 16), T0) == Refusal(RefusalReason.DAILY_LIMIT)
-
-
-def test_a_listing_thread_removing_a_queued_direct_thread_keeps_its_messages(
-    tmp_path: Path,
-) -> None:
-    led = ledger(tmp_path)
-    dkey = direct_key(HID, "avery", "acme")
-    led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0)
-    led.finish(reserve(led, action(LetterKind.DIRECT, key=dkey, url=None), T0), "not_sent", T0)
-    led.queue(LetterKind.LISTING, "avery", "acme", KEY, URL, T0)
-    assert led.thread(dkey) is None and led.sent_today(T0) == 1
 
 
 def test_ignored_direct_queue_keeps_the_messages_of_its_dropped_thread(tmp_path: Path) -> None:
@@ -1090,7 +847,9 @@ def test_ignored_direct_queue_keeps_the_messages_of_its_dropped_thread(tmp_path:
     led.finish(reserve(led, action(LetterKind.DIRECT, key=dkey, url=None), T0), "not_sent", T0)
     path = tmp_path / "requests" / f"{HID}.json"
     data = json.loads(path.read_text())
-    data["threads"].append({**data["threads"][0], "key": KEY, "kind": "listing", "messages": []})
+    data["threads"].append(
+        {**data["threads"][0], "key": KEY, "kind": "listing", "state": "sent", "messages": []}
+    )
     path.write_text(json.dumps(data))  # the pair has a listing thread the queue never saw
     assert led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0) is QueueResult.IGNORED
     assert led.thread(dkey) is None and led.sent_today(T0) == 1
@@ -1103,7 +862,9 @@ def test_reserve_refusing_direct_keeps_the_messages_of_its_dropped_thread(tmp_pa
     led.finish(reserve(led, action(LetterKind.DIRECT, key=dkey, url=None), T0), "not_sent", T0)
     path = tmp_path / "requests" / f"{HID}.json"
     data = json.loads(path.read_text())
-    data["threads"].append({**data["threads"][0], "key": KEY, "kind": "listing", "messages": []})
+    data["threads"].append(
+        {**data["threads"][0], "key": KEY, "kind": "listing", "state": "sent", "messages": []}
+    )
     path.write_text(json.dumps(data))
     assert led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0) == Refusal(
         RefusalReason.ALREADY_SENT
@@ -1114,7 +875,7 @@ def test_reserve_refusing_direct_keeps_the_messages_of_its_dropped_thread(tmp_pa
 def test_release_of_a_created_thread_keeps_the_restored_messages(tmp_path: Path) -> None:
     led = ledger(tmp_path)
     failed_try(led, KEY, T0)
-    drop_by_settle(led)
+    drop_by_stale(led)
     res = reserve(led, action(), T0)  # the thread comes back with its one try
     assert res.created and led.sent_today(T0) == 2
     led.release(res)
@@ -1128,7 +889,8 @@ def test_rebuild_keeps_a_sent_letter_whose_reserved_line_is_missing(tmp_path: Pa
     write_evidence(tmp_path, [outbox_line(T0, "sent")])
     led = ledger(tmp_path)
     t = led.thread(KEY)
-    assert t.state is ThreadState.SENT and t.sent_at == T0 and t.kind is LetterKind.LISTING
+    assert t.state is ThreadState.SENT and t.sent_at == T0
+    assert t.kind is LetterKind.LISTING  # an old line with no "letter" is a listing letter
     assert led.reserve(action(), T0 + DAY) == Refusal(RefusalReason.ALREADY_SENT)
     assert led.sent_today(T0) == 1
 
@@ -1196,16 +958,13 @@ MAILS = {
 
 @pytest.mark.parametrize("mail", MAILS)
 @pytest.mark.parametrize("outcome", ["sent", "not_sent", "uncertain"])
-@pytest.mark.parametrize("letter", [LetterKind.RELISTED, LetterKind.ANSWER_ID])
+@pytest.mark.parametrize("letter", [LetterKind.ANSWER_ID])
 def test_rebuild_settles_a_follow_up_after_mail_that_came_in_flight(
     tmp_path: Path, letter: LetterKind, outcome: str, mail: str
 ) -> None:
     led = ledger(tmp_path)
     send_first(led)
-    if letter is LetterKind.RELISTED:
-        before = (ReplyKind.CONFIRMED, None)
-    else:
-        before = (ReplyKind.NEEDS_INFO, ReplyDetail.ID)
+    before = (ReplyKind.NEEDS_INFO, ReplyDetail.ID)
     reply(led, *before, "k1", T0 + DAY)
     at = T0 + 60 * DAY
     res = reserve(led, action(letter), at)
@@ -1228,10 +987,7 @@ def test_rebuild_settles_a_follow_up_after_mail_that_came_in_flight(
     )
     live = comparable(led)
     t = led.thread(KEY)
-    if letter is LetterKind.RELISTED:
-        want = {"sent": "sent", "not_sent": "confirmed", "uncertain": "uncertain"}[outcome]
-        assert t.state == want and t.epoch == (1 if outcome == "sent" else 0)
-    elif mail != "closing":
+    if mail != "closing":
         assert t.pending_answer is (ReplyDetail.ID if outcome == "not_sent" else None)
     assert comparable(lose_file(tmp_path)) == live
 
@@ -1288,7 +1044,6 @@ def test_random_walk_keeps_the_invariants(tmp_path: Path, monkeypatch: pytest.Mo
         LetterKind.ANSWER_ID,
         LetterKind.ANSWER_FORM,
         LetterKind.FINAL_NOTICE,
-        LetterKind.RELISTED,
     ]
     replies = [
         (ReplyKind.CONFIRMED, None),
@@ -1412,7 +1167,7 @@ def test_random_walk_keeps_the_invariants(tmp_path: Path, monkeypatch: pytest.Mo
             person, broker = rnd.choice(pairs)
             n = rnd.randint(0, 2)
             direct = n == 0
-            kind = LetterKind.DIRECT if direct else LetterKind.LISTING
+            kind = LetterKind.DIRECT
             key = (
                 direct_key(HID, person, broker)
                 if direct
@@ -1439,8 +1194,7 @@ def test_random_walk_keeps_the_invariants(tmp_path: Path, monkeypatch: pytest.Mo
                 ]
                 if open_:
                     t = rnd.choice(open_)
-                    closed = t.state in (ThreadState.CONFIRMED, ThreadState.NO_RECORD)
-                    fk = LetterKind.RELISTED if closed else rnd.choice(follow)
+                    fk = rnd.choice(follow)
                     act = action(fk, key=t.key, person=t.person_id, broker=t.broker_id)
                     epoch = t.epoch
                     res = reserved(act)
@@ -1465,15 +1219,8 @@ def test_random_walk_keeps_the_invariants(tmp_path: Path, monkeypatch: pytest.Mo
                     by = rnd.choice(["rules", "rules", "model"])
                     mk = f"m{rnd.randint(0, 6)}"
                     receive(t.broker_id, t.key[:10], rk, detail, mk, verified, by)
-            elif op < 0.93:
-                led.drop_stale(now)
             elif op < 0.97:
-                led.settle_queue(
-                    person,
-                    broker,
-                    rnd.choice([SearchStatus.NONE, SearchStatus.FOUND, SearchStatus.ERROR]),
-                    [key],
-                )
+                led.drop_stale(now)
             else:  # the file is lost: a later process rebuilds from the evidence log
                 led.recover(now)
                 before = _norm(led._load(), unsent_mail)  # noqa: SLF001
@@ -1487,8 +1234,7 @@ def test_random_walk_keeps_the_invariants(tmp_path: Path, monkeypatch: pytest.Mo
         assert _norm(ledger(root)._load(), unsent_mail) == _norm(live, unsent_mail), seed  # noqa: SLF001
     for how in ("sent", "not_sent", "uncertain"):  # the walk reached the cases it is for
         for related, verified in ((True, True), (True, False), (False, True), (False, False)):
-            assert (LetterKind.LISTING, related, verified, how) in seen
-            assert (LetterKind.RELISTED, related, verified, how) in seen
+            assert (LetterKind.DIRECT, related, verified, how) in seen
 
 
 @pytest.mark.parametrize(
@@ -1506,3 +1252,121 @@ def test_verified_reply_without_a_detail_holds_and_rebuilds_the_same(tmp_path: P
     send_first(led2)
     eff = reply(led2, ReplyKind.NEEDS_INFO, ReplyDetail.ID, "k1", T0 + DAY)
     assert eff is ReplyEffect.ASKED and led2.thread(KEY).hold_at is None
+
+
+# ---- legacy listing threads: loaded, never queued or reserved, still followed up --------
+
+
+def write_old_ledger(tmp_path: Path, threads: list[dict]) -> Ledger:
+    """A ledger file as an older version wrote it, holding listing threads."""
+    path = tmp_path / "requests" / f"{HID}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"version": 1, "household_id": HID, "threads": threads}))
+    return ledger(tmp_path)
+
+
+def old_thread(key: str, state: str, person: str = "avery", broker: str = "acme", **extra) -> dict:
+    sent = {"reserved_at": T0.isoformat(), "status": "sent", "done_at": T0.isoformat()}
+    messages = [{"id": "m1", "kind": "listing", **sent}] if state != "queued" else []
+    return {
+        "key": key,
+        "person_id": person,
+        "broker_id": broker,
+        "kind": "listing",
+        "state": state,
+        "listing_url": URL,
+        "last_seen_at": T0.isoformat(),
+        "sent_at": T0.isoformat() if state == "sent" else None,
+        "due_at": (T0 + 30 * DAY).isoformat() if state == "sent" else None,
+        "messages": messages,
+        **extra,
+    }
+
+
+def test_queue_refuses_a_listing_or_relisted_thread(tmp_path: Path) -> None:
+    led = ledger(tmp_path)
+    for kind in (LetterKind.LISTING, LetterKind.RELISTED):
+        with pytest.raises(ValueError):
+            led.queue(kind, "avery", "acme", KEY, URL, T0)
+    assert led.threads() == []
+
+
+def test_old_listing_threads_load_and_the_queued_ones_are_never_reserved(tmp_path: Path) -> None:
+    rematch = {"rematch_url": URL, "rematch_at": T0.isoformat()}
+    led = write_old_ledger(
+        tmp_path,
+        [
+            old_thread("a" * 16, "queued"),
+            old_thread("b" * 16, "confirmed", person="riley", closed_at=T0.isoformat(), **rematch),
+            old_thread("c" * 16, "sent", broker="beta"),
+        ],
+    )
+    assert [t.kind for t in led.threads()] == [LetterKind.LISTING] * 3
+    for kind in (LetterKind.LISTING, LetterKind.RELISTED):
+        act = action(kind, key="a" * 16)
+        assert led.reserve(act, T0 + DAY) == Refusal(RefusalReason.NOT_OPEN)
+    assert led.thread("a" * 16).state is ThreadState.QUEUED  # untouched
+    assert led.sent_today(T0) == 2  # the old sent messages still count
+    assert led.sent_today(T0 + DAY) == 0
+
+
+def test_an_old_sent_listing_thread_still_takes_its_follow_up_and_blocks_a_direct_letter(
+    tmp_path: Path,
+) -> None:
+    led = write_old_ledger(tmp_path, [old_thread("c" * 16, "sent")])
+    res = led.reserve(action(LetterKind.REMINDER, key="c" * 16), T0 + 31 * DAY)
+    assert isinstance(res, Reservation)
+    dkey = direct_key(HID, "avery", "acme")
+    assert led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0) is QueueResult.IGNORED
+    assert led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0) == Refusal(
+        RefusalReason.ALREADY_SENT
+    )
+    # another person's or broker's letter is not blocked
+    other = action(LetterKind.DIRECT, key="d" * 16, person="riley", url=None)
+    assert isinstance(led.reserve(other, T0), Reservation)
+
+
+def test_a_queued_old_listing_thread_does_not_block_a_direct_letter(tmp_path: Path) -> None:
+    led = write_old_ledger(tmp_path, [old_thread("a" * 16, "queued")])
+    dkey = direct_key(HID, "avery", "acme")
+    assert led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0) is QueueResult.QUEUED
+    assert isinstance(led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0), Reservation)
+
+
+def test_a_failed_old_listing_thread_does_not_block_a_direct_letter(tmp_path: Path) -> None:
+    failed = {"id": "m1", "kind": "listing", "reserved_at": T0.isoformat(), "status": "failed"}
+    led = write_old_ledger(tmp_path, [old_thread("a" * 16, "failed", messages=[failed])])
+    dkey = direct_key(HID, "avery", "acme")
+    assert led.queue(LetterKind.DIRECT, "avery", "acme", dkey, None, T0) is QueueResult.QUEUED
+    assert isinstance(led.reserve(action(LetterKind.DIRECT, key=dkey, url=None), T0), Reservation)
+
+
+def test_queue_on_a_thread_beyond_queued_changes_nothing(tmp_path: Path) -> None:
+    led = ledger(tmp_path)
+    send_first(led)
+    before = led.thread(KEY).model_dump()
+    r = led.queue(LetterKind.DIRECT, "avery", "acme", KEY, "https://broker.test/new", T0 + DAY)
+    assert r is QueueResult.IGNORED
+    assert led.thread(KEY).model_dump() == before
+
+
+def test_rebuild_replays_an_old_sent_listing_and_a_relisted_line_into_frozen_threads(
+    tmp_path: Path,
+) -> None:
+    write_evidence(
+        tmp_path,
+        [
+            reserved_line(T0, KEY, "listing"),
+            outbox_line(T0, "sent"),
+            inbox_line(T0 + DAY, "confirmed", "k1"),
+            reserved_line(T0 + 60 * DAY, KEY, "relisted"),
+            outbox_line(T0 + 60 * DAY, "sent"),
+            reserved_line(T0, "b" * 16, "listing"),
+            outbox_line(T0, "sent", None, "b" * 16),
+        ],
+    )
+    led = ledger(tmp_path)
+    t = led.thread(KEY)
+    assert t.kind is LetterKind.LISTING and t.state is ThreadState.SENT and t.epoch == 1
+    assert led.thread("b" * 16).kind is LetterKind.LISTING
+    assert led.sent_today(T0 + 60 * DAY) == 1

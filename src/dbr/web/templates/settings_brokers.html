@@ -12,7 +12,7 @@
 <ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
 {% endif %}
 {% if ctx.household and stored %}
-<p class="small">A broker that is off is not searched and gets no letter for anyone in
+<p class="small">A broker that is off gets no letter for anyone in
 this household. A broker added to the catalog later starts on, unless the catalog marks it
 off by default (the long list of other brokers is); the Sending page lists the letters
 before you turn sending on. Any change here turns your sending switch off, so you
@@ -20,17 +20,6 @@ read the new letters first.</p>
 <form method="post" action="/settings/brokers">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input type="hidden" name="version" value="{{ version }}">
-  <fieldset>
-    <legend>Who gets letters</legend>
-    <label class="choice"><input type="radio" name="letter_mode" value="matched" {% if mode == "matched" %}checked{% endif %}>
-      Matched listings only <span class="small">(the default: a letter goes only to a broker where a cycle found a listing of the person)</span></label>
-    <label class="choice"><input type="radio" name="letter_mode" value="direct" {% if mode == "direct" %}checked{% endif %}>
-      Also people-search and largest brokers <span class="small">(adults who agreed only)</span></label>
-    <p class="small">A direct letter goes to a broker with no listing found, and says so. It
-    reveals only the person's name, city and state, and the reply address: no street,
-    phone, email, birth year or relative. It is sent to the people-search and largest
-    brokers that are on and take email, once per person and broker.</p>
-  </fieldset>
   {% for g in groups %}
   {% if g.tier == "other" %}
   <details>

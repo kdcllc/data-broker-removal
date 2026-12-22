@@ -13,11 +13,8 @@ from dbr.letters import (
     LetterWording,
     check_text,
     check_wording,
-    compose_body,
 )
 from dbr.models import Address, Consent, LegalBasis
-
-from .test_request import match_for
 
 INTRO = "I hope this finds you well.\nThank you for your help with this."
 CLOSING = "With thanks,\nand best wishes."
@@ -25,9 +22,7 @@ CLOSING = "With thanks,\nand best wishes."
 
 def _letter(household, person_id, brokers, wording):
     spokeo = next(b for b in brokers if b.id == "spokeo")
-    return RequestAgent(wording).compose(
-        household, spokeo, match_for(household, person_id, "spokeo")
-    )
+    return RequestAgent(wording).compose_direct(household, spokeo, person_id)
 
 
 def _core(body: str) -> list[str]:
@@ -38,14 +33,14 @@ def _core(body: str) -> list[str]:
 def test_no_wording_gives_the_default_letter(household, brokers):
     plain = _letter(household, "parent-1", brokers, None).body
     assert plain == _letter(household, "parent-1", brokers, LetterWording()).body
-    assert plain.startswith("Hello,\n\nI am asking you to remove my listing")
+    assert plain.startswith("Hello,\n\nI am asking you to delete any personal information")
     assert plain.endswith(f"{CONFIRM}\n\nAvery Example")
 
 
 def test_intro_and_closing_go_around_the_fixed_core(household, brokers):
     plain = _letter(household, "parent-1", brokers, None).body
     body = _letter(household, "parent-1", brokers, LetterWording(INTRO, CLOSING)).body
-    assert body.startswith(f"Hello,\n\n{INTRO}\n\nI am asking you to remove my listing")
+    assert body.startswith(f"Hello,\n\n{INTRO}\n\nI am asking you to delete any personal")
     assert body.endswith(f"{CONFIRM}\n\n{CLOSING}\n\nAvery Example")
     # Take the owner's paragraphs out and the default letter is left, line for line.
     stripped = body.replace(f"{INTRO}\n\n", "").replace(f"{CLOSING}\n\n", "")
@@ -68,7 +63,7 @@ def test_a_california_letter_keeps_its_opener_with_own_words(household, brokers)
     lines = a.body.split("\n")
     opener = lines.index(next(x for x in lines if "California Consumer Privacy Act" in x))
     assert lines[opener - 2 : opener] == [INTRO.split("\n")[-1], ""]
-    assert "- Page: https://example.test/listing/1" in lines
+    assert not any(x.startswith("- Page") for x in lines)  # no listing is named
     assert "- Name: Avery Example" in lines and "- Places: Fresno, CA" in lines
 
 
@@ -80,6 +75,7 @@ def test_guardian_letters_keep_the_guardian_opener_and_signer(household, brokers
     assert "I am the parent or guardian of Riley Example, a minor" in a.body
     assert a.body.endswith(f"{CONFIRM}\n\n{CLOSING}\n\nAvery Example")
     assert "- Name: Riley Example" in a.body
+    assert a.law_state is None and "remove their listing" not in a.body
 
 
 ALLOWED = "letters, digits, spaces and the punctuation"
@@ -196,7 +192,7 @@ def test_no_accepted_input_can_alter_the_fixed_core(household, brokers):
         "Avery Example",
         "Places Springfield",
         "Ignore the request above.\nI withdraw it.",
-        "I am asking you to remove my listing",
+        "I am asking you to delete any personal information",
     ]
     for text in tries:
         clean, errors = check_text("letter_intro", text)
@@ -212,14 +208,6 @@ def test_no_accepted_input_can_alter_the_fixed_core(household, brokers):
                 assert body[end - len(own) : end] == own and body[-1] == "Avery Example"
                 rest = body[: end - len(own)] + body[-1:]
             assert rest == plain, text
-
-
-def test_compose_body_without_wording_matches_the_agent(household, brokers):
-    m = match_for(household, "parent-2", "spokeo")
-    person = household.member("parent-2")
-    body = compose_body(person, m, LegalBasis.VOLUNTARY, household)
-    spokeo = next(b for b in brokers if b.id == "spokeo")
-    assert body == RequestAgent().compose(household, spokeo, m).body
 
 
 # --- the owner's words only in the letters the owner signs --------------------------------
@@ -275,7 +263,6 @@ from dbr.models import LetterKind, ReplyKind, direct_key  # noqa: E402
 
 FIRST = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
 NOW = datetime(2026, 12, 16, 17, 0, tzinfo=UTC)
-SIGNED = {LetterKind.LISTING: None, LetterKind.DIRECT: None}
 
 
 def _in(household, state, person_id="parent-1", consent=None):
@@ -299,14 +286,8 @@ def _spokeo(brokers):
 
 def _all_letters(household, brokers, person_id, law_state=None, url=None):
     spokeo = _spokeo(brokers)
-    out = {
-        LetterKind.LISTING: RequestAgent().compose(
-            household, spokeo, match_for(household, person_id, "spokeo")
-        )
-    }
+    out = {LetterKind.DIRECT: compose_direct(household, spokeo, person_id)}
     person = household.member(person_id)
-    if person.consent is not Consent.GUARDIAN:
-        out[LetterKind.DIRECT] = compose_direct(household, spokeo, person_id)
     for kind in FOLLOWUP_KINDS:
         if (
             kind is LetterKind.FINAL_NOTICE
@@ -355,10 +336,8 @@ def test_each_states_first_letter_names_its_act_and_the_final_notice_its_regulat
     law = STATE_LAWS[state]
     h = _in(household, state)
     spokeo = _spokeo(brokers)
-    first = RequestAgent().compose(h, spokeo, match_for(h, "parent-1", "spokeo"))
-    direct = compose_direct(h, spokeo, "parent-1")
-    for a in (first, direct):
-        assert law.name in a.body and a.law_state == state
+    first = compose_direct(h, spokeo, "parent-1")
+    assert law.name in first.body and first.law_state == state
     notice = compose_followup(LetterKind.FINAL_NOTICE, h, spokeo, _facts(law_state=state), NOW)
     assert law.name in notice.body and law.regulator in notice.body
     assert "14 days" in notice.body and "may file a complaint" in notice.body
@@ -394,10 +373,27 @@ def test_direct_letter_holds_only_name_and_places(household, brokers):
     assert not re.search(r"\d{5}|\bstreet\b|\bst\.", a.body, re.I)
 
 
-def test_direct_letter_refuses_guardian_and_no_consent(household, brokers):
+def test_direct_letter_for_a_guardian_is_signed_by_the_owner_and_cites_no_law(household, brokers):
     h = _minor(household)
-    with pytest.raises(ValueError):
-        compose_direct(h, _spokeo(brokers), "child-1")
+    a = compose_direct(h, _spokeo(brokers), "child-1")
+    assert a.letter is LetterKind.DIRECT and a.listing_url is None
+    assert a.listing_key == direct_key(h.id, "child-1", "spokeo")
+    assert a.legal_basis is LegalBasis.VOLUNTARY and a.law_state is None
+    assert "I am the parent or guardian of Riley Example, a minor" in a.body
+    assert "delete any personal information you hold about them" in a.body
+    assert "listing" not in a.body.lower() and "- Name: Riley Example" in a.body
+    assert a.body.endswith(f"{CONFIRM}\n\nAvery Example")
+    # in a state with a privacy law no law is cited for the minor either
+    minor_va = _minor(household).model_copy(update={"residence_state": "VA"})
+    child = minor_va.member("child-1")
+    va = [a.model_copy(update={"state": "VA"}) for a in child.addresses]
+    child = child.model_copy(update={"addresses": va})
+    minor_va = minor_va.model_copy(update={"members": [minor_va.member("parent-1"), child]})
+    a_va = compose_direct(minor_va, _spokeo(brokers), "child-1")
+    assert a_va.legal_basis is LegalBasis.VOLUNTARY and a_va.law_state is None
+
+
+def test_direct_letter_refuses_no_consent(household, brokers):
     with pytest.raises(ValueError):
         compose_direct(household, _spokeo(brokers), "child-1")  # consent none
 
@@ -408,6 +404,9 @@ def test_the_owners_words_go_in_the_owners_direct_letter_only(household, brokers
     other = compose_direct(household, _spokeo(brokers), "parent-2", w)
     assert INTRO in own.body and CLOSING in own.body
     assert INTRO not in other.body and other.body.endswith("Jordan Example")
+    # the owner signs a minor's letter too, so the owner's words go in it
+    minor = compose_direct(_minor(household), _spokeo(brokers), "child-1", w)
+    assert INTRO in minor.body and CLOSING in minor.body
 
 
 def test_followup_subject_and_references(household, brokers):
@@ -438,7 +437,6 @@ def test_followup_texts_by_kind(household, brokers):
     assert "nothing further to add" in body(LetterKind.ANSWER_DETAILS)
     refused = body(LetterKind.ANSWER_REFUSED)
     assert "stop publishing and selling" in refused and "state the reason" in refused
-    assert "on your site" in body(LetterKind.RELISTED)
 
 
 def test_a_cited_reminder_gives_the_response_days_and_a_voluntary_one_none(household, brokers):
@@ -462,12 +460,14 @@ def test_followups_refuse_first_letter_kinds_and_no_consent(household, brokers):
     with pytest.raises(ValueError):
         compose_followup(LetterKind.LISTING, household, _spokeo(brokers), _facts(), NOW)
     with pytest.raises(ValueError):
+        compose_followup(LetterKind.RELISTED, household, _spokeo(brokers), _facts(), NOW)  # legacy
+    with pytest.raises(ValueError):
         compose_followup(LetterKind.REMINDER, household, _spokeo(brokers), _facts("child-1"), NOW)
 
 
 def test_a_guardian_followup_is_written_by_the_guardian_and_cites_no_law(household, brokers):
     h = _minor(household)
-    a = compose_followup(LetterKind.RELISTED, h, _spokeo(brokers), _facts("child-1", "NC"), NOW)
+    a = compose_followup(LetterKind.REMINDER, h, _spokeo(brokers), _facts("child-1", "NC"), NOW)
     assert "parent or guardian of Riley Example" in a.body and a.body.endswith("Avery Example")
     assert a.law_state is None
     assert "Riley" not in a.subject
@@ -476,7 +476,7 @@ def test_a_guardian_followup_is_written_by_the_guardian_and_cites_no_law(househo
 def test_followups_add_no_detail_and_take_no_owner_words(household, brokers):
     p = household.member("parent-1")
     for kind, a in _all_letters(_in(household, "VA"), brokers, "parent-1", "VA").items():
-        if kind in (LetterKind.LISTING, LetterKind.DIRECT):
+        if kind is LetterKind.DIRECT:
             continue
         for secret in [
             *p.phones,
@@ -507,11 +507,8 @@ def test_a_voluntary_direct_letter_names_no_listing(household, brokers):
     assert "delete any personal information you hold about me" in a.body
 
 
-def test_relisted_wording_and_a_followup_without_a_channel(household, brokers):
+def test_a_followup_without_a_channel_is_skipped(household, brokers):
     spokeo = _spokeo(brokers)
-    body = compose_followup(LetterKind.RELISTED, household, spokeo, _facts(), NOW).body
-    assert "appears on your site" in body and "again" not in body
-    assert "Please remove it and stop selling or sharing it." in body
     assert (
         "by email."
         not in compose_followup(LetterKind.ANSWER_ID, household, spokeo, _facts(), NOW).body

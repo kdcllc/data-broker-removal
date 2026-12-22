@@ -10,23 +10,15 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /src
 # Dependencies first, from the lock file, so code changes reuse this layer.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project --extra azure --extra browser --extra web
+RUN uv sync --locked --no-dev --no-install-project --extra azure --extra web
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable --extra azure --extra browser --extra web
+RUN uv sync --locked --no-dev --no-editable --extra azure --extra web
 
 FROM python:3.12-slim
-# Chromium for the Scout's browser searcher, in a shared path the non-root user can read.
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
-    PATH=/app/.venv/bin:$PATH
+ENV PATH=/app/.venv/bin:$PATH
 RUN useradd --create-home --uid 10001 dbr
 COPY --from=build /app/.venv /app/.venv
-# Playwright's bundled Node driver needs libatomic1 before it can install anything.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 \
-    && python -m playwright install --with-deps chromium \
-    && chmod -R a+rX /opt/ms-playwright \
-    && rm -rf /var/lib/apt/lists/*
 USER dbr
 ENV PYTHONUNBUFFERED=1 \
     DBR_SENDING_ENABLED=false

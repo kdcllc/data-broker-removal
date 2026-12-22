@@ -15,8 +15,6 @@ def test_cli_runs_a_cycle_and_prints_no_names(tmp_path, capsys, monkeypatch):
             str(EXAMPLE),
             "--catalog",
             str(FIXTURES / "catalog.yaml"),
-            "--fixtures",
-            str(FIXTURES / "search"),
             "--data-dir",
             str(tmp_path),
         ]
@@ -29,14 +27,14 @@ def test_cli_runs_a_cycle_and_prints_no_names(tmp_path, capsys, monkeypatch):
 
 def test_cli_without_household_explains(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("DBR_HOUSEHOLD_FILE", raising=False)
-    code = main(["run", "--fixtures", str(tmp_path)])
+    code = main(["run"])
     assert code == 2 and "household" in capsys.readouterr().err
 
 
 def test_cli_clears_checkpoints_after_a_cycle(tmp_path, monkeypatch):
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
     args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
-    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    args += ["--data-dir", str(tmp_path)]
     assert main(args) == 0
     assert not list((tmp_path / "checkpoints").rglob("*.json"))
 
@@ -47,7 +45,7 @@ def test_cli_validation_errors_never_echo_values(tmp_path, capsys, monkeypatch):
         "id: x\nresidence_state: NC\ncontact_email: a@b.test\n"
         "members:\n  - id: p\n    full_name: Secret Person\n    consent: maybe\n"
     )
-    code = main(["run", "--household", str(bad), "--fixtures", str(tmp_path)])
+    code = main(["run", "--household", str(bad)])
     err = capsys.readouterr().err
     assert code == 2 and "consent" in err and "Secret Person" not in err and "maybe" not in err
 
@@ -68,86 +66,12 @@ def test_check_fails_on_a_missing_household(tmp_path, capsys):
     assert code == 2 and "dbr:" in capsys.readouterr().err
 
 
-def _saved_args(tmp_path):
-    return [
-        "run",
-        "--household",
-        str(EXAMPLE),
-        "--catalog",
-        str(FIXTURES / "search_catalog.yaml"),
-        "--searcher",
-        "saved",
-        "--pages",
-        str(FIXTURES / "pages"),
-        "--flows",
-        str(FIXTURES / "search_flows.yaml"),
-        "--data-dir",
-        str(tmp_path),
-    ]
-
-
-def test_cli_saved_searcher_prints_outcome_counts_and_no_names(tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv("DBR_SENDING_ENABLED", raising=False)
-    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
-    code = main(_saved_args(tmp_path))
-    out = capsys.readouterr().out
-    assert code == 0
-    assert "searches found 2 · none 2 · blocked 2 · no_flow 2 · error 0" in out
-    assert not any(n in out for n in NAMES)
-    assert "http" not in out and "example.test" not in out
-    assert not list((tmp_path / "checkpoints").rglob("*.json"))
-
-
-def test_cli_saved_searcher_needs_pages(tmp_path, capsys):
-    args = _saved_args(tmp_path)
-    i = args.index("--pages")
-    del args[i : i + 2]
-    assert main(args) == 2 and "--pages" in capsys.readouterr().err
-
-
-def test_cli_rejects_a_flow_off_the_broker_domain(tmp_path, capsys):
-    flows = tmp_path / "flows.yaml"
-    flows.write_text(
-        "flows:\n  - broker_id: peoplefinder-example\n"
-        '    url_template: "https://elsewhere.example.test/s?q={full}"\n'
-    )
-    args = _saved_args(tmp_path)
-    args[args.index("--flows") + 1] = str(flows)
-    assert main(args) == 2 and "search flows" in capsys.readouterr().err
-
-
-def test_cli_fixtures_searcher_needs_fixtures(tmp_path, capsys):
-    code = main(["run", "--household", str(EXAMPLE), "--data-dir", str(tmp_path)])
-    assert code == 2 and "--fixtures" in capsys.readouterr().err
-
-
-def test_cli_browser_without_playwright_explains(tmp_path, capsys, monkeypatch):
-    import sys
-
-    monkeypatch.setitem(sys.modules, "playwright", None)
-    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
-    args = _saved_args(tmp_path)
-    args[args.index("saved")] = "browser"
-    code = main(args)
-    err = capsys.readouterr().err
-    assert code == 2
-    assert "uv sync --extra browser" in err and "playwright install chromium" in err
-    assert len(err.strip().splitlines()) == 1
-
-
-def test_cli_browser_that_cannot_start_chromium_explains(tmp_path, capsys, monkeypatch):
-    import dbr.search.fetch as fetch
-
-    class NoChromium:
-        async def start(self):
-            raise RuntimeError("Executable doesn't exist")
-
-    monkeypatch.setattr(fetch, "import_playwright", lambda: NoChromium)
-    args = _saved_args(tmp_path)
-    args[args.index("saved")] = "browser"
-    code = main(args)
-    err = capsys.readouterr().err
-    assert code == 2 and "playwright install chromium" in err
+@pytest.mark.parametrize("option", ["--searcher", "--fixtures", "--pages", "--flows"])
+@pytest.mark.parametrize("command", ["run", "scheduled"])
+def test_cli_has_no_search_options(command, option, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main([command, option, "x"])
+    assert exc.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
 
 
 MAIL_ENV_NAMES = [
@@ -203,11 +127,9 @@ def _inbox_args(tmp_path):
 
 
 def test_cli_inbox_reads_a_mailbox_dir_and_prints_counts_only(tmp_path, capsys, monkeypatch):
-    import sys
 
     _no_mail_env(monkeypatch)
     monkeypatch.setenv("DBR_IMAP_AUTHSERV_ID", "mail.example.test")
-    monkeypatch.setitem(sys.modules, "playwright", None)  # the inbox never needs a browser
     _sent_request(tmp_path)
     code = main([*_inbox_args(tmp_path), "--mailbox-dir", str(FIXTURES / "mail")])
     out = capsys.readouterr().out
@@ -260,14 +182,11 @@ def test_cli_inbox_with_a_missing_mailbox_dir_is_one_line(tmp_path, capsys, monk
 
 def test_cli_inbox_with_sending_on_opens_the_link_without_a_browser(tmp_path, capsys, monkeypatch):
     import io
-    import sys
     import urllib.request
 
     _no_mail_env(monkeypatch)
     monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
     monkeypatch.setenv("DBR_IMAP_AUTHSERV_ID", "mail.example.test")
-    monkeypatch.setitem(sys.modules, "playwright", None)
-    monkeypatch.setitem(sys.modules, "playwright.async_api", None)
     requested = []
 
     class Resp(io.BytesIO):
@@ -389,7 +308,7 @@ def test_cli_run_gives_the_outbox_smtp_but_sends_nothing_with_sending_off(
     monkeypatch.setattr(smtplib, "SMTP", no_connection)
     monkeypatch.setattr(smtplib, "SMTP_SSL", no_connection)
     args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
-    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    args += ["--data-dir", str(tmp_path)]
     assert main(args) == 0
     assert built and built[0] is not None
     assert "sending off" in capsys.readouterr().out
@@ -411,14 +330,11 @@ def _queue_one_letter(tmp_path):
     from datetime import UTC, datetime
 
     from dbr.ledger import Ledger
-    from dbr.models import LetterKind, Listing
+    from dbr.models import LetterKind, direct_key
 
-    url = "https://spokeo.example.test/p/9"
-    key = Listing(
-        household_id="example-family", person_id="parent-1", broker_id="spokeo", url=url, name="x"
-    ).key
+    key = direct_key("example-family", "parent-1", "spokeo")
     Ledger(tmp_path, "example-family").queue(
-        LetterKind.LISTING, "parent-1", "spokeo", key, url, datetime.now(UTC)
+        LetterKind.DIRECT, "parent-1", "spokeo", key, None, datetime.now(UTC)
     )
     return key
 
@@ -468,7 +384,7 @@ def test_an_unreadable_ledger_exits_2_and_sends_nothing(tmp_path, capsys, monkey
     transport = RecordingTransport()
     monkeypatch.setattr(cli, "smtp_from_settings", lambda s, h: transport)
     args = {
-        "run": ["run", "--household", str(EXAMPLE), "--fixtures", str(FIXTURES / "search")],
+        "run": ["run", "--household", str(EXAMPLE)],
         "letters": LETTERS[:3],
         "inbox": ["inbox", "--household", str(EXAMPLE), "--mailbox-dir", str(FIXTURES / "mail")],
     }[command]
@@ -478,14 +394,14 @@ def test_an_unreadable_ledger_exits_2_and_sends_nothing(tmp_path, capsys, monkey
     assert code == 2 and "request ledger" in captured.err and transport.sent == []
 
 
-def test_check_lists_brokers_on_and_off_the_mode_and_open_requests(tmp_path, capsys, monkeypatch):
+def test_check_lists_brokers_on_and_off_and_open_requests(tmp_path, capsys, monkeypatch):
     _clean_env(monkeypatch)
     _queue_one_letter(tmp_path)
     args = ["check", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
     assert main([*args, "--data-dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "3 brokers, 3 on, 0 off" in out
-    assert "letter mode: matched" in out and "open requests: queued 1" in out
+    assert "letter mode" not in out and "open requests: queued 1" in out
 
 
 def test_the_brokers_evidence_line_names_owner_choices_and_counts_default_off(
@@ -516,8 +432,6 @@ def test_the_brokers_evidence_line_names_owner_choices_and_counts_default_off(
             str(EXAMPLE),
             "--catalog",
             str(catalog),
-            "--fixtures",
-            str(FIXTURES / "search"),
             "--data-dir",
             str(tmp_path / "d"),
         ]
@@ -608,7 +522,7 @@ def test_a_ledger_error_inside_the_cycle_does_not_say_nothing_was_sent(
 
     monkeypatch.setattr(cli, "run_cycle", boom)
     run = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
-    code = main([*run, "--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)])
+    code = main([*run, "--data-dir", str(tmp_path)])
     err = capsys.readouterr().err
     assert code == 2 and "nothing was sent" not in err and "may have been sent" in err
 
@@ -617,7 +531,7 @@ def test_a_ledger_error_before_the_cycle_still_says_nothing_was_sent(tmp_path, c
     _clean_env(monkeypatch)
     _break_ledger(tmp_path)
     run = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
-    code = main([*run, "--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)])
+    code = main([*run, "--data-dir", str(tmp_path)])
     assert code == 2 and "nothing was sent" in capsys.readouterr().err
 
 
@@ -660,7 +574,7 @@ def test_cli_clears_checkpoints_when_a_cycle_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr(dbr.cli, "run_cycle", failing_cycle)
     args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
-    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    args += ["--data-dir", str(tmp_path)]
     with pytest.raises(RuntimeError):
         main(args)
     assert seen == [[]]  # the stale checkpoint was gone before the cycle began
@@ -688,7 +602,7 @@ def test_a_failed_checkpoint_clear_does_not_hide_the_cycle_error(tmp_path, monke
     monkeypatch.setattr(dbr.cli, "clear_checkpoints", clear)
     monkeypatch.setattr(dbr.cli, "run_cycle", failing_cycle)
     args = ["run", "--household", str(EXAMPLE), "--catalog", str(FIXTURES / "catalog.yaml")]
-    args += ["--fixtures", str(FIXTURES / "search"), "--data-dir", str(tmp_path)]
+    args += ["--data-dir", str(tmp_path)]
     with pytest.raises(RuntimeError, match="cycle failed"):
         main(args)
     err = capsys.readouterr().err

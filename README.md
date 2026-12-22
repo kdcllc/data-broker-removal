@@ -1,7 +1,7 @@
 # data-broker-removal
 
-Agents that find your listings on data-broker and people-search sites and ask for them to
-be removed, again and again, with no manual steps.
+Agents that send deletion requests to data brokers and follow their replies, again and
+again, with no manual steps.
 
 > **Used first for personal and family use.** This runs for the owner and their family
 > before it serves anyone else. Customer sign-up, billing and multi-tenant features come
@@ -14,25 +14,22 @@ One removal cycle is a [Microsoft Agent Framework](https://github.com/microsoft/
 graph workflow, checkpointed after every step:
 
 ```
-scout ──▶ match ──▶ request ──▶ outbox
+start ──▶ outbox
 ```
 
-- **Scout** searches each broker for each family member: one results page per person per
-  broker per cycle, from saved results, saved pages or a headless browser. A bot check
-  is recorded as blocked and left alone. Real broker search flows are not captured yet,
-  so on live brokers it records "no flow" for now.
-- **Match** decides whether a listing is really that person. Clear cases are settled by
-  rules; the grey zone goes to an MAF agent on a small Azure OpenAI model. The rules file
-  a listing only when it also shares a phone, an email or a relative with the person:
-  name, state, city and age alone go to the grey zone. With no model, unsure listings
-  are checked again next cycle, never filed on a guess.
-- **Request** writes the removal request from fixed templates. It cites a privacy law only
-  where the person actually lives under one (California's CCPA, or another state's law);
-  everywhere else, including North Carolina, it is a polite voluntary request.
+- **Start** records which brokers are turned off and which family members are skipped
+  for lack of consent, and the cycle's size. It visits no site: no broker is searched.
+- **Direct letters** are written from fixed templates, one per consenting family member
+  and enabled broker that takes email, in every tier. A letter names no listing. It
+  cites a privacy law only where the person actually lives under one (California's CCPA,
+  or another state's law); everywhere else, including North Carolina, it is a polite
+  voluntary request. A minor's (`guardian`) letter is signed by the owner as parent or
+  guardian, is always voluntary and cites no law, and gets a reminder but no final
+  notice.
 - **Request ledger** (`<data dir>/requests/<household id>.json`) records each request
-  as a thread: ids, dates, counts and the listing's page address while it is open,
-  never a name, email or phone. It lets a request go out once, and lets the letters pass
-  send the follow-ups that fall due. A request waits there until it is sent.
+  as a thread: ids, dates and counts, never a name, email or phone. It lets a request
+  go out once, and lets the letters pass send the follow-ups that fall due. A request
+  waits there until it is sent.
 - **Outbox** is the only way anything leaves. Its send gate is **off by default** and
   has two keys: the Azure switch (`DBR_SENDING_ENABLED`, in Terraform) and your
   household's own switch (on the web UI's Sending page, after you read the letter
@@ -56,30 +53,19 @@ Each family member is a separate profile with a recorded consent value (`self`, 
 ```bash
 uv sync          # Python 3.12, the locked dependencies and the dev tools
 uv run dbr check --household ~/.local/share/dbr/household.yaml
-uv run dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
+uv run dbr run --household ~/.local/share/dbr/household.yaml
 uv run pytest
 ```
 
-The Scout has three searchers. `fixtures` (the default) reads saved JSON results.
-`saved` loads saved results pages (`<host>.html`) through the search flows, with no
-network. `browser` loads each results page in headless Chromium:
+`dbr run` takes `--household`, `--catalog` and `--data-dir`. No broker site is visited:
+the cycle writes its direct letters and holds them until both keys of the send gate are
+on.
 
 ```bash
-# saved pages (the fictional test brokers)
+# the fictional example household and test catalog
 uv run dbr run --household examples/household.example.yaml \
-  --catalog tests/fixtures/search_catalog.yaml --flows tests/fixtures/search_flows.yaml \
-  --searcher saved --pages tests/fixtures/pages
-
-# headless Chromium
-uv sync --extra browser
-uv run playwright install chromium
-uv run dbr run --household ~/.local/share/dbr/household.yaml --searcher browser
+  --catalog tests/fixtures/search_catalog.yaml
 ```
-
-The bundled `src/dbr/catalog/search_flows.yaml` is empty on purpose: each broker's flow
-is added only after it is captured and verified against that broker's live site. Until
-then the browser searcher records `no_flow` for that broker. The run summary prints how
-many searches were found, none, blocked, no_flow and error, never names.
 
 `dbr scheduled` is the check the Azure main job runs every 15 minutes. It reads the
 household's settings file (`<data dir>/settings/<household id>.yaml`, set on the web
@@ -93,25 +79,23 @@ that write fails, nothing runs), and drops a request older than two hours with a
 one-line note. Whenever the schedule is not `off`, it also runs the letters pass
 (below) once a UTC day; with the schedule `off` the pass is not started. When a cycle
 ran in the same check, the pass is that cycle's own letters step. It takes `dbr run`'s
-options, with `--searcher browser` as the default, and `--mailbox-dir` like `dbr inbox`:
+options (`--household`, `--catalog`, `--data-dir`), and `--mailbox-dir` like `dbr inbox`:
 
 ```bash
 uv run dbr scheduled --household examples/household.example.yaml \
-  --catalog tests/fixtures/search_catalog.yaml --searcher fixtures \
-  --fixtures tests/fixtures/search --mailbox-dir tests/fixtures/mail
+  --catalog tests/fixtures/search_catalog.yaml --mailbox-dir tests/fixtures/mail
 ```
 
 `dbr letters` is one letters pass: with sending on (both keys) it sends the letters
-that are due, follow-ups first (a reminder, an answer to a broker's ask, a final notice,
-a letter for a listing that came back), then queued listing letters, then queued direct
-letters, at most 10 a day. With sending off it prints the Sending line and does nothing.
+that are due, follow-ups first (a reminder, an answer to a broker's ask, a final notice),
+then queued direct letters, at most 10 a day. With sending off it prints the Sending line and does nothing.
 It takes `--household`, `--catalog` and `--data-dir`:
 
 ```bash
 uv run dbr letters --household ~/.local/share/dbr/household.yaml
 ```
 
-Optional Azure OpenAI for the match agent (signs in with your Azure identity, no key):
+Optional Azure OpenAI for reading broker replies in the inbox (signs in with your Azure identity, no key):
 
 ```bash
 uv sync --extra azure
@@ -194,7 +178,7 @@ own computer, with the variables below.
   up to three redirects are followed by hand, each checked against the broker's domain
   (https, port 443) and for the same bad words before it is requested. ID uploads and
   phone checks are never attempted. A request that was sent is not sent again: the ledger
-  refuses a second first letter for the same listing (`already_sent`), a follow-up
+  refuses a second first letter for the same person and broker (`already_sent`), a follow-up
   that is not open (`not_open`) and any letter past 10 in a UTC day (`daily_limit`).
   A letter that was not sent is tried again later, at most 3 tries; it is then
   marked failed.
@@ -237,14 +221,13 @@ A small web page to see and steer the agent for your family. It reads the same d
 directory and household file as the job:
 
 - **Overview**: whether sending is on, with both keys (shown, not changed here), the last cycle and
-  inbox run, and per family member the listings found, requests written, sent,
-  confirmed removed, waiting and blocked or skipped.
+  inbox run, and per family member the requests written, sent, confirmed removed and
+  waiting.
 - **Family**: each member with their consent; add, edit or remove a member. The
   household file is checked with the same rules as `dbr check`, written atomically, and
   the previous version is kept in `<data dir>/backups/` for up to 30 days. The last
   member cannot be removed.
-- **Brokers**: each member's latest status at each broker, and which brokers have a
-  search flow. Once a letter is queued, the request's own state from the request ledger
+- **Brokers**: each member's latest status at each broker. Once a letter is queued, the request's own state from the request ledger
   is shown: queued, waiting for reply, reminder sent, final notice sent, confirmed, no
   record, no answer, refused, unresolved, or not certain it was sent.
 - **Inbox**: per broker, counts of reply kinds and link statuses. Nothing from mail text.
@@ -286,11 +269,8 @@ directory and household file as the job:
   would send: for each family member with consent and each broker that is on and has a
   removal email in the catalog, the subject and the whole letter with the household's
   real details, plus who and which brokers are skipped and why. The previews are in
-  groups: listing letters, direct letters (only in direct mode) and samples of the
-  follow-ups. At most 10 letters go a day, all kinds together. The request ledger keeps a
-  request's listing page address while its thread is open, but a preview is built from
-  files only, so the listing line shows a marked "example listing"; the page adds how
-  many listings the latest cycle marked for removal at each broker. Making the preview
+  groups: direct letters and samples of the follow-ups. At most 10 letters go a day,
+  all kinds together. A preview is built from files only. Making the preview
   visits no site and sends nothing. **Turn my switch on** needs the box "I have read the
   letter previews above" ticked, is refused if the letters changed since the page was
   loaded (checked again under the settings lock), and records when, who (`owner`
@@ -303,18 +283,15 @@ directory and household file as the job:
 - **Settings, Brokers**: a box per catalog broker (name, how a request reaches it,
   known hurdles). The settings file keeps the brokers turned **off**
   (`disabled_brokers`), so a broker added to the catalog later starts on, and is listed
-  on the Sending page before any letter can go to it. A broker that is off is not
-  searched and gets no letter; a cycle writes one evidence line with the ids it skipped.
+  on the Sending page before any letter can go to it. A broker that is off gets
+  no letter; a cycle writes one evidence line with the ids it skipped.
   Brokers the catalog marks off by default stay off until you opt in (`enabled_brokers`
-  in the settings file). The brokers are in groups, and the page also sets **who gets
-  letters** (`letter_mode`): **matched** (the default), a letter goes only to a broker
-  where a cycle found a listing of the person; or **direct**, which also sends a letter
-  naming no listing to the people-search and largest brokers that are on and take email,
-  once per person and broker, for adults whose consent is `self` or `agreed`. The largest
-  tier in the catalog includes the three credit bureaus (Equifax, Experian, TransUnion),
-  so in direct mode they get a letter that names no listing; in matched mode only a found
-  listing gets a letter. A direct letter reveals only the name, city and state and the
-  reply address.
+  in the settings file). The brokers are in groups. Every enabled broker that takes
+  email gets one direct letter per family member with consent, once per person and
+  broker; the largest tier in the catalog includes the three credit bureaus (Equifax,
+  Experian, TransUnion). A direct letter reveals only the name, city and state and the
+  reply address. An old `letter_mode` key in a settings file is retired: it is ignored
+  and not written back.
 - **Settings, Letters**: your own intro (after "Hello,") and closing (after "Please
   confirm by reply once it is done.", before the signature), each at most 600
   characters and 8 lines. Only letters (accented Latin letters too), digits, spaces and
@@ -325,20 +302,22 @@ directory and household file as the job:
   their two-letter codes in capitals); an error names the rule, never your text. Your
   words go only in the letters you sign: your own (the household's first `self`
   member) and those for a minor; another adult's letter keeps the default wording. The
-  opener with the legal basis (or the guardian opener for a minor), the listing (page,
-  name, places), the confirm sentence and the signer stay fixed. **Preview** shows an
+  opener with the legal basis (or the guardian opener for a minor), the name and
+  places, the confirm sentence and the signer stay fixed. **Preview** shows an
   example letter without saving.
 
-Changing the brokers, the letter mode or the letter wording turns your sending switch
+Changing the brokers or the letter wording turns your sending switch
 off again, so you
 read the new previews before any of them can go. The settings file holds no personal
 data except your own letter words, if you write any; a choice in it that is not valid
 is read as its default with a note, and while a note stands your switch counts as off.
 
-While the bundled search flows are empty (`src/dbr/catalog/search_flows.yaml`), a
-cycle, scheduled or started from the page, visits no broker site: each broker is
-recorded as `no_flow`. Flows are added only after each is verified against the
-broker's live site, with the owner's yes.
+A cycle, scheduled or started from the page, visits no broker site: it only writes
+direct letters. Letters are built from the household file and the catalog, so a new
+catalog or a family change alters the previews and holds sending until you read them
+again. Letters from old listing-based cycles still load: a sent, uncertain or closed
+one blocks a new direct letter to that person and broker and keeps its follow-ups; a
+queued or failed one never sends and blocks nothing.
 
 The UI never starts a job, sends, searches a broker, opens a link or changes the Azure
 switch. Of the send gate it sets only your household's key, on the Sending page; nothing
@@ -376,12 +355,12 @@ outside Azure Container Apps. All the app's resources live in one resource group
 
 | Piece | State |
 |-------|-------|
-| Agent core: models, scout, match, request, outbox, workflow, CLI | Built |
+| Agent core: models, start step, direct letters, outbox, workflow, CLI | Built; direct letters only, no site search |
 | Broker catalog | Built; contact channels imported |
 | Request ledger, letters pass and follow-ups (`dbr letters`) | Built; sending off |
-| Browser searcher (saved pages and headless Chromium) | Built; real broker flows not yet captured |
+| Site search, matching and listing letters | Removed; parked ideas are in [docs/FEATURES.md](docs/FEATURES.md) |
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
-| Repair agent | Planned |
+| Repair agent | Parked with site search; see [docs/FEATURES.md](docs/FEATURES.md) |
 | Azure infrastructure (nine Terraform stacks, image, pipelines, setup scripts, alerts) | Built; see [docs/DEPLOY.md](docs/DEPLOY.md) |
 | Web UI (`dbr web`) | Built; owner-only behind Entra sign-in; household, mailbox, broker and letter settings; schedule and run requests; the household's sending switch with letter previews |
 | Sending requests | Off: the Azure switch stays off until the owner says yes |
@@ -395,7 +374,7 @@ outside Azure Container Apps. All the app's resources live in one resource group
   directory (an encrypted volume on Azure) and are deleted when the cycle ends, finished
   or failed, and before the next cycle starts. Nothing resumes a cycle from them.
 - A child's request is written by their parent or guardian and cites no law.
-- No CAPTCHA solvers, and one results page per person per broker per cycle.
+- No CAPTCHA solvers, and no broker site is visited by a cycle.
 
 ## License
 

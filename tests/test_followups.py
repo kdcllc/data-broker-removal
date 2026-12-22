@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -12,16 +13,18 @@ from dbr.followups import Closure, Planned, letters_pass, plan, plan_threads
 from dbr.ledger import Ledger, SendOutcome, ThreadState
 from dbr.models import (
     ActionStatus,
+    Broker,
+    BrokerKind,
+    BrokerTier,
     Channel,
     Consent,
     Household,
     LegalBasis,
     LetterKind,
-    LetterMode,
-    Listing,
     RemovalAction,
     ReplyDetail,
     ReplyKind,
+    direct_key,
 )
 from dbr.outbox import Outbox, RecordingTransport
 
@@ -42,7 +45,7 @@ def law_household(household: Household) -> Household:
     return household.model_copy(update={"residence_state": "VA"})
 
 
-def action(kind=LetterKind.LISTING, key=KEY, law="VA", url=URL, person="parent-1"):
+def action(kind=LetterKind.DIRECT, key=KEY, law="VA", url=None, person="parent-1"):
     return RemovalAction(
         household_id="example-family",
         person_id=person,
@@ -59,14 +62,62 @@ def action(kind=LetterKind.LISTING, key=KEY, law="VA", url=URL, person="parent-1
     )
 
 
-class World:
-    """A ledger with one sent thread; helpers add the later events of its life."""
+def email_brokers(n, tier=BrokerTier.OTHER):
+    return [
+        Broker(
+            id=f"b{i:02d}",
+            name=f"Broker {i}",
+            domain=f"b{i:02d}.test",
+            kind=BrokerKind.PEOPLE_SEARCH,
+            tier=tier,
+            privacy_email=f"privacy@b{i:02d}.test",
+        )
+        for i in range(n)
+    ]
 
-    def __init__(self, tmp_path, law="VA"):
-        self.ledger = Ledger(tmp_path, "example-family")
+
+def old_listing_thread(key=KEY, state="sent", person="parent-1", **extra):
+    """A thread as an older version wrote it: a listing letter."""
+    done = {"reserved_at": T0.isoformat(), "status": "sent", "done_at": T0.isoformat()}
+    return {
+        "key": key,
+        "person_id": person,
+        "broker_id": "spokeo",
+        "kind": "listing",
+        "state": state,
+        "listing_url": URL,
+        "last_seen_at": T0.isoformat(),
+        "legal_basis": "state_privacy_law",
+        "law_state": "VA",
+        "response_days": 30,
+        "sent_at": T0.isoformat() if state == "sent" else None,
+        "due_at": (T0 + 30 * DAY).isoformat() if state == "sent" else None,
+        "messages": [{"id": "m1", "kind": "listing", **done}] if state != "queued" else [],
+        **extra,
+    }
+
+
+def write_old_ledger(tmp_path, threads):
+    path = tmp_path / "requests" / "example-family.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"version": 1, "household_id": "example-family", "threads": threads})
+    )
+    return Ledger(tmp_path, "example-family")
+
+
+class World:
+    """A ledger with one sent thread; helpers add the later events of its life. With
+    ``legacy`` the first letter is an old listing letter (loaded from a file)."""
+
+    def __init__(self, tmp_path, law="VA", legacy=False):
         self.law = law
-        self.ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", KEY, URL, T0)
-        self.send(LetterKind.LISTING, T0)
+        if legacy:
+            self.ledger = write_old_ledger(tmp_path, [old_listing_thread()])
+            return
+        self.ledger = Ledger(tmp_path, "example-family")
+        self.ledger.queue(LetterKind.DIRECT, "parent-1", "spokeo", KEY, None, T0)
+        self.send(LetterKind.DIRECT, T0)
 
     def send(self, kind, at):
         r = self.ledger.reserve(action(kind, law=self.law), at)
@@ -89,7 +140,7 @@ class World:
         self.ledger.mark_inbox_read(at)
 
     def due(self, household, brokers, now):
-        return plan(household, brokers, LetterMode.MATCHED, self.ledger, now)
+        return plan(household, brokers, self.ledger, now)
 
     def kinds(self, household, brokers, now):
         return [p.kind for p in self.due(household, brokers, now)]
@@ -100,7 +151,6 @@ class World:
             self.ledger.inbox_read_at(),
             household,
             brokers,
-            LetterMode.MATCHED,
             now,
         )[1]
 
@@ -262,32 +312,12 @@ def test_a_hold_older_than_the_current_send_is_ignored(tmp_path, household, spok
     # the thread is sent again (a reopening): the old mark no longer counts
     t = w.ledger.thread(KEY)
     old = t.model_copy(update={"sent_at": T0 + 20 * DAY, "due_at": T0 + 50 * DAY})
-    out = plan_threads([old], T0 + 60 * DAY, household, spokeo, LetterMode.MATCHED, T0 + 60 * DAY)
+    out = plan_threads([old], T0 + 60 * DAY, household, spokeo, T0 + 60 * DAY)
     assert [p.kind for p in out[0]] == [LetterKind.REMINDER]
 
 
 def _closed(w, state, at):
     assert w.ledger.close(KEY, state, at)
-
-
-@pytest.mark.parametrize("state", [ThreadState.CONFIRMED, ThreadState.NO_RECORD])
-def test_relisted_needs_a_match_30_days_after_closing(tmp_path, household, spokeo, state):
-    w = World(tmp_path)
-    _closed(w, state, T0 + 10 * DAY)
-    now = T0 + 100 * DAY
-    w.ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", KEY, URL, T0 + 39 * DAY)
-    assert w.kinds(household, spokeo, now) == []  # 29 days after it closed
-    w.ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", KEY, URL, T0 + 40 * DAY)
-    assert w.kinds(household, spokeo, now) == [LetterKind.RELISTED]
-
-
-def test_relisted_goes_once_per_45_days(tmp_path, household, spokeo):
-    w = World(tmp_path)
-    _closed(w, ThreadState.CONFIRMED, T0 + 10 * DAY)
-    w.ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", KEY, URL, T0 + 50 * DAY)
-    w.send(LetterKind.RELISTED, T0 + 51 * DAY)
-    assert w.ledger.thread(KEY).state is ThreadState.SENT  # reopened
-    assert w.kinds(household, spokeo, T0 + 52 * DAY) == []
 
 
 def test_a_thread_waits_when_its_broker_lost_the_email_channel(tmp_path, household, brokers):
@@ -312,33 +342,11 @@ def test_follow_ups_need_the_person_to_still_be_acted_for(tmp_path, household, s
     assert w.kinds(out, spokeo, T0 + 2 * DAY) == []
 
 
-def test_order_follow_ups_then_listing_then_direct(tmp_path, household, spokeo):
-    w = World(tmp_path)
-    key2 = Listing(
-        household_id="example-family", person_id="parent-2", broker_id="spokeo", url=URL, name="x"
-    ).key
-    w.ledger.queue(LetterKind.LISTING, "parent-2", "spokeo", key2, URL, T0)
-    w.ledger.queue(LetterKind.DIRECT, "parent-1", "spokeo", "d" * 16, None, T0)  # ignored: listing
-    w.reply(ReplyKind.NEEDS_INFO, ReplyDetail.ID, T0 + DAY)
-    got = w.due(household, spokeo, T0 + 2 * DAY)
-    assert [(p.kind, p.person_id) for p in got] == [
-        (LetterKind.ANSWER_ID, "parent-1"),
-        (LetterKind.LISTING, "parent-2"),
-    ]
-
-
-def test_a_queued_listing_is_not_planned_without_its_page_or_when_the_key_differs(
-    tmp_path, household, spokeo
-):
-    ledger = Ledger(tmp_path, "example-family")
-    ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", KEY, URL, T0)  # key does not match
-    assert plan(household, spokeo, LetterMode.MATCHED, ledger, T0) == []
-
-
 # --- the pass ----------------------------------------------------------------------------
 
 
-def _pass_world(tmp_path, household, spokeo, *, n=1, mode=LetterMode.MATCHED, on=True):
+def _pass_world(tmp_path, household, brokers_on, *, person="parent-1", on=True):
+    """A queued direct letter for ``person`` at each of ``brokers_on``."""
     ledger = Ledger(tmp_path, household.id)
     transport = RecordingTransport()
     outbox = Outbox(
@@ -348,20 +356,17 @@ def _pass_world(tmp_path, household, spokeo, *, n=1, mode=LetterMode.MATCHED, on
         ledger=ledger,
         clock=lambda: T0,
     )
-    for i in range(n):
-        url = f"https://spokeo.example.test/p/{i}"
-        key = Listing(
-            household_id=household.id, person_id="parent-1", broker_id="spokeo", url=url, name="x"
-        ).key
-        ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", key, url, T0)
+    for b in brokers_on:
+        ledger.queue(
+            LetterKind.DIRECT, person, b.id, direct_key(household.id, person, b.id), None, T0
+        )
     return ledger, outbox, transport
 
 
-async def _run_pass(ledger, outbox, household, spokeo, now=T0, mode=LetterMode.MATCHED):
+async def _run_pass(ledger, outbox, household, spokeo, now=T0):
     return await letters_pass(
         household=household,
         brokers_on=spokeo,
-        mode=mode,
         ledger=ledger,
         outbox=outbox,
         requester=RequestAgent(),
@@ -370,12 +375,13 @@ async def _run_pass(ledger, outbox, household, spokeo, now=T0, mode=LetterMode.M
 
 
 async def test_the_pass_sends_the_daily_limit_and_counts_the_rest(tmp_path, household, spokeo):
-    ledger, outbox, transport = _pass_world(tmp_path, household, spokeo, n=12)
-    result = await _run_pass(ledger, outbox, household, spokeo)
+    bs = email_brokers(12)
+    ledger, outbox, transport = _pass_world(tmp_path, household, bs)
+    result = await _run_pass(ledger, outbox, household, bs)
     assert len(transport.sent) == 10
     assert result.waiting == 2 and any("daily limit" in n for n in result.notes)
     outbox.clock = lambda: T0 + DAY
-    again = await _run_pass(ledger, outbox, household, spokeo, now=T0 + DAY)
+    again = await _run_pass(ledger, outbox, household, bs, now=T0 + DAY)
     assert again.waiting == 0 and len(transport.sent) == 12
     assert [a.status for a in again.actions] == [ActionStatus.SENT] * 2
 
@@ -398,32 +404,33 @@ async def test_a_held_pass_lock_leaves_the_letters_queued(tmp_path, household, s
 async def test_the_pass_ends_when_the_mailbox_is_unavailable(tmp_path, household, spokeo):
     from dbr.mail import MailboxUnavailable
 
-    ledger, outbox, transport = _pass_world(tmp_path, household, spokeo, n=3)
+    bs = email_brokers(3)
+    ledger, outbox, transport = _pass_world(tmp_path, household, bs)
 
     async def down(**kw):
         raise MailboxUnavailable("down")
 
     transport.send = down
-    result = await _run_pass(ledger, outbox, household, spokeo)
+    result = await _run_pass(ledger, outbox, household, bs)
     assert len(result.actions) == 1 and any("mailbox" in n for n in result.notes)
     assert all(t.state is ThreadState.QUEUED for t in ledger.threads())  # released
 
 
 async def test_the_pass_ends_and_fails_when_evidence_cannot_be_written(tmp_path, household, spokeo):
-    ledger, outbox, transport = _pass_world(tmp_path, household, spokeo, n=3)
+    bs = email_brokers(3)
+    ledger, outbox, transport = _pass_world(tmp_path, household, bs)
 
     class Broken:
         def write(self, *a, **k):
             raise OSError("full")
 
     outbox.evidence = Broken()
-    result = await _run_pass(ledger, outbox, household, spokeo)
+    result = await _run_pass(ledger, outbox, household, bs)
     assert result.failed and transport.sent == [] and len(result.actions) == 1
 
 
-@pytest.mark.parametrize("case", ["consent", "broker_off", "mode", "channel"])
+@pytest.mark.parametrize("case", ["consent", "broker_off", "channel"])
 async def test_each_recheck_stops_a_queued_letter(tmp_path, household, spokeo, case):
-    mode = LetterMode.MATCHED
     ledger, outbox, transport = _pass_world(tmp_path, household, spokeo)
     brokers = spokeo
     hh = household
@@ -435,40 +442,17 @@ async def test_each_recheck_stops_a_queued_letter(tmp_path, household, spokeo, c
         hh = household.model_copy(update={"members": members})
     elif case == "broker_off":
         brokers = []
-    elif case == "channel":
-        brokers = [spokeo[0].model_copy(update={"privacy_email": None})]
     else:
-        # a direct letter queued, then the mode switched back to matched
-        ledger = Ledger(tmp_path / "d", household.id)
-        outbox.ledger = ledger
-        ledger.queue(LetterKind.DIRECT, "parent-1", "spokeo", "d" * 16, None, T0)
+        brokers = [spokeo[0].model_copy(update={"privacy_email": None})]
     result = await letters_pass(
         household=hh,
         brokers_on=brokers,
-        mode=mode,
         ledger=ledger,
         outbox=outbox,
         requester=RequestAgent(),
         now=T0,
     )
     assert result.actions == [] and transport.sent == []
-
-
-async def test_a_direct_letter_goes_only_in_mode_direct(tmp_path, household, spokeo):
-    ledger = Ledger(tmp_path, household.id)
-    transport = RecordingTransport()
-    outbox = Outbox(
-        sending_enabled=True,
-        evidence=EvidenceLog(tmp_path, household.id),
-        email=transport,
-        ledger=ledger,
-        clock=lambda: T0,
-    )
-    ledger.queue(LetterKind.DIRECT, "parent-1", "spokeo", "d" * 16, None, T0)
-    off = await _run_pass(ledger, outbox, household, spokeo, mode=LetterMode.MATCHED)
-    assert off.actions == []
-    on = await _run_pass(ledger, outbox, household, spokeo, mode=LetterMode.DIRECT)
-    assert [a.letter for a in on.actions] == [LetterKind.DIRECT] and len(transport.sent) == 1
 
 
 async def test_the_pass_closes_threads_that_are_over(tmp_path, household, spokeo):
@@ -498,12 +482,10 @@ async def test_25_letters_take_three_days_and_a_due_reminder_goes_first(
     tmp_path, household, spokeo
 ):
     w = World(tmp_path)
-    for i in range(25):
-        url = f"https://spokeo.example.test/q/{i}"
-        key = Listing(
-            household_id=household.id, person_id="parent-2", broker_id="spokeo", url=url, name="x"
-        ).key
-        w.ledger.queue(LetterKind.LISTING, "parent-2", "spokeo", key, url, T0 + 30 * DAY)
+    bs = spokeo + email_brokers(25)
+    for b in bs[1:]:
+        key = direct_key(household.id, "parent-2", b.id)
+        w.ledger.queue(LetterKind.DIRECT, "parent-2", b.id, key, None, T0 + 30 * DAY)
     now = T0 + 30 * DAY
     w.read(now)
     transport = RecordingTransport()
@@ -514,11 +496,142 @@ async def test_25_letters_take_three_days_and_a_due_reminder_goes_first(
         ledger=w.ledger,
         clock=lambda: now,
     )
-    first = await _run_pass(w.ledger, outbox, household, spokeo, now=now)
+    first = await _run_pass(w.ledger, outbox, household, bs, now=now)
     assert first.actions[0].letter is LetterKind.REMINDER  # before every first letter
     sent = [len(transport.sent)]
     for day in (1, 2):
         outbox.clock = lambda d=day: now + d * DAY
-        await _run_pass(w.ledger, outbox, household, spokeo, now=now + day * DAY)
+        await _run_pass(w.ledger, outbox, household, bs, now=now + day * DAY)
         sent.append(len(transport.sent))
     assert sent == [10, 20, 26]  # 1 reminder + 25 letters over three days
+
+
+# --- direct letters only: every tier, every consenting member; old listing threads frozen -
+
+
+def _guardian_household(household):
+    child = household.member("child-1").model_copy(update={"consent": Consent.GUARDIAN})
+    return household.model_copy(
+        update={"members": [m if m.id != "child-1" else child for m in household.members]}
+    )
+
+
+async def test_a_direct_letter_goes_to_every_tier_and_every_consenting_member(tmp_path, household):
+    h = _guardian_household(household)
+    bs = email_brokers(2, BrokerTier.OTHER) + email_brokers(1, BrokerTier.LARGEST)[:0]
+    bs[1] = bs[1].model_copy(update={"tier": BrokerTier.PEOPLE_SEARCH})
+    ledger = Ledger(tmp_path, h.id)
+    transport = RecordingTransport()
+    outbox = Outbox(
+        sending_enabled=True,
+        evidence=EvidenceLog(tmp_path, h.id),
+        email=transport,
+        ledger=ledger,
+        clock=lambda: T0,
+    )
+    people = ["parent-1", "parent-2", "child-1"]
+    for person in people:
+        for b in bs:
+            ledger.queue(LetterKind.DIRECT, person, b.id, direct_key(h.id, person, b.id), None, T0)
+    got = await _run_pass(ledger, outbox, h, bs)
+    assert sorted((a.person_id, a.broker_id) for a in got.actions) == sorted(
+        (person, b.id) for person in people for b in bs
+    )
+    assert {a.letter for a in got.actions} == {LetterKind.DIRECT}
+    child = [a for a in got.actions if a.person_id == "child-1"]
+    assert all(a.law_state is None and a.legal_basis is LegalBasis.VOLUNTARY for a in child)
+    assert all(a.body.rstrip().endswith("Avery Example") for a in child)
+    assert len(transport.sent) == 6
+
+
+async def test_a_guardians_direct_thread_gets_a_reminder_and_closes_without_a_final_notice(
+    tmp_path, household, spokeo
+):
+    h = _guardian_household(household)
+    ledger = Ledger(tmp_path, h.id)
+    key = direct_key(h.id, "child-1", "spokeo")
+    ledger.queue(LetterKind.DIRECT, "child-1", "spokeo", key, None, T0)
+    res = ledger.reserve(action(key=key, person="child-1", law=None), T0)
+    ledger.finish(res, SendOutcome.SENT, T0)
+    now = T0 + 30 * DAY
+    ledger.mark_inbox_read(now)
+    got = plan(h, spokeo, ledger, now)
+    assert [(p.kind, p.person_id) for p in got] == [(LetterKind.REMINDER, "child-1")]
+    r = ledger.reserve(action(LetterKind.REMINDER, key=key, person="child-1", law=None), now)
+    ledger.finish(r, SendOutcome.SENT, now)
+    later = now + 14 * DAY
+    ledger.mark_inbox_read(later)
+    threads = ledger.threads()
+    letters, closures = plan_threads(threads, later, h, spokeo, later)
+    assert letters == [] and closures == [Closure(key, ThreadState.NO_ANSWER)]
+
+
+def test_a_follow_up_waits_for_a_person_with_no_consent_and_a_direct_letter_for_none(
+    tmp_path, household, spokeo
+):
+    ledger = Ledger(tmp_path, household.id)
+    key = direct_key(household.id, "child-1", "spokeo")  # child-1 has consent none
+    ledger.queue(LetterKind.DIRECT, "child-1", "spokeo", key, None, T0)
+    assert plan(household, spokeo, ledger, T0) == []
+
+
+async def test_old_queued_listing_threads_are_never_sent_and_leave_no_refusal(
+    tmp_path, household, spokeo
+):
+    ledger = write_old_ledger(
+        tmp_path,
+        [
+            old_listing_thread("a" * 16, "queued"),
+            old_listing_thread(
+                "b" * 16,
+                "confirmed",
+                person="parent-2",
+                closed_at=T0.isoformat(),
+                rematch_url=URL,
+                rematch_at=(T0 + 40 * DAY).isoformat(),
+            ),
+        ],
+    )
+    now = T0 + 44 * DAY  # inside the 45 days a queued thread is kept
+    ledger.mark_inbox_read(now)
+    assert plan(household, spokeo, ledger, now) == []
+    transport = RecordingTransport()
+    outbox = Outbox(
+        sending_enabled=True,
+        evidence=EvidenceLog(tmp_path, household.id),
+        email=transport,
+        ledger=ledger,
+        clock=lambda: now,
+    )
+    result = await _run_pass(ledger, outbox, household, spokeo, now=now)
+    assert result.actions == [] and transport.sent == []
+    assert not any(x["step"] == "outbox" for x in EvidenceLog(tmp_path, household.id).read())
+    assert [t.state for t in ledger.threads()] == [ThreadState.QUEUED, ThreadState.CONFIRMED]
+
+
+def test_an_old_sent_listing_thread_keeps_its_reminder_with_the_page_line(
+    tmp_path, household, spokeo
+):
+    w = World(tmp_path, legacy=True)
+    now = T0 + 30 * DAY
+    w.read(now)
+    got = w.due(household, spokeo, now)
+    assert [(p.kind, p.listing_url) for p in got] == [(LetterKind.REMINDER, URL)]
+    assert w.ledger.sent_today(T0) == 1  # the old message still counts
+
+
+async def test_the_pass_sends_the_reminder_of_an_old_listing_thread(tmp_path, household, spokeo):
+    w = World(tmp_path, legacy=True)
+    now = T0 + 30 * DAY
+    w.read(now)
+    transport = RecordingTransport()
+    outbox = Outbox(
+        sending_enabled=True,
+        evidence=EvidenceLog(tmp_path, household.id),
+        email=transport,
+        ledger=w.ledger,
+        clock=lambda: now,
+    )
+    result = await _run_pass(w.ledger, outbox, household, spokeo, now=now)
+    assert [a.letter for a in result.actions] == [LetterKind.REMINDER]
+    assert f"- Page: {URL}" in transport.sent[0]["body"]

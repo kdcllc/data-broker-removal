@@ -76,7 +76,6 @@ def _client(data_dir, store=None, check=None, web=ENTRA):
         _settings(data_dir),
         web,
         catalog=FIXTURES / "search_catalog.yaml",
-        flows=FIXTURES / "search_flows.yaml",
         secret_store=store,
         mail_check=check or FakeCheck(),
     )
@@ -609,7 +608,6 @@ def test_the_app_opens_the_vault_named_in_the_settings(data_dir, monkeypatch):
         settings,
         ENTRA,
         catalog=FIXTURES / "search_catalog.yaml",
-        flows=FIXTURES / "search_flows.yaml",
     )
     c = TestClient(app, base_url="https://testserver")
     c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER

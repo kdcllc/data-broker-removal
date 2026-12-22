@@ -18,7 +18,7 @@ def action(
     channel=Channel.EMAIL,
     to="privacy@broker.example.test",
     key="k",
-    letter=LetterKind.LISTING,
+    letter=LetterKind.DIRECT,
     broker="b",
 ) -> RemovalAction:
     return RemovalAction(
@@ -123,7 +123,7 @@ async def test_order_gate_reserve_reserved_line_transport_finish_line(tmp_path):
     for field in ("person_id", "broker_id", "listing_key", "letter", "legal_basis"):
         assert field in reserved
     assert reserved["response_days"] == 45 and "law_state" in reserved
-    assert final["status"] == "sent" and final["letter"] == "listing"
+    assert final["status"] == "sent" and final["letter"] == "direct"
 
 
 async def test_gate_on_without_transport_still_holds(tmp_path):

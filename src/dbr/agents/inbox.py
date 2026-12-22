@@ -161,6 +161,7 @@ from pydantic import BaseModel
 
 from dbr.evidence import EvidenceLog
 from dbr.gate import FixedGate, Gate
+from dbr.hosts import HOST_RE, host_allowed
 from dbr.ledger import CLOSED_STATES, Ledger, LedgerError
 from dbr.locks import LockHeld
 from dbr.mail.imap import MAX_PER_RUN, InboundMail, MailboxReader
@@ -173,7 +174,6 @@ from dbr.mail.links import (
     url_words,
 )
 from dbr.models import FIRST_LETTERS, Broker, InboxResult, LinkStatus, ReplyDetail, ReplyKind
-from dbr.search.flows import HOST_RE, host_allowed
 
 INBOX_INSTRUCTIONS = """\
 You classify one email that a data broker or people-search site sent in reply to a

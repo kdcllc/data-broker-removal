@@ -63,7 +63,6 @@ def _client(data_dir, *, web=ENTRA, clock=None, sending=False):
         settings,
         web,
         catalog=FIXTURES / "search_catalog.yaml",
-        flows=FIXTURES / "search_flows.yaml",
         clock=clock or Clock(),
     )
     if web is LOCAL:
@@ -132,13 +131,9 @@ def test_run_page_shows_sending_on_and_leaves_the_switch_to_the_sending_page(dat
         assert "sending" not in form.lower()
 
 
-def test_without_flows_the_page_says_a_cycle_visits_no_broker(data_dir, tmp_path):
-    empty = tmp_path / "flows.yaml"
-    empty.write_text("flows: []\n")
-    settings = Settings(data_dir, data_dir / "household.yaml", False, None, None)
-    app = create_app(settings, LOCAL, catalog=FIXTURES / "search_catalog.yaml", flows=empty)
-    page = TestClient(app, base_url="http://127.0.0.1:8000").get("/run").text
-    assert "a cycle visits no broker site" in page
+def test_the_run_page_says_nothing_about_searching_or_listings(data_dir):
+    page = _client(data_dir).get("/run").text
+    assert "search flow" not in page and "no flow" not in page and "listing" not in page.lower()
 
 
 # --- the schedule form -----------------------------------------------------------------

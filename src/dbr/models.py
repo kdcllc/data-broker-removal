@@ -137,48 +137,10 @@ class Broker(_Record):
         return self
 
 
-class Listing(_Record):
-    """A record a broker shows. Its text came from the broker's site: untrusted data."""
-
-    household_id: Slug
-    person_id: Slug
-    broker_id: Slug
-    url: str
-    name: str
-    age: int | None = None
-    locations: list[str] = Field(default_factory=list)  # "City, ST"
-    phones: list[str] = Field(default_factory=list)
-    emails: list[str] = Field(default_factory=list)
-    relatives: list[str] = Field(default_factory=list)
-    found_at: datetime = Field(default_factory=utcnow)
-
-    @property
-    def key(self) -> str:
-        """Stable id for the evidence log, so the log never needs the listing's text."""
-        raw = f"{self.broker_id}|{self.person_id}|{self.url}"
-        return hashlib.sha256(raw.encode()).hexdigest()[:16]
-
-
 def direct_key(household_id: str, person_id: str, broker_id: str) -> str:
-    """Request key of a direct letter (a listing letter's key is ``Listing.key``)."""
+    """Request key of a direct letter."""
     raw = f"direct|{household_id}|{person_id}|{broker_id}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
-
-
-class Decision(StrEnum):
-    FILE = "file"  # confident it is this person: request removal
-    SKIP = "skip"  # confident it is someone else
-    RECHECK = "recheck"  # not sure: leave it, look again next cycle
-
-
-class MatchResult(_Record):
-    household_id: Slug
-    person_id: Slug
-    listing: Listing
-    score: float = Field(ge=0.0, le=1.0)
-    decision: Decision
-    decided_by: str  # "rules" or "model"
-    reasons: list[str] = Field(default_factory=list)
 
 
 class LegalBasis(StrEnum):
@@ -201,6 +163,8 @@ class ActionStatus(StrEnum):
 
 
 class LetterKind(StrEnum):
+    # LISTING and RELISTED are legacy: no new one is composed or queued; old threads still
+    # load and their follow-ups still go.
     LISTING = "listing"
     DIRECT = "direct"
     REMINDER = "reminder"
@@ -213,11 +177,6 @@ class LetterKind(StrEnum):
 
 
 FIRST_LETTERS: frozenset[LetterKind] = frozenset({LetterKind.LISTING, LetterKind.DIRECT})
-
-
-class LetterMode(StrEnum):
-    MATCHED = "matched"
-    DIRECT = "direct"
 
 
 class ReplyDetail(StrEnum):
@@ -240,42 +199,9 @@ class RemovalAction(_Record):
     body: str
     status: ActionStatus = ActionStatus.HELD
     status_reason: str = ""
-    letter: LetterKind = LetterKind.LISTING
+    letter: LetterKind = LetterKind.DIRECT
     listing_url: str | None = None
     law_state: StateCode | None = None  # state whose law the letter cites; None = voluntary
-
-
-class SearchStatus(StrEnum):
-    FOUND = "found"  # the page loaded and showed this person's listings
-    NONE = "none"  # the page loaded and showed no listing for this person
-    BLOCKED = "blocked"  # a bot check or block page: not solved, not retried
-    NO_FLOW = "no_flow"  # no verified search flow for this broker yet
-    ERROR = "error"  # anything else went wrong; details stay out of records
-
-
-class SearchOutcome(_Record):
-    """What one search of one broker for one person came to. Ids and a count only."""
-
-    household_id: Slug
-    person_id: Slug
-    broker_id: Slug
-    status: SearchStatus
-    count: int = Field(default=0, ge=0)
-
-
-class SearchReport(_Record):
-    """A ``SiteSearcher``'s answer: the listings it found and how the search went."""
-
-    listings: list[Listing] = Field(default_factory=list)
-    outcome: SearchOutcome
-
-
-def search_counts(outcomes: list[SearchOutcome]) -> dict[str, int]:
-    """Searches per status, every status present (zero when none)."""
-    counts = {str(s): 0 for s in SearchStatus}
-    for o in outcomes:
-        counts[str(o.status)] += 1
-    return counts
 
 
 class CycleRequest(_Record):
@@ -283,44 +209,26 @@ class CycleRequest(_Record):
 
     household: Household
     brokers: list[Broker]
-    # Brokers the owner turned off for this household: the scout skips them.
+    # Brokers the owner turned off for this household: the cycle skips them.
     disabled_brokers: list[Slug] = Field(default_factory=list)
     cycle_id: str = Field(default_factory=lambda: utcnow().strftime("%Y%m%dT%H%M%SZ"))
 
 
-class ScoutResult(_Record):
-    request: CycleRequest
-    listings: list[Listing]
-    skipped_people: list[str] = Field(default_factory=list)  # person ids with no consent
-    search_outcomes: list[SearchOutcome] = Field(default_factory=list)
-
-
-class MatchBatch(_Record):
-    request: CycleRequest
-    results: list[MatchResult]
-    skipped_people: list[str] = Field(default_factory=list)
-    search_outcomes: list[SearchOutcome] = Field(default_factory=list)
-
-
 class ActionBatch(_Record):
     request: CycleRequest
-    matches: list[MatchResult]
-    actions: list[RemovalAction]
-    skipped_people: list[str] = Field(default_factory=list)
-    search_outcomes: list[SearchOutcome] = Field(default_factory=list)
+    actions: list[RemovalAction] = Field(default_factory=list)
+    skipped_people: list[str] = Field(default_factory=list)  # person ids with no consent
 
 
 class CycleReport(_Record):
     household_id: Slug
     cycle_id: str
-    listings_found: int
-    filed: int
-    skipped: int
-    rechecks: int
+    members: int  # household members
+    brokers_enabled: int  # brokers on for this household this cycle
+    queued: int = 0  # first letters queued this cycle
     actions: list[RemovalAction]
     skipped_people: list[str]
     sending_enabled: bool
-    searches: dict[str, int] = Field(default_factory=dict)  # search status -> count
     waiting: int = 0  # letters queued for a later day
 
     def summary_lines(self) -> list[str]:
@@ -329,13 +237,10 @@ class CycleReport(_Record):
         sent = sum(a.status is ActionStatus.SENT for a in self.actions)
         lines = [
             f"household {self.household_id} · cycle {self.cycle_id}",
-            f"listings found {self.listings_found} · to remove {self.filed} · "
-            f"not them {self.skipped} · recheck {self.rechecks}",
-            f"requests held {held} · sent {sent} · sending "
+            f"members {self.members} · brokers enabled {self.brokers_enabled}",
+            f"letters queued {self.queued} · held {held} · sent {sent} · sending "
             + ("on" if self.sending_enabled else "off"),
         ]
-        if self.searches:
-            lines.append("searches " + " · ".join(f"{k} {v}" for k, v in self.searches.items()))
         for a in self.actions:
             lines.append(
                 f"  {a.person_id} @ {a.broker_id}: {a.channel} {a.legal_basis} -> {a.status}"

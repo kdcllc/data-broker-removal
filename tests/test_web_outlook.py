@@ -145,7 +145,6 @@ def _client(data_dir, store, microsoft, check=None, clock=None, busy=lambda: Fal
         settings,
         ENTRA,
         catalog=FIXTURES / "search_catalog.yaml",
-        flows=FIXTURES / "search_flows.yaml",
         secret_store=store,
         mail_check=check or FakeCheck(),
         clock=clock or (lambda: NOW),

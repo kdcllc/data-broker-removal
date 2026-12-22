@@ -57,7 +57,6 @@ def _client(data_dir, *, web=ENTRA, azure=False, catalog=CATALOG):
         settings,
         web,
         catalog=catalog,
-        flows=FIXTURES / "search_flows.yaml",
         clock=lambda: NOW,
     )
     if web is LOCAL:
@@ -86,11 +85,11 @@ def _articles(html: str) -> list[str]:
     return re.findall(r'<article class="letter">.*?</article>', html, re.S)
 
 
-def _letters(html: str, heading: str = "Listing letters") -> list[str]:
-    """The letters under one heading of the Sending page (the listing letters by default);
-    every letter of a page that has no such heading."""
-    if f"<h3>{heading}</h3>" not in html:
-        return _articles(html)
+def _letters(html: str, heading: str | None = None) -> list[str]:
+    """The letters under one heading of the Sending page; with no heading, the letters
+    before the follow-up samples (every letter of a page that has none)."""
+    if heading is None:
+        return _articles(html.split("<h3>Follow-up samples</h3>")[0])
     found = re.search(rf"<h3>{heading}</h3>(.*?)(?=<h[23]>|\Z)", html, re.S)
     return _articles(found.group(1)) if found else []
 
@@ -123,12 +122,13 @@ def test_the_preview_shows_each_letter_that_would_go_and_what_is_skipped(data_di
     assert "Avery Example at Spokeo" in letters[0] and "Jordan Example at Spokeo" in letters[1]
     assert "To privacy@spokeo.example.test" in letters[0]
     assert "Personal information deletion request (Spokeo) [ref " in letters[0]
-    assert "- Page: [example listing: the page a cycle finds at Spokeo]" in letters[0]
+    assert "- Page:" not in letters[0]  # a direct letter names no listing
+    assert "any record you hold that matches" in letters[0]
     assert (
         "- Name: Avery Example" in letters[0]
         and "Places: Riverton, VA, Springfield, NC" in (letters[0])
     )
-    assert "example listing" in page and "No listing page is saved" in page
+    assert "example listing" not in page and "<h3>Listing letters</h3>" not in page
     assert "Riley Example: no consent recorded" in page
     assert "Whitepages: only a web form in the catalog" in page
     assert "Radaris: no removal email in the catalog yet" in page
@@ -140,22 +140,6 @@ def test_with_no_broker_email_the_page_says_none_would_go_and_shows_the_wording(
     letters = _letters(page)
     assert len(letters) == 2 and "Example Broker" in letters[0]
     assert "To " not in letters[0].split("<p><strong>")[0]  # no address for the example
-
-
-def test_the_preview_counts_listings_the_latest_cycle_marked(data_dir):
-    log = EvidenceLog(data_dir, HID)
-    for cycle, decision in (("c1", "file"), ("c2", "file"), ("c2", "file"), ("c2", "skip")):
-        log.write(
-            "match",
-            cycle_id=cycle,
-            person_id="parent-1",
-            broker_id="spokeo",
-            listing_key="k",
-            decision=decision,
-        )
-    page = _client(data_dir).get("/sending").text
-    assert "the latest cycle marked 2 listing(s) here for removal" in _letters(page)[0]
-    assert "from the latest cycle, c2" in page
 
 
 def test_turning_on_needs_the_checkbox_and_records_when_and_who(data_dir):
@@ -329,83 +313,88 @@ def _brokers_form(c) -> dict[str, str]:
 ALL_ON = {"broker_spokeo": "on", "broker_whitepages": "on", "broker_radaris": "on"}
 
 
-def test_the_brokers_page_offers_the_letter_mode_and_groups_the_brokers(data_dir):
+def test_the_brokers_page_groups_the_brokers_and_has_no_letter_mode(data_dir):
     page = _client(data_dir).get("/settings/brokers").text
-    assert "Who gets letters" in page
-    assert re.search(r'name="letter_mode" value="matched" checked', page)
-    assert re.search(r'name="letter_mode" value="direct" >', page)
-    assert "Matched listings only" in page and "Also people-search and largest brokers" in page
-    assert "no street," in page and "phone, email, birth year or relative" in page
+    assert "letter_mode" not in page and "Who gets letters" not in page
+    assert "Matched listings" not in page and "listing" not in page.lower()
     assert "People-search sites (3)" in page
     assert "<script" not in page
 
 
-def test_saving_the_letter_mode_writes_it_and_turns_the_switch_off(data_dir):
+def test_a_posted_letter_mode_is_ignored_and_never_stored(data_dir):
     household_switch_on(data_dir, catalog=CATALOG)
-    c = _client(data_dir)
-    data = {**_brokers_form(c), **ALL_ON, "letter_mode": "direct"}
-    r = c.post("/settings/brokers", data=data, follow_redirects=False)
-    assert r.headers["location"] == "/settings/brokers?saved=off"
-    saved = load_settings(data_dir, HID)
-    assert str(saved.letter_mode) == "direct" and not saved.sending_requested
-    assert re.search(r'name="letter_mode" value="direct" checked', c.get("/settings/brokers").text)
-
-
-def test_saving_the_same_mode_keeps_the_switch_on(data_dir):
-    household_switch_on(data_dir, catalog=CATALOG)
-    c = _client(data_dir)
-    data = {**_brokers_form(c), **ALL_ON, "letter_mode": "matched"}
-    r = c.post("/settings/brokers", data=data, follow_redirects=False)
-    assert r.headers["location"] == "/settings/brokers?saved=1"
-    assert load_settings(data_dir, HID).sending_requested
-
-
-def test_an_unknown_letter_mode_is_refused_and_not_echoed(data_dir):
     c = _client(data_dir)
     data = {**_brokers_form(c), **ALL_ON, "letter_mode": "evil-mode"}
-    r = c.post("/settings/brokers", data=data)
-    assert r.status_code == 400 and "letter_mode" in _errors(r.text)
-    assert "evil" not in r.text
-    assert str(load_settings(data_dir, HID).letter_mode) == "matched"
+    r = c.post("/settings/brokers", data=data, follow_redirects=False)
+    assert r.headers["location"] == "/settings/brokers?saved=1"
+    saved = load_settings(data_dir, HID)
+    assert saved.sending_requested
+    assert "letter_mode" not in saved.model_dump() and "evil" not in saved.model_dump_json()
 
 
-def test_a_stale_form_does_not_save_the_mode(data_dir):
+def test_a_stale_form_does_not_save_the_brokers(data_dir):
     c = _client(data_dir)
     fields = _brokers_form(c)
     update_settings(data_dir, HID, lambda s: s.model_copy(update={"disabled_brokers": ["radaris"]}))
-    r = c.post("/settings/brokers", data={**fields, **ALL_ON, "letter_mode": "direct"})
+    r = c.post("/settings/brokers", data={**fields, **ALL_ON})
     assert r.status_code == 409
-    assert str(load_settings(data_dir, HID).letter_mode) == "matched"
+    assert load_settings(data_dir, HID).disabled_brokers == ["radaris"]
 
 
-def test_the_sending_page_shows_each_letter_kind_in_mode_direct(data_dir):
-    c = _client(data_dir)
-    c.post("/settings/brokers", data={**_brokers_form(c), **ALL_ON, "letter_mode": "direct"})
-    page = c.get("/sending").text
-    assert "<h3>Listing letters</h3>" in page and "<h3>Direct letters</h3>" in page
+def test_the_sending_page_shows_direct_letters_and_follow_up_samples(data_dir):
+    page = _client(data_dir).get("/sending").text
+    assert "<h3>Listing letters</h3>" not in page and "<h3>Direct letters</h3>" not in page
     assert "<h3>Follow-up samples</h3>" in page
-    direct = _letters(page, "Direct letters")
-    assert len(direct) == 2 and "Avery Example at Spokeo" in direct[0]
-    assert "direct" in direct[0].split("<p><strong>")[0]
-    assert len(_letters(page)) == 2
+    letters = _letters(page)
+    assert len(letters) == 2 and "Avery Example at Spokeo" in letters[0]
     followups = _letters(page, "Follow-up samples")
     assert followups and any("reminder" in x.split("<p><strong>")[0] for x in followups)
+    assert not any("relisted" in x.split("<p><strong>")[0] for x in followups)
+    assert not any("- Page:" in x for x in followups)
 
 
-def test_the_sending_page_shows_no_direct_letter_in_mode_matched(data_dir):
+def test_the_sending_page_shows_a_direct_letter_for_a_guardian(data_dir):
+    path = data_dir / "household.yaml"
+    path.write_text(path.read_text().replace("consent: none", "consent: guardian"))
     page = _client(data_dir).get("/sending").text
-    assert "<h3>Direct letters</h3>" not in page
-    assert "<h3>Follow-up samples</h3>" in page
-    assert not any("direct" in x.split("<p><strong>")[0] for x in _articles(page))
+    letters = _letters(page)
+    riley = next(x for x in letters if "Riley Example at Spokeo" in x)
+    assert "I am the parent or guardian of Riley Example, a minor" in riley
+    assert riley.rstrip().endswith("Avery Example</pre>\n</article>")
+    assert len(letters) == 3
 
 
-def test_a_changed_mode_makes_the_sending_form_stale(data_dir):
+def test_the_sending_page_shows_a_guardian_letter_to_an_other_tier_broker(data_dir):
+    path = data_dir / "household.yaml"
+    path.write_text(path.read_text().replace("consent: none", "consent: guardian"))
+    catalog = data_dir / "catalog.yaml"
+    catalog.write_text(
+        CATALOG.read_text()
+        + "  - {id: lesser, name: Lesser Registry, domain: lesser.test, kind: registered_broker,"
+        " privacy_email: privacy@lesser.test}\n"
+    )
+    page = _client(data_dir, catalog=catalog).get("/sending").text
+    letters = _letters(page)
+    riley = next(x for x in letters if "Riley Example at Lesser Registry" in x)
+    assert "I am the parent or guardian of Riley Example, a minor" in riley
+    assert any("Avery Example at Lesser Registry" in x for x in letters)
+
+
+def test_no_owner_page_mentions_listings_searches_or_a_letter_mode(data_dir):
+    from dbr.ledger import Ledger
+    from dbr.models import LetterKind, direct_key
+
+    key = direct_key(HID, "parent-1", "spokeo")
+    Ledger(data_dir, HID).queue(LetterKind.DIRECT, "parent-1", "spokeo", key, None, NOW)
     c = _client(data_dir)
-    fields = _fields(c.get("/sending").text, "/sending/on")
-    update_settings(data_dir, HID, lambda s: s.model_copy(update={"letter_mode": "direct"}))
-    r = c.post("/sending/on", data={**fields, "read_previews": "yes"})
-    assert r.status_code == 409 and "letters changed" in _errors(r.text)
-    assert not load_settings(data_dir, HID).sending_requested
+    for path in ("/", "/brokers", "/run", "/sending", "/settings/brokers", "/settings/letters"):
+        r = c.get(path)
+        assert r.status_code == 200, path
+        text = r.text
+        for gone in ("Listing", "listings found", "not searched", "search flow", "letter mode"):
+            assert gone not in text, (path, gone)
+        assert "letter_mode" not in text, path
+    assert "st-queued" in c.get("/brokers").text
 
 
 def test_brokers_that_are_off_by_default_are_one_count_on_the_sending_page(data_dir):
@@ -455,7 +444,10 @@ def test_the_whole_bundled_catalog_works_in_the_brokers_form(data_dir):
     # Everything on, the way a browser posts the whole form.
     r = c.post(
         "/settings/brokers",
-        data={**fields, **{f"broker_{i}": "on" for i in ids}, "letter_mode": "direct"},
+        data={
+            **fields,
+            **{f"broker_{i}": "on" for i in ids},
+        },
         follow_redirects=False,
     )
     assert r.status_code == 303, r.text[:300]
@@ -464,7 +456,7 @@ def test_the_whole_bundled_catalog_works_in_the_brokers_form(data_dir):
     # And with only the shown-by-default brokers ticked, nothing else is opted in.
     r = c.post(
         "/settings/brokers",
-        data={**_brokers_form(c), "letter_mode": "matched"},
+        data=_brokers_form(c),
         follow_redirects=False,
     )
     assert r.status_code == 303
@@ -743,7 +735,7 @@ def test_web_and_jobs_read_the_same_catalog_setting(data_dir, monkeypatch):
         azure_openai_deployment=None,
         catalog_file=FIXTURES / "search_catalog.yaml",
     )
-    app = create_app(settings, ENTRA, flows=FIXTURES / "search_flows.yaml", clock=lambda: NOW)
+    app = create_app(settings, ENTRA, clock=lambda: NOW)
     c = TestClient(app, base_url="https://testserver")
     c.headers["X-MS-CLIENT-PRINCIPAL-ID"] = OWNER
     assert "No letter would go yet" in c.get("/sending").text  # the setting's catalog

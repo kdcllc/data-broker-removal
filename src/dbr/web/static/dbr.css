@@ -46,7 +46,7 @@ thead th { font-size: 13px; color: var(--muted); font-weight: 600; }
 .st-confirmed { color: var(--ok); font-weight: 600; }
 .st-blocked, .st-error, .st-failed, .st-rejected { color: var(--bad); }
 .st-needs_info, .st-unverified_confirmed, .st-needs_confirmation { color: var(--warn); }
-.st-no_flow, .st-none, .st-queued, .st-no_record { color: var(--muted); }
+.st-none, .st-queued, .st-no_record { color: var(--muted); }
 .st-refused, .st-unresolved, .st-uncertain { color: var(--bad); }
 .st-waiting_reply, .st-reminder_sent, .st-final_notice_sent, .st-no_answer { color: var(--warn); }
 form label { display: block; margin: 0 0 .8rem; }
