@@ -630,7 +630,7 @@ def test_security_headers_on_every_response(client, path):
     r = client.get(path)
     assert r.headers["content-security-policy"] == CSP
     assert r.headers["x-content-type-options"] == "nosniff"
-    assert r.headers["referrer-policy"] == "no-referrer"
+    assert r.headers["referrer-policy"] == "same-origin"
     assert r.headers["cache-control"] == "no-store"
     assert "<script" not in r.text and "style=" not in r.text
 
@@ -1519,3 +1519,14 @@ def test_the_inbox_and_mail_code_import_no_browser_or_search_module():
             for name in names:
                 bad = any(name == b or name.startswith(b + ".") for b in NO_BROWSER)
                 assert not bad, (path.name, name)
+
+
+def test_the_referrer_policy_lets_the_site_post_to_itself(client):
+    """Under "no-referrer" a browser sends "Origin: null" and no Referer on a form post
+    (Fetch: the Origin of a non-GET request with that policy is serialized as null), so
+    built-in sign-in's cross-site check and the app's own origin check refuse every
+    save. "same-origin" sends the site's own origin to itself and nothing elsewhere."""
+    page = client.get("/settings/household")
+    assert page.headers["referrer-policy"] == "same-origin"
+    assert '<meta name="referrer" content="same-origin">' in page.text
+    assert "no-referrer" not in page.text
