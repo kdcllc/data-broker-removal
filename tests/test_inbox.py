@@ -2,8 +2,10 @@
 
 import email
 import email.policy
+import hashlib
 import json
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -12,11 +14,13 @@ from agent_framework import Agent
 from dbr.agents.inbox import (
     INBOX_INSTRUCTIONS,
     MAX_PENDING,
+    TEXT_CAP,
     Auth,
     InboxAgent,
     InboxState,
     LinkOpener,
     authenticate,
+    classify_detail,
     classify_rules,
     confirmation_link,
     identify_broker,
@@ -25,11 +29,22 @@ from dbr.agents.inbox import (
     read_sent_refs,
     run_inbox,
     sender_address,
+    visible_text,
 )
 from dbr.catalog import load_catalog
 from dbr.evidence import EvidenceLog
-from dbr.mail.imap import DirectoryMailbox, FetchBatch, InboundMail
-from dbr.models import LinkStatus, ReplyKind
+from dbr.ledger import Ledger, LedgerError, ThreadState
+from dbr.locks import LockHeld
+from dbr.mail.imap import MAX_PER_RUN, DirectoryMailbox, FetchBatch, InboundMail
+from dbr.models import (
+    Channel,
+    LegalBasis,
+    LetterKind,
+    LinkStatus,
+    RemovalAction,
+    ReplyDetail,
+    ReplyKind,
+)
 
 from .conftest import FIXTURES, NAMES
 from .test_match import CannedClient
@@ -704,7 +719,7 @@ async def test_evidence_lines_hold_ids_only(brokers, tmp_path):
     lines = [x for x in evidence.read() if x["step"] == "inbox"]
     assert len(lines) == len(run.results) == len(EXPECTED)
     for line in lines:
-        assert set(line) == {
+        assert set(line) - {"detail"} == {
             "at",
             "household_id",
             "step",
@@ -713,6 +728,8 @@ async def test_evidence_lines_hold_ids_only(brokers, tmp_path):
             "ref",
             "kind",
             "link_status",
+            "verified",
+            "decided_by",
         }
     text = evidence.path.read_text()
     assert "@" not in text and "http" not in text and "token" not in text
@@ -1550,3 +1567,859 @@ def test_a_sender_forged_gmail_header_below_gmails_own_proves_nothing():
     forged = f"Authentication-Results: {GMAIL}; dmarc=pass header.from={PF}"
     raw = build(GMAIL_HEADERS.format(dmarc="none") + "\n" + forged)
     assert auth_of(raw, authserv=GMAIL) is Auth.NONE
+
+
+# --- what a broker asks for (detail) -----------------------------------------------------
+
+
+def detail_of(subject: str, text: str) -> ReplyDetail | None:
+    return classify_detail(subject, text, classify_rules(subject, text))
+
+
+@pytest.mark.parametrize(
+    ("text", "kind", "detail"),
+    [
+        ("Please send a copy of your ID.", ReplyKind.NEEDS_INFO, ReplyDetail.ID),
+        (
+            "Send a photo ID, or use our online form. Date of birth too.",
+            ReplyKind.NEEDS_INFO,
+            ReplyDetail.ID,
+        ),
+        (
+            "Send your date of birth, and submit your request through our web form.",
+            ReplyKind.NEEDS_INFO,
+            ReplyDetail.FORM,
+        ),
+        ("We need your date of birth.", ReplyKind.NEEDS_INFO, ReplyDetail.DETAILS),
+        ("Please use our online form to opt out.", ReplyKind.NEEDS_INFO, ReplyDetail.FORM),
+        ("We could not find a record for you.", ReplyKind.REJECTED, ReplyDetail.NO_RECORD),
+        ("We are unable to remove this listing.", ReplyKind.REJECTED, ReplyDetail.REFUSED),
+        ("You are not eligible.", ReplyKind.REJECTED, ReplyDetail.REFUSED),
+        (
+            "No record found; we cannot remove what we do not hold.",
+            ReplyKind.REJECTED,
+            None,
+        ),
+        (
+            "Your listing has been removed. No record remains.",
+            ReplyKind.REJECTED,
+            ReplyDetail.NO_RECORD,
+        ),
+        ("Thanks for writing.", ReplyKind.UNKNOWN, None),
+        ("Your listing has been removed.", ReplyKind.CONFIRMED, None),
+    ],
+)
+def test_detail_by_rules(text, kind, detail):
+    assert classify_rules("Re: request", text) is kind
+    assert detail_of("Re: request", text) is detail
+
+
+def test_a_form_phrase_beside_completion_is_not_a_form_request():
+    text = "Your data has been removed. You may use our online form for anything else."
+    assert classify_rules("Re: x", text) is ReplyKind.CONFIRMED
+    assert detail_of("Re: x", text) is None
+    # a clear ask beside a clear completion: neither closed nor answered
+    both = "We need your date of birth. Your data has been removed. Use our online form."
+    assert classify_rules("Re: x", both) is ReplyKind.UNKNOWN
+    assert classify_detail("Re: x", both, ReplyKind.NEEDS_INFO) is None
+
+
+def test_a_quoted_copy_of_our_letter_gives_no_detail():
+    text = "Thanks.\n> Please send a copy of your ID\n> we could not find you"
+    assert detail_of("Re: x", text) is None
+
+
+async def test_the_model_never_gives_a_detail(brokers):
+    model = Agent(
+        client=CannedClient('{"kind": "needs_info"}'), instructions=INBOX_INSTRUCTIONS, name="i"
+    )
+    r = await agent(brokers, model=model).handle("h", mail("08-injection.eml"))
+    assert r.kind is ReplyKind.NEEDS_INFO and r.decided_by == "model" and r.detail is None
+
+
+async def test_handle_sets_detail_and_verified(brokers):
+    r = await agent(brokers).handle("h", mail("03-needs-info.eml"))
+    assert r.verified is True and r.detail is not None
+    r = await agent(brokers).handle("h", mail("04-rejected.eml"))
+    assert r.verified is True and r.detail in (ReplyDetail.NO_RECORD, ReplyDetail.REFUSED)
+    r = await agent(brokers, authserv=None).handle("h", mail("03-needs-info.eml"))
+    assert r.verified is False
+    r = await agent(brokers).handle("h", mail("07-spoofed.eml"))
+    assert r.kind is ReplyKind.SUSPICIOUS and r.verified is False
+
+
+# --- a broker that writes from another mail domain ---------------------------------------
+
+MD = "privacy-desk.test"
+
+
+@pytest.fixture
+def desk_brokers(brokers):
+    return [
+        b.model_copy(update={"mail_domain": MD}) if b.id == "peoplefinder-example" else b
+        for b in brokers
+    ]
+
+
+def desk_mail(
+    *,
+    auth: str | None = f"Authentication-Results: {AUTHSERV}; dmarc=pass header.from={MD}",
+    sender=f"help@{MD}",
+    body="Please send a copy of your ID.",
+) -> bytes:
+    head = [f"From: Desk <{sender}>"] + ([auth] if auth else [])
+    head += [f"Subject: Re: request [ref {REF}]", "Message-ID: <d-1@privacy-desk.test>"]
+    return ("\r\n".join(head) + "\r\n\r\n" + body + "\r\n").encode()
+
+
+def test_identify_by_mail_domain_and_its_subdomains(desk_brokers):
+    for addr in (f"a@{MD}", f"a@x.{MD}"):
+        b = identify_broker(addr, desk_brokers)
+        assert b is not None and b.id == "peoplefinder-example"
+    assert identify_broker(f"a@evil{MD}", desk_brokers) is None
+    assert identify_broker(f"a@{MD}.evil.test", desk_brokers) is None
+
+
+def test_the_domain_match_wins_over_a_mail_domain(brokers):
+    other = [
+        b.model_copy(update={"mail_domain": "records.example.test"})
+        if b.id == "peoplefinder-example"
+        else b
+        for b in brokers
+    ]
+    assert identify_broker("a@records.example.test", other).id == "records-example"
+
+
+def test_a_mail_host_shared_by_two_brokers_names_nobody(brokers):
+    shared = [b.model_copy(update={"mail_domain": MD}) for b in brokers[:2]]
+    assert identify_broker(f"a@{MD}", shared) is None
+
+
+async def test_a_mail_from_the_mail_domain_is_identified_and_authenticated(desk_brokers):
+    r = await agent(desk_brokers).handle("h", InboundMail(1, desk_mail()))
+    assert r.broker_id == "peoplefinder-example" and r.ref == REF
+    assert r.kind is ReplyKind.NEEDS_INFO and r.verified is True and r.detail is ReplyDetail.ID
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        None,
+        f"Authentication-Results: {AUTHSERV}; dmarc=pass header.from={PF}",  # the other domain
+        f"Authentication-Results: {AUTHSERV}; dkim=pass header.d={PF}",  # broker domain, not From
+        f"Authentication-Results: {AUTHSERV}; spf=pass smtp.mailfrom={MD}",
+    ],
+)
+async def test_a_mail_domain_mail_needs_proof_for_the_mail_domain(desk_brokers, auth):
+    r = await agent(desk_brokers).handle("h", InboundMail(1, desk_mail(auth=auth)))
+    assert r.broker_id == "peoplefinder-example" and r.verified is False
+
+
+async def test_dkim_for_the_mail_domain_covers_its_subdomains(desk_brokers):
+    auth = f"Authentication-Results: {AUTHSERV}; dkim=pass header.d={MD}"
+    raw = desk_mail(auth=auth, sender=f"help@sub.{MD}")
+    r = await agent(desk_brokers).handle("h", InboundMail(1, raw))
+    assert r.broker_id == "peoplefinder-example" and r.verified is True
+    wrong = f"Authentication-Results: {AUTHSERV}; dkim=pass header.d={PF}"
+    r = await agent(desk_brokers).handle(
+        "h", InboundMail(1, desk_mail(auth=wrong, sender=f"help@sub.{MD}"))
+    )
+    assert r.verified is False
+
+
+async def test_a_forged_mail_domain_mail_is_suspicious(desk_brokers):
+    auth = f"Authentication-Results: {AUTHSERV}; dmarc=fail header.from={MD}"
+    r = await agent(desk_brokers).handle("h", InboundMail(1, desk_mail(auth=auth)))
+    assert r.kind is ReplyKind.SUSPICIOUS and r.verified is False
+
+
+async def test_a_link_outside_the_broker_domain_is_not_opened_from_the_mail_domain(desk_brokers):
+    link = f"https://{MD}/optout/confirm?token=fict-0002"
+    body = f"Please click the link to confirm your request:\n{link}\n"
+    client = FakeClient()
+    r = await agent(desk_brokers, sending=True, fetcher=client).handle(
+        "h", InboundMail(1, desk_mail(body=body)), sent_refs=SENT
+    )
+    assert r.kind is ReplyKind.NEEDS_CONFIRMATION and r.verified is True
+    assert r.link_status is LinkStatus.NO_LINK and client.requested == []
+    # a link on the broker's own domain, in a mail from the mail domain, is still fine
+    ok = f"Please click the link to confirm your request:\n{CONFIRM_LINK}\n"
+    r = await agent(desk_brokers, sending=True, fetcher=client).handle(
+        "h", InboundMail(1, desk_mail(body=ok)), sent_refs=SENT
+    )
+    assert r.link_status is LinkStatus.OPENED and client.requested[0][0] == CONFIRM_LINK
+
+
+# --- the evidence's sent refs ---------------------------------------------------------------
+
+
+def test_follow_up_letters_are_not_a_source_of_refs(tmp_path):
+    evidence = EvidenceLog(tmp_path, "h")
+    for letter, ref in (("reminder", "1111111111"), ("direct", "2222222222"), (None, "3333333333")):
+        extra = {} if letter is None else {"letter": letter}
+        evidence.write("outbox", broker_id="b", listing_key=ref + "000000", status="sent", **extra)
+    assert read_sent_refs(evidence) == {("b", "2222222222"), ("b", "3333333333")}
+
+
+# --- the ledger ---------------------------------------------------------------------------
+
+NOW = datetime(2026, 3, 2, 12, 0, tzinfo=UTC)
+LKEY = REF + "000000"
+OPEN = "peoplefinder-example"
+
+
+def sent_ledger(tmp_path, *, hid="h") -> Ledger:
+    led = Ledger(tmp_path, hid)
+    led.queue(LetterKind.LISTING, "p1", OPEN, LKEY, "https://peoplefinder.example.test/p/1", NOW)
+    action = RemovalAction(
+        household_id=hid,
+        person_id="p1",
+        broker_id=OPEN,
+        listing_key=LKEY,
+        channel=Channel.EMAIL,
+        legal_basis=LegalBasis.VOLUNTARY,
+        to="privacy@peoplefinder.example.test",
+        subject="s",
+        body="b",
+        listing_url="https://peoplefinder.example.test/p/1",
+    )
+    res = led.reserve(action, NOW)
+    led.finish(res, "sent", NOW)
+    return led
+
+
+def thread_of(led: Ledger):
+    return led.thread(LKEY)
+
+
+def box_of(messages: dict[int, bytes]) -> ScriptedMailbox:
+    return ScriptedMailbox(messages)
+
+
+def reply_mail(body: str, *, auth=True, msg_id="r-1") -> bytes:
+    head = [GOOD_FROM]
+    if auth:
+        head.append(DMARC_PASS)
+    head += [f"Subject: Re: request [ref {REF}]", f"Message-ID: <{msg_id}@{PF}>"]
+    return ("\r\n".join(head) + "\r\n\r\n" + body + "\r\n").encode()
+
+
+async def run_with(brokers, tmp_path, led, messages, **kw):
+    return await run_inbox(
+        "h",
+        box_of(messages),
+        agent(brokers),
+        EvidenceLog(tmp_path, "h"),
+        InboxState(tmp_path, "h"),
+        led,
+        **kw,
+    )
+
+
+async def test_without_a_ledger_nothing_changes(brokers, tmp_path):
+    run = await run_with(brokers, tmp_path, None, {1: reply_mail("Please send a copy of your ID.")})
+    assert run.results[0].detail is ReplyDetail.ID and not run.ledger_failed
+
+
+async def test_a_verified_ask_reaches_the_ledger_and_the_run_marks_the_inbox_read(
+    brokers, tmp_path
+):
+    led = sent_ledger(tmp_path)
+    run = await run_with(brokers, tmp_path, led, {1: reply_mail("Please send a copy of your ID.")})
+    assert run.complete and led.inbox_read_at() is not None
+    t = thread_of(led)
+    assert t.pending_answer is ReplyDetail.ID and t.state is ThreadState.SENT
+    (line,) = [x for x in EvidenceLog(tmp_path, "h").read() if x["step"] == "inbox"]
+    assert line["detail"] == "id" and line["verified"] is True and line["decided_by"] == "rules"
+
+
+async def test_a_no_record_reply_closes_the_thread(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    await run_with(brokers, tmp_path, led, {1: reply_mail("We could not find you in our records.")})
+    assert thread_of(led).state is ThreadState.NO_RECORD
+
+
+async def test_a_forged_or_unauthenticated_reply_changes_no_thread(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    forged = reply_mail("Your data has been removed.", auth=False)
+    spoof = (MAIL / "07-spoofed.eml").read_bytes()
+    unrelated = (MAIL / "06-unknown-sender.eml").read_bytes()
+    before = thread_of(led).model_dump()
+    run = await run_with(brokers, tmp_path, led, {1: forged, 2: spoof, 3: unrelated})
+    after = thread_of(led)
+    assert after.state is ThreadState.SENT and after.closed_at is None
+    assert after.pending_answer is None and after.ask_at is None
+    assert after.hold_at is not None  # the unverified "removed" only holds letters back
+    assert {
+        k: v
+        for k, v in after.model_dump().items()
+        if k not in ("hold_at", "reply_keys", "last_reply_at")
+    } == {k: v for k, v in before.items() if k not in ("hold_at", "reply_keys", "last_reply_at")}
+    assert run.complete
+
+
+async def test_a_wrong_broker_ref_changes_nothing(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    raw = reply_mail("Please send a copy of your ID.").replace(PF.encode(), b"records.example.test")
+    raw = raw.replace(b"[ref", b"[ref")  # same ref, but another broker's mail
+    await run_with(brokers, tmp_path, led, {1: raw})
+    assert thread_of(led).pending_answer is None
+
+
+class CrashingState(InboxState):
+    """Fails the first save after a mail is applied: the crash between apply and save."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.armed = True
+
+    def save(self):
+        if self.armed and self.last_uid > 0:
+            self.armed = False
+            raise RuntimeError("crash")
+        super().save()
+
+
+async def test_a_replay_after_a_crash_leaves_the_ledger_unchanged(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    msgs = {1: reply_mail("Please send a copy of your ID.")}
+    evidence = EvidenceLog(tmp_path, "h")
+    with pytest.raises(RuntimeError, match="crash"):
+        await run_inbox(
+            "h", box_of(msgs), agent(brokers), evidence, CrashingState(tmp_path, "h"), led
+        )
+    assert thread_of(led).pending_answer is ReplyDetail.ID
+    assert led.inbox_read_at() is None  # never marked: the run did not finish
+    snapshot = thread_of(led).model_dump()
+    await run_inbox("h", box_of(msgs), agent(brokers), evidence, InboxState(tmp_path, "h"), led)
+    after = thread_of(led).model_dump()
+    assert after == snapshot  # the replay changed nothing
+
+
+async def test_a_run_that_hits_the_cap_does_not_mark_the_inbox_read(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    msgs = {u: reply_mail("Thanks for writing.", msg_id=f"m{u}") for u in range(1, MAX_PER_RUN + 1)}
+    run = await run_with(brokers, tmp_path, led, msgs)
+    assert len(run.results) == MAX_PER_RUN and not run.complete
+    assert led.inbox_read_at() is None
+    run = await run_with(brokers, tmp_path, led, msgs)  # nothing new is left
+    assert run.complete and led.inbox_read_at() is not None
+
+
+async def test_a_stopped_run_does_not_mark_the_inbox_read(brokers, tmp_path):
+    led = sent_ledger(tmp_path)
+    box = box_of({1: reply_mail("Thanks."), 2: reply_mail("x", msg_id="r-2")})
+    box.fail_once.add(2)
+    run = await run_inbox(
+        "h", box, agent(brokers), EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h"), led
+    )
+    assert run.stopped_at == 2 and led.inbox_read_at() is None
+
+
+class BrokenLedger:
+    def __init__(self, error):
+        self.error, self.marked = error, False
+
+    def apply_reply(self, *a, **k):
+        raise self.error
+
+    def mark_inbox_read(self, now):
+        self.marked = True
+
+
+@pytest.mark.parametrize("error", [LedgerError("x"), LockHeld("x")])
+async def test_a_ledger_failure_leaves_the_mail_unread(brokers, tmp_path, error):
+    led = BrokenLedger(error)
+    msgs = {1: reply_mail("Please send a copy of your ID.")}
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    run = await run_inbox("h", box_of(msgs), agent(brokers), evidence, state, led)
+    assert run.ledger_failed and not led.marked and run.results == []
+    assert InboxState(tmp_path, "h").load().last_uid == 0
+    assert [x for x in evidence.read() if x["step"] == "inbox"] == []
+    good = sent_ledger(tmp_path)  # the next run reads it again
+    run = await run_inbox("h", box_of(msgs), agent(brokers), evidence, state, good)
+    assert run.complete and thread_of(good).pending_answer is ReplyDetail.ID
+
+
+async def test_a_ledger_failure_on_a_recheck_keeps_it_pending(brokers, tmp_path):
+    msgs = {1: reply_mail("Hello there.")}
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    await run_inbox("h", box_of(msgs), agent(brokers), evidence, state)
+    assert 1 in state.pending
+    led = BrokenLedger(LedgerError("x"))
+    run = await run_inbox("h", box_of(msgs), agent(brokers), evidence, state, led)
+    assert run.ledger_failed and 1 in InboxState(tmp_path, "h").load().pending
+
+
+# --- only clear wording closes or answers: every row through run_inbox and a real Ledger ---
+
+R = ReplyKind
+D = ReplyDetail
+OPEN_ST, CONF, NOREC = ThreadState.SENT, ThreadState.CONFIRMED, ThreadState.NO_RECORD
+# (body, kind, detail, thread state after the mail)
+REPLIES = [
+    ("We were unable to identify you.", R.UNKNOWN, None, OPEN_ST),
+    (
+        "Hello,\n\nWe were unable to identify you.\n\nRegards,\nAcme Privacy",
+        R.UNKNOWN,
+        None,
+        OPEN_ST,
+    ),
+    ("We could not identify your record.", R.UNKNOWN, None, OPEN_ST),
+    # the reviewed replies that wrongly closed a request
+    (
+        "We were unable to locate your record; please reply with your full name, age and address.",
+        R.UNKNOWN,
+        None,
+        OPEN_ST,
+    ),
+    ("We could not find your listing. Can you send the URL?", R.UNKNOWN, None, OPEN_ST),
+    ("We were unable to find you. Which city and state?", R.UNKNOWN, None, OPEN_ST),
+    (
+        "No record of your request in our portal; submit your request through our web form.",
+        R.NEEDS_INFO,
+        D.FORM,
+        OPEN_ST,
+    ),
+    ("We could not find a request from you; use our online form.", R.NEEDS_INFO, D.FORM, OPEN_ST),
+    ("We could not find a legal basis, we decline your request.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("We will not remove it. No record of an exemption.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("We were unable to find any law that requires deletion.", R.UNKNOWN, None, OPEN_ST),
+    (
+        "No record that you are a resident of a state with a law; we will keep the listing.",
+        R.UNKNOWN,
+        None,
+        OPEN_ST,
+    ),
+    ("No matching exemption; request denied.", R.REJECTED, D.REFUSED, OPEN_ST),
+    (
+        "Your request is in progress. If we could not find a match we will tell you.",
+        R.UNKNOWN,
+        None,
+        OPEN_ST,
+    ),
+    ("Ticket received. If unable to locate you, we may ask for details.", R.UNKNOWN, None, OPEN_ST),
+    ("Click to confirm. If we could not find you, nothing happens.", R.UNKNOWN, None, OPEN_ST),
+    (
+        "We are a service provider and hold no records directly; contact the controller.",
+        R.UNKNOWN,
+        None,
+        OPEN_ST,
+    ),
+    ("Bounce: 550 unable to find recipient.", R.UNKNOWN, None, OPEN_ST),
+    ("Received. Once your listing has been removed we will email you.", R.UNKNOWN, None, OPEN_ST),
+    ("You will get a notice when your data has been deleted.", R.UNKNOWN, None, OPEN_ST),
+    (
+        "Your email has been removed from our newsletter; we are still reviewing the deletion.",
+        R.UNKNOWN,
+        None,
+        OPEN_ST,
+    ),
+    (
+        "There is no need to send a photo ID; your listing has been removed.",
+        R.CONFIRMED,
+        None,
+        CONF,
+    ),
+    ("We cannot remove it; we never ask for your date of birth.", R.REJECTED, D.REFUSED, OPEN_ST),
+    # further broker wording, right and wrong
+    ("We could not find a record for you.", R.REJECTED, D.NO_RECORD, NOREC),
+    ("There is no record of you in our database.", R.REJECTED, D.NO_RECORD, NOREC),
+    (
+        "We received your note but are unable to locate any record matching it.",
+        R.REJECTED,
+        D.NO_RECORD,
+        NOREC,
+    ),
+    (
+        "Thank you. We could not find you. If you have questions, write to us.",
+        R.REJECTED,
+        D.NO_RECORD,
+        NOREC,
+    ),
+    ("Your listing has been removed.", R.CONFIRMED, None, CONF),
+    ("Good news: your data has been deleted from our systems.", R.CONFIRMED, None, CONF),
+    ("Your opt-out is complete.", R.CONFIRMED, None, CONF),
+    (
+        "If you see your listing again, tell us; it has been removed for now.",
+        R.UNKNOWN,  # "it" names nothing: no allowed subject
+        None,
+        OPEN_ST,
+    ),
+    ("After review, your listing has been removed.", R.UNKNOWN, None, OPEN_ST),
+    ("Please send a copy of your ID.", R.NEEDS_INFO, D.ID, OPEN_ST),
+    ("Send a driver's license, or fill in our online form.", R.NEEDS_INFO, D.ID, OPEN_ST),
+    ("To proceed we need proof of identity.", R.NEEDS_INFO, D.ID, OPEN_ST),
+    ("Please use our online form to opt out.", R.NEEDS_INFO, D.FORM, OPEN_ST),
+    ("We need your date of birth.", R.NEEDS_INFO, D.DETAILS, OPEN_ST),
+    ("If we need your date of birth we will write again.", R.UNKNOWN, None, OPEN_ST),
+    ("We do not ask for a photo ID.", R.UNKNOWN, None, OPEN_ST),
+    ("We are unable to remove this listing.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("You are not eligible for removal.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("We decline your request.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("If you are not eligible we will decline.", R.UNKNOWN, None, OPEN_ST),
+    ("Thanks for writing. We will be in touch.", R.UNKNOWN, None, OPEN_ST),
+    ("Your listing has been removed. We are still reviewing the rest.", R.UNKNOWN, None, OPEN_ST),
+    ("Your email has been removed from our newsletter.", R.UNKNOWN, None, OPEN_ST),
+    ("We will not remove it; use our online form.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("We have received your request.", R.AUTO_REPLY, None, OPEN_ST),
+    ("We could not find you. Do you have another address?", R.UNKNOWN, None, OPEN_ST),
+]
+# The second review's replies: a kind of None means "any kind without an effect".
+REPLIES += [
+    (body, None, None, OPEN_ST)
+    for body in (
+        "Once your listing on Peoplefinder.com has been removed, you will receive an email.",
+        "You will receive an email confirming that your data has been deleted.",
+        "Please allow 45 days for confirmation that your information has been removed.",
+        "A notice stating that your opt-out has been processed will be sent.",
+        "None of your records have been removed.",
+        "No data has been removed because the request was not signed.",
+        "We cannot confirm that your data has been deleted.",
+        "Your request has been removed from the queue.",
+        "Your support ticket has been deleted.",
+        "Your comment has been removed.",
+        "One of your three listings has been removed. The others stay published.",
+        "A similar listing has been removed by another user.",
+        "If your record at example.com could not be matched or we could not find you there, "
+        "we will write again.",
+        "We could not find the email address you wrote to.",
+        "We could not find an attachment.",
+        "We could not find your signed authorization.",
+        "We were unable to locate the page you linked to.",
+        "There is no record in our system of your identity being verified.",
+        "We have no record of receiving your opt-out.",
+        "There is more than one person with this name and we were unable to find which one is you.",
+        "We could not find you. Reply with your age and street.",
+        "We were unable to locate you. Send us the page address.",
+        "We could not find you. To search again we would need your middle name.",
+        "---------- Forwarded message ---------\nFrom: Support\nSubject: Search\n\n"
+        "We could not find you yet but are searching.",
+        "Your name, address and your phone number have been removed.",
+        "All records, including your date of birth, have been deleted.",
+        "Listing removed. We may need to verify your identity for future requests.",
+        "We may ask for additional information later.",
+        "We may require proof of identity for some requests.",
+        "Your photo ID was received, thank you.",
+        "We will not remove your record until the 30 day period ends.",
+        "You asked whether you are not eligible. You are eligible.",
+        "There are partner sites we cannot remove ourselves, but ours is being deleted.",
+        "We were unable to locate your record. Could you click the link to confirm your request",
+    )
+]
+REPLIES += [
+    (
+        "Your data has been deleted. No additional information is required.",
+        R.CONFIRMED,
+        None,
+        CONF,
+    ),
+    (
+        "Your listing has been removed.\n\n----- Ticket history -----\n"
+        "Support, 3 March 2026:\nPlease send a copy of your ID.",
+        R.CONFIRMED,
+        None,
+        CONF,
+    ),
+    (
+        "After a thorough search, we were unable to find any records for you.",
+        R.REJECTED,
+        D.NO_RECORD,
+        NOREC,
+    ),
+    (
+        "We cannot process your request without a copy of your ID.",
+        R.NEEDS_INFO,
+        D.ID,
+        OPEN_ST,
+    ),
+    ("If you would like to opt out, please use our online form.", R.NEEDS_INFO, D.FORM, OPEN_ST),
+    ("We have removed your listing.", R.CONFIRMED, None, CONF),
+    ("We have deleted your information.", R.CONFIRMED, None, CONF),
+    ("Your information was removed on March 3, 2026.", R.CONFIRMED, None, CONF),
+    ("Your request has been denied.", R.REJECTED, D.REFUSED, OPEN_ST),
+    ("Please fill out our opt-out form.", R.NEEDS_INFO, D.FORM, OPEN_ST),
+]
+
+# Made up before the patterns were written. Clear replies, as privacy teams write them.
+CLEAR = {
+    (R.CONFIRMED, None, CONF): (
+        "Hi Avery,\n\nThank you for contacting us. Your information has been permanently deleted "
+        "from our\ndatabase.\n\nKind regards,\nPrivacy Team",
+        "Dear Avery Example,\nWe are writing to confirm that your profile has been removed from "
+        "our website.\nSincerely,\nRecords Example",
+        "As requested, we have deleted your personal information from our systems.",
+        "Your opt-out request has been processed. No further action is needed on your part.",
+        "Hello, your record was successfully removed. Please note that search engines may still "
+        "show a cached copy for a few weeks.",
+        "Your deletion request has been completed. If you have any other questions, please reply "
+        "to this email.",
+        "We've removed your listing from our site per your request.",
+        "Your listing has now been removed from our public search results and will no longer "
+        "appear on our site.",
+        "This email is to confirm that all of your personal data has been erased as of "
+        "12 March 2026.",
+        "Your removal is complete! Have questions? Visit https://help.example.test/faq for help.",
+        "Your profile has been suppressed and no further action is required.",
+        "You have been removed from our database.",
+    ),
+    (R.REJECTED, D.NO_RECORD, NOREC): (
+        "We searched our database and found no records matching your information.",
+        "Unfortunately, we could not locate any information about you in our systems.",
+        "We do not have any records for you.",
+        "No records were found matching the information you provided.",
+        "Hello,\n\nWe have no information about you in our database, so no further action is "
+        "needed.\n\nThanks,\nSupport",
+        "We were unable to find a listing for you on our site at this time.",
+        "Thank you for your request. We couldn't find your profile in our database.",
+        "Please be advised that we do not hold any personal data about you.",
+    ),
+    (R.NEEDS_INFO, D.ID, OPEN_ST): (
+        "To verify your identity, please provide a copy of your driver's license.",
+        "In order to process your request, we require a valid government-issued photo ID.",
+        "Could you please send us a copy of your photo ID?",
+        "Please reply to this email with a clear copy of your government ID so that we can "
+        "verify your identity.",
+        "A copy of your ID is required to process your request.",
+    ),
+    (R.NEEDS_INFO, D.FORM, OPEN_ST): (
+        "Please submit your opt-out request through our online form at "
+        "https://peoplefinder.example.test/optout.",
+        "To opt out, please complete the opt-out form on our website.",
+        "We do not accept requests by email. Please use our web form.",
+        "All removal requests must be submitted through our online form.",
+        "You can submit your request using our privacy request form.",
+    ),
+    (R.NEEDS_INFO, D.DETAILS, OPEN_ST): (
+        "Please provide your date of birth so we can locate your record.",
+        "We need additional information to process your request.",
+        "Please reply with your full name, phone number and date of birth.",
+    ),
+    (R.REJECTED, D.REFUSED, OPEN_ST): (
+        "Unfortunately, we are unable to honor your request.",
+        "We regret to inform you that your request has been declined.",
+        "We will not delete your information because it is public record.",
+        "Your request does not qualify for removal.",
+    ),
+}
+# Misleading ones: none may close the request or draw an answer.
+MISLEADING = (
+    "Your listing has been removed from our newsletter.",
+    "Your listing has been removed. It will be back online within 30 days.",
+    "Your listing has been marked for removal.",
+    "Your listing has not been removed.",
+    "Has your listing been removed?",
+    "Your listing has been removed? Let us check.",
+    "Your listing will be removed. Your data has been deleted from our test server.",
+    "We will email you when:\n\nyour listing has been removed.",
+    "Once the review ends...\nyour listing has been removed.",
+    "When processed by Example Inc. your listing has been removed.",
+    "If nothing is found; your listing has been removed.",
+    "Your listing has been removed, but your profile is still online.",
+    "Your listing has been removed. We still need a copy of your ID for the rest.",
+    "Your listing has been removed. Please send a copy of your ID.",
+    "Your listing has been removed. We cannot remove your profile.",
+    "Your data has been deleted from your cart.",
+    "Your duplicate listing has been removed.",
+    "Some of your information has been removed.",
+    "We have removed your message from the thread.",
+    "We have removed your listing from the review list.",
+    "We have not removed your listing.",
+    "Your removal is complete when you click the link.",
+    "Your opt-out is complete in 10 days.",
+    'Our status page shows "Your listing has been removed." only at the end.',
+    "Your request has been processed and is now with our legal team.",
+    "> Please tell me that\nyour listing has been removed.",
+    "Thanks, we are on it.\n\nFrom: Support\nSent: Monday\nTo: Avery\n\n"
+    "Your listing has been removed.",
+    "Thanks, we are on it.\n\nOn Monday, 2 March 2026, Privacy Desk\n<desk@example.test> wrote:\n"
+    "We could not find you.",
+    "We could not find you. We are searching our other databases and will be in touch.",
+    "We could not find you, but your wife is listed.",
+    "We could not find your payment.",
+    "We could not find you in our list of verified requesters.",
+    "We have no records showing that you opted out.",
+    "No records were found to be inaccurate.",
+    "We could not find your profile because the link was broken.",
+    "We could not find any records. Your request is under review by a second team.",
+    "We could not find a record for you. What name is on the listing?",
+    "We do not have any records for you from before 2020.",
+    "Please do not send a copy of your ID.",
+    "Please send a copy of your ID only if we ask for it.",
+    "Please never email a copy of your ID.",
+    "Other sites may ask you to send a copy of your ID.",
+    "Please keep a copy of your ID.",
+    "A copy of your ID is not required to process your request.",
+    "Please use our online form to restore your listing.",
+    "Please use our online form to rate our service.",
+    "You no longer need to use our online form.",
+    "We need your date of birth to be removed from the form.",
+    "We will not remove your listing without telling you.",
+    "We cannot remove it any faster.",
+    "Your request has been denied access to the old portal.",
+    "We are unable to remove this listing from Google.",
+)
+# Written after the first run, to test the patterns once more.
+MISLEADING += (
+    "Hello we doubt your listing has been removed.",
+    "Dear once processed, your listing has been removed.",
+    "Your listing has been removed. Your profile was not.",
+    "Your listing has been removed. This is a test message.",
+    "Your listing has been removed. Two more are live.",
+    "Your listing has been removed. Not really.",
+    "Your listing has been removed. Payment of $20 is due.",
+    "Your data has been deleted from our records on 12 March 2026 and restored on 13 March 2026.",
+    "We could not find you. Spelling matters, so double check it.",
+    "We could not find you. Try again with a middle initial.",
+    "We could not find you. Are you sure?",
+    "We could not find your data. Your request is open.",
+    "We found no records for you. We found two for your husband.",
+    "Your opt-out request has been processed and denied.",
+    "Below is an old message.\n\nYour listing has been removed.",
+    "Ticket 12 - comment by Sam, 1 March:\n\nWe could not find you.",
+    "We cannot remove your listing. It is gone already.",
+    "We need your date of birth. Never mind, we found it.",
+    "Please send a copy of your ID to the court.",
+    "Your request was rejected by our mail server.",
+    "Ours has been deleted. Please send a copy of your ID.",
+    "We cannot remove it. Ours is under review.",
+    "> Your listing has been removed.\n\nKind regards",
+)
+CLEAR[R.CONFIRMED, None, CONF] += (
+    "We have processed your opt-out request and your listing has been removed.",
+    "Hi there,\n\nI can confirm that your listing has been removed.\n\nBest,\nSam",
+    "Request ID: 48213\n\nYour opt-out request has been completed.\n\nRegards,\nSupport",
+)
+CLEAR[R.REJECTED, D.NO_RECORD, NOREC] += (
+    "Our search did not return any results for you.",
+    "Your name does not appear in our database.",
+)
+REPLIES += [(body, *want) for want, bodies in CLEAR.items() for body in bodies]
+REPLIES += [(body, None, None, OPEN_ST) for body in MISLEADING]
+
+
+@pytest.mark.parametrize(("body", "kind", "detail", "state"), REPLIES)
+async def test_only_clear_wording_closes_or_answers(brokers, tmp_path, body, kind, detail, state):
+    led = sent_ledger(tmp_path)
+    run = await run_with(brokers, tmp_path, led, {1: reply_mail(body)})
+    (r,) = run.results
+    assert r.detail is detail
+    assert r.kind is kind or (kind is None and r.kind is not R.CONFIRMED)
+    assert thread_of(led).state is state
+    assert thread_of(led).pending_answer is (None if detail is D.NO_RECORD else detail)
+
+
+# Each body has no effect because of the one blocker named (no end mark, so the "any other
+# finished sentence" rule does not catch it first; the question does have one).
+@pytest.mark.parametrize(
+    "other",
+    ["Please write back", "Sorry, declined", "Still under review", "Two profiles online", "OK?"],
+)
+@pytest.mark.parametrize("clear", ["Your listing has been removed.", "We could not find you."])
+def test_each_blocker_alone_holds_a_close(clear, other):
+    assert detail_of("Re: x", clear) is D.NO_RECORD or classify_rules("Re: x", clear) is R.CONFIRMED
+    for text in (f"{clear}\n\n{other}", f"{other}\n\n{clear}"):
+        assert classify_rules("Re: x", text) is not R.CONFIRMED
+        assert detail_of("Re: x", text) is None
+
+
+def test_a_refusal_or_an_ask_beside_a_completion_does_neither():
+    for other in ("We decline your request.", "Please send a copy of your ID."):
+        text = f"Your listing has been removed. {other}"
+        assert classify_rules("Re: x", other) in (R.REJECTED, R.NEEDS_INFO)
+        assert classify_rules("Re: x", text) is R.UNKNOWN
+
+
+def test_the_subject_alone_has_no_effect():
+    assert classify_rules("Your listing has been removed.", "See our website.") is R.UNKNOWN
+
+
+def test_a_mail_cut_at_the_cap_has_no_effect():
+    text = "Your listing has been removed.\n\n"
+    assert classify_rules("Re: x", text + "x" * (TEXT_CAP - len(text))) is R.CONFIRMED
+    assert classify_rules("Re: x", text + "x" * (TEXT_CAP - len(text) + 1)) is R.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("html", "kind"),
+    [
+        (
+            "<h1>Request update</h1><p>Dear Avery,</p><p>Your listing has been\n removed from "
+            "<b>our</b> site.</p><p>Thanks,<br>Sam</p>",
+            R.CONFIRMED,
+        ),
+        (
+            "<div>We are on it.</div><div>On Mon, 2 Mar 2026 Sam wrote:<br></div>"
+            "<div>Your listing has been removed.</div>",
+            R.UNKNOWN,
+        ),
+        ("<p>On it</p><blockquote>Your listing has been removed.</blockquote>", R.UNKNOWN),
+    ],
+)
+def test_html_paragraphs_and_history(html, kind):
+    assert classify_rules("Re: x", visible_text(msg_of(mime(None, html)))) is kind
+
+
+# Which replies, with "Click the link to confirm your request: <link>" below them, had the
+# link opened at commit a8d8fdf: the first 8 hex digits of each body's sha256, made by running
+# that commit's code. No other reply may open one; a new row that did not open one then stays
+# out of this list.
+_OPENED = """
+    0140eb4e 09624f8b 0d366bf5 1e85270c 1fc26377 28fae0ec 38d9cc43 3a241847 3aacf6f5
+    46523948 4a2e2633 4ac79fdb 59f56ccb 5f6eea37 5ff8be9e 6fafa415 71253f70 78ba6a3a
+    7aa18e93 7b90b919 7d4f6a4e 82b39520 832e1aed 8ddad1a5 92b667bd 9bd993d1 aca9f4aa
+    b73e7c3e bbd84214 c8477a17 ce25c9a4 d6c5fbd6 dd01d394 e2055cc0 e632bc6f ec3e5e4f
+    f2ec722a f8d3bc87
+"""
+OPENED_AT_A8D8FDF = frozenset(_OPENED.split())
+
+
+@pytest.mark.parametrize("with_html", [False, True])
+async def test_no_reply_opens_a_link_that_stayed_shut_before(brokers, with_html):
+    opened = 0
+    for body in [row[0] for row in REPLIES]:
+        before = hashlib.sha256(body.encode()).hexdigest()[:8] in OPENED_AT_A8D8FDF
+        for tail in ("Confirm:", "Click the link to confirm your request:"):
+            html = f"<p>{body}</p><p>{tail} <a href='{LINK}'>Confirm</a></p>" if with_html else None
+            _, client = await open_with_refs(brokers, mime(f"{body}\n\n{tail} {LINK}", html))
+            assert not client.requested or (before and tail.startswith("Click")), body
+            opened += len(client.requested)
+    assert opened > 10  # the comparison is not empty
+
+
+async def test_an_ask_in_older_mail_keeps_the_link_shut(brokers):
+    body = f"{ASK}\nConfirm: {LINK}\n\n"
+    history = "From: Support\nSent: Monday\n\n"
+    r, client = await open_with_refs(brokers, mime(f"{body}{history}Thanks."))
+    assert len(client.requested) == 1
+    r, client = await open_with_refs(brokers, mime(f"{body}{history}Please send a photo ID."))
+    assert r.kind is R.NEEDS_CONFIRMATION and r.link_reason == "ambiguous mail"
+    assert client.requested == []
+
+
+async def test_an_opened_link_is_logged_even_when_the_ledger_then_raises(brokers, tmp_path):
+    body = f"Please click the link to confirm your request:\n{CONFIRM_LINK}\n"
+    raw = reply_mail(body)
+    evidence, state = EvidenceLog(tmp_path, "h"), InboxState(tmp_path, "h")
+    record_sent(evidence)
+    client = FakeClient()
+    opener = LinkOpener(sending_enabled=True, client=client)
+    ag = InboxAgent(brokers, opener, None, authserv_id=AUTHSERV)
+    run = await run_inbox("h", box_of({1: raw}), ag, evidence, state, BrokenLedger(LockHeld("x")))
+    assert run.ledger_failed and len(client.requested) == 1
+    (line,) = [x for x in evidence.read() if x["step"] == "inbox"]
+    assert line["link_status"] == "opened"
+    # read again next run: the marker stops a second opening
+    again = await run_inbox("h", box_of({1: raw}), ag, evidence, state, Ledger(tmp_path, "h"))
+    assert len(client.requested) == 1 and again.results[0].link_status is LinkStatus.FAILED
+
+
+@pytest.mark.parametrize("filler", [" ", "\t"])
+def test_a_long_run_of_blanks_does_not_hang_the_rules(filler):
+    import time
+
+    body = "Your listing has been removed.\n" + filler * 40_000 + "x"
+    start = time.monotonic()
+    classify_rules("Re: x", body)
+    detail_of("Re: x", body)
+    assert time.monotonic() - start < 2

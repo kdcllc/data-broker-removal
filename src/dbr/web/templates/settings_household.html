@@ -20,7 +20,9 @@
     <input name="residence_state" value="{{ form.residence_state }}" required maxlength="2" autocomplete="off">
   </label>
   <p class="small">It decides which privacy law a request may cite. A state with no such
-  law (North Carolina among them) gets a polite voluntary request.</p>
+  law (North Carolina among them) gets a polite voluntary request. Where a state's act
+  applies to the person, every letter, follow-ups included, names that act; a letter never
+  cites a law the person lacks.</p>
   <label>Reply address <span class="small">(the alias mailbox brokers reply to; one plain address)</span>
     <input name="contact_email" type="email" value="{{ form.contact_email }}" maxlength="254" autocomplete="off">
   </label>

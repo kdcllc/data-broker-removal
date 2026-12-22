@@ -14,7 +14,7 @@ import traceback
 import pytest
 
 from dbr.config import Settings, mail_folder
-from dbr.mail import MailError
+from dbr.mail import MailboxUnavailable, NotSent
 from dbr.mail.check import check_mailbox
 from dbr.mail.imap import ImapReader, mailbox_argument
 from dbr.mail.oauth import (
@@ -524,6 +524,7 @@ def test_a_password_mailbox_writes_its_folder_only_when_it_is_not_inbox():
 class FakeSMTP:
     instances: list[FakeSMTP] = []
     refuse = False
+    refuse_rcpt = False
 
     def __init__(self, host, port, timeout=None, context=None):
         self.host, self.port = host, port
@@ -565,6 +566,10 @@ class FakeSMTP:
 
     def send_message(self, msg):
         self.calls.append("send")
+        if FakeSMTP.refuse_rcpt:
+            raise smtplib.SMTPRecipientsRefused(
+                {str(msg["To"]): (550, b"5.1.1 mailbox unavailable")}
+            )
         self.sent = msg
 
 
@@ -605,6 +610,7 @@ class FakeIMAP:
 def servers(monkeypatch):
     FakeSMTP.instances, FakeIMAP.instances = [], []
     FakeSMTP.refuse = False
+    FakeSMTP.refuse_rcpt = False
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
     monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSMTP)
     monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeIMAP)
@@ -640,20 +646,35 @@ async def test_outlook_mail_goes_out_as_the_alias_with_the_sign_in_as_xoauth2_us
     assert microsoft.calls == [(REFRESH, SCOPES)]
 
 
-async def test_a_refused_xoauth2_login_is_a_mail_error_with_the_class_only(servers, microsoft):
+async def test_a_refused_xoauth2_login_is_mailbox_unavailable_with_the_class_only(
+    servers, microsoft
+):
     FakeSMTP.refuse = True
     transport = smtp_from_settings(_loaded("smtp"), Household.model_validate(_household_dict()))
-    with pytest.raises(MailError) as exc:
+    with pytest.raises(MailboxUnavailable) as exc:
         await transport.send(to="privacy@broker.test", subject="s", body="b", reply_to=None)
-    assert str(exc.value) == "smtp send failed (SMTPAuthenticationError)"
+    assert str(exc.value) == "smtp mailbox unavailable (SMTPAuthenticationError)"
     assert "send" not in FakeSMTP.instances[0].calls
+
+
+async def test_an_outlook_send_refused_at_rcpt_is_not_sent(servers, microsoft):
+    FakeSMTP.refuse_rcpt = True
+    transport = smtp_from_settings(_loaded("smtp"), Household.model_validate(_household_dict()))
+    with pytest.raises(NotSent) as exc:
+        await transport.send(to="privacy@broker.test", subject="s", body="b", reply_to=None)
+    assert not isinstance(exc.value, MailboxUnavailable)  # the login went through
+    assert str(exc.value) == "smtp server refused the message (SMTPRecipientsRefused)"
+    smtp = FakeSMTP.instances[0]
+    assert smtp.calls == ["ehlo", "starttls", "ehlo", "auth", "send", "quit"]
+    assert smtp.auth_user == f"user={SIGN_IN}"
 
 
 async def test_a_refused_token_sends_nothing(servers, monkeypatch):
     app = FakeApp({"error": "invalid_grant", "error_description": f"bad {REFRESH}"})
     monkeypatch.setattr("dbr.mail.oauth.public_app", lambda cid: app)
     transport = smtp_from_settings(_loaded("smtp"), Household.model_validate(_household_dict()))
-    with pytest.raises(MailError) as exc:
+    # The refresh fails before any server is asked: nothing sent, not uncertain.
+    with pytest.raises(MailboxUnavailable) as exc:
         await transport.send(to="privacy@broker.test", subject="s", body="b", reply_to=None)
     assert "invalid_grant" in str(exc.value) and REFRESH not in str(exc.value)
     assert FakeSMTP.instances == [] or "send" not in FakeSMTP.instances[0].calls

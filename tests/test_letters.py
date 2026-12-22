@@ -255,3 +255,267 @@ def test_the_owner_is_the_first_self_member(household):
     assert not signed_by_owner(household, household.member("parent-2"))
     minor = household.member("child-1").model_copy(update={"consent": Consent.GUARDIAN})
     assert signed_by_owner(household, minor)
+
+
+# --- direct letters, follow-ups, openers (broker outreach) ------------------------------
+
+import re  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+
+from dbr.agents.inbox import classify_rules  # noqa: E402
+from dbr.legal import STATE_LAWS  # noqa: E402
+from dbr.letters import (  # noqa: E402
+    FOLLOWUP_KINDS,
+    ThreadFacts,
+    compose_direct,
+    compose_followup,
+    followup_law,
+)
+from dbr.models import LetterKind, ReplyKind, direct_key  # noqa: E402
+
+FIRST = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
+NOW = datetime(2026, 12, 16, 17, 0, tzinfo=UTC)
+SIGNED = {LetterKind.LISTING: None, LetterKind.DIRECT: None}
+
+
+def _in(household, state, person_id="parent-1", consent=None):
+    """The household living in ``state`` (person recorded there too)."""
+    p = household.member(person_id)
+    update = {"addresses": [Address(city="Somewhere", state=state)]}
+    if consent:
+        update["consent"] = consent
+    return household.model_copy(
+        update={"residence_state": state, "members": [p.model_copy(update=update)]}
+    )
+
+
+def _facts(person_id="parent-1", law_state=None, url=None):
+    return ThreadFacts(person_id, "abcdef0123456789", FIRST, law_state, url)
+
+
+def _spokeo(brokers):
+    return next(b for b in brokers if b.id == "spokeo")
+
+
+def _all_letters(household, brokers, person_id, law_state=None, url=None):
+    spokeo = _spokeo(brokers)
+    out = {
+        LetterKind.LISTING: RequestAgent().compose(
+            household, spokeo, match_for(household, person_id, "spokeo")
+        )
+    }
+    person = household.member(person_id)
+    if person.consent is not Consent.GUARDIAN:
+        out[LetterKind.DIRECT] = compose_direct(household, spokeo, person_id)
+    for kind in FOLLOWUP_KINDS:
+        if (
+            kind is LetterKind.FINAL_NOTICE
+            and followup_law(household, person, _facts(person_id, law_state)) is None
+        ):
+            continue
+        out[kind] = compose_followup(
+            kind, household, spokeo, _facts(person_id, law_state, url), NOW
+        )
+    return out
+
+
+_BANNED = re.compile(r"\b(law|laws|act|right|rights|attorney|agency|regulator)\b", re.I)
+
+
+def _minor(household):
+    minor = household.member("child-1").model_copy(update={"consent": Consent.GUARDIAN})
+    return household.model_copy(update={"members": [household.member("parent-1"), minor]})
+
+
+@pytest.mark.parametrize("who", ["parent-1", "child-1"])
+def test_no_law_wording_in_any_letter_for_nc_adult_or_minor(household, brokers, who):
+    h = _minor(household)
+    names = [n for law in STATE_LAWS.values() for n in (law.name, law.regulator)]
+    for kind, action in _all_letters(h, brokers, who, None, "https://example.test/x/1").items():
+        assert not _BANNED.search(action.body), kind
+        assert not any(n.lower() in action.body.lower() for n in names), kind
+        assert action.law_state is None and action.legal_basis is LegalBasis.VOLUNTARY
+
+
+def test_a_thread_begun_under_va_law_is_voluntary_after_a_move_to_nc(household, brokers):
+    # The household is in NC now; the thread's first letter cited VA.
+    for kind, action in _all_letters(household, brokers, "parent-1", "VA").items():
+        assert not _BANNED.search(action.body), kind
+        assert action.law_state is None
+    with pytest.raises(ValueError):
+        compose_followup(
+            LetterKind.FINAL_NOTICE, household, _spokeo(brokers), _facts(law_state="VA"), NOW
+        )
+
+
+@pytest.mark.parametrize("state", sorted(STATE_LAWS))
+def test_each_states_first_letter_names_its_act_and_the_final_notice_its_regulator(
+    household, brokers, state
+):
+    law = STATE_LAWS[state]
+    h = _in(household, state)
+    spokeo = _spokeo(brokers)
+    first = RequestAgent().compose(h, spokeo, match_for(h, "parent-1", "spokeo"))
+    direct = compose_direct(h, spokeo, "parent-1")
+    for a in (first, direct):
+        assert law.name in a.body and a.law_state == state
+    notice = compose_followup(LetterKind.FINAL_NOTICE, h, spokeo, _facts(law_state=state), NOW)
+    assert law.name in notice.body and law.regulator in notice.body
+    assert "14 days" in notice.body and "may file a complaint" in notice.body
+    assert "30 December 2026" in notice.body
+    if state != "CA":
+        assert "resident of" in first.body
+
+
+@pytest.mark.parametrize("state", ["NC", "VA", "CA"])
+@pytest.mark.parametrize("url", [None, "https://example.test/x/1"])
+def test_no_letter_kind_trips_the_inbox_rules(household, brokers, state, url):
+    h = _in(household, state)
+    law_state = state if state in STATE_LAWS else None
+    letters = _all_letters(h, brokers, "parent-1", law_state, url)
+    letters |= {
+        f"minor-{k}": v for k, v in _all_letters(_minor(household), brokers, "child-1").items()
+    }
+    for kind, a in letters.items():
+        assert classify_rules(a.subject, a.body) is ReplyKind.UNKNOWN, kind
+
+
+def test_direct_letter_holds_only_name_and_places(household, brokers):
+    a = compose_direct(household, _spokeo(brokers), "parent-1")
+    p = household.member("parent-1")
+    assert a.letter is LetterKind.DIRECT and a.listing_url is None
+    assert a.listing_key == direct_key(household.id, "parent-1", "spokeo")
+    assert "any record you hold that matches" in a.body
+    assert "do not sell or share" in a.body
+    assert "same name" in a.body and "nothing you hold matches" in a.body
+    assert "- Places: Riverton, VA, Springfield, NC" in a.body.replace("; ", ", ")
+    for secret in [*p.phones, *p.emails, *p.relatives, str(p.birth_year), "Avery Q"]:
+        assert secret not in a.body
+    assert not re.search(r"\d{5}|\bstreet\b|\bst\.", a.body, re.I)
+
+
+def test_direct_letter_refuses_guardian_and_no_consent(household, brokers):
+    h = _minor(household)
+    with pytest.raises(ValueError):
+        compose_direct(h, _spokeo(brokers), "child-1")
+    with pytest.raises(ValueError):
+        compose_direct(household, _spokeo(brokers), "child-1")  # consent none
+
+
+def test_the_owners_words_go_in_the_owners_direct_letter_only(household, brokers):
+    w = LetterWording(INTRO, CLOSING)
+    own = compose_direct(household, _spokeo(brokers), "parent-1", w)
+    other = compose_direct(household, _spokeo(brokers), "parent-2", w)
+    assert INTRO in own.body and CLOSING in own.body
+    assert INTRO not in other.body and other.body.endswith("Jordan Example")
+
+
+def test_followup_subject_and_references(household, brokers):
+    spokeo = _spokeo(brokers)
+    first = _letter(household, "parent-1", brokers, None)
+    f = _facts()
+    rem = compose_followup(LetterKind.REMINDER, household, spokeo, f, NOW)
+    assert rem.subject == "Re: Personal information deletion request (Spokeo) [ref abcdef0123]"
+    assert first.subject.endswith("]") and rem.letter is LetterKind.REMINDER
+    assert "2 December 2026" in rem.body and "ref abcdef0123" in rem.body
+    assert "no confirmation" not in rem.body and "have not received a confirmation" in rem.body
+    assert "- Page" not in rem.body
+    with_url = compose_followup(
+        LetterKind.REMINDER, household, spokeo, _facts(url="https://example.test/x/1"), NOW
+    )
+    assert "- Page: https://example.test/x/1" in with_url.body
+    assert rem.to == "privacy@spokeo.example.test"
+
+
+def test_followup_texts_by_kind(household, brokers):
+    spokeo = _spokeo(brokers)
+
+    def body(kind):
+        return compose_followup(kind, household, spokeo, _facts(), NOW).body
+
+    assert "decline to send identity documents" in body(LetterKind.ANSWER_ID)
+    assert "by email" in body(LetterKind.ANSWER_FORM)
+    assert "nothing further to add" in body(LetterKind.ANSWER_DETAILS)
+    refused = body(LetterKind.ANSWER_REFUSED)
+    assert "stop publishing and selling" in refused and "state the reason" in refused
+    assert "on your site" in body(LetterKind.RELISTED)
+
+
+def test_a_cited_reminder_gives_the_response_days_and_a_voluntary_one_none(household, brokers):
+    h = _in(household, "VA")
+    cited = compose_followup(LetterKind.REMINDER, h, _spokeo(brokers), _facts(law_state="VA"), NOW)
+    assert "45 days" in cited.body and cited.law_state == "VA"
+    plain = compose_followup(LetterKind.REMINDER, h, _spokeo(brokers), _facts(), NOW)
+    assert "days" not in plain.body and plain.law_state is None
+
+
+def test_final_notice_needs_a_law(household, brokers):
+    with pytest.raises(ValueError):
+        compose_followup(LetterKind.FINAL_NOTICE, household, _spokeo(brokers), _facts(), NOW)
+    with pytest.raises(ValueError):
+        compose_followup(
+            LetterKind.FINAL_NOTICE, _minor(household), _spokeo(brokers), _facts("child-1"), NOW
+        )
+
+
+def test_followups_refuse_first_letter_kinds_and_no_consent(household, brokers):
+    with pytest.raises(ValueError):
+        compose_followup(LetterKind.LISTING, household, _spokeo(brokers), _facts(), NOW)
+    with pytest.raises(ValueError):
+        compose_followup(LetterKind.REMINDER, household, _spokeo(brokers), _facts("child-1"), NOW)
+
+
+def test_a_guardian_followup_is_written_by_the_guardian_and_cites_no_law(household, brokers):
+    h = _minor(household)
+    a = compose_followup(LetterKind.RELISTED, h, _spokeo(brokers), _facts("child-1", "NC"), NOW)
+    assert "parent or guardian of Riley Example" in a.body and a.body.endswith("Avery Example")
+    assert a.law_state is None
+    assert "Riley" not in a.subject
+
+
+def test_followups_add_no_detail_and_take_no_owner_words(household, brokers):
+    p = household.member("parent-1")
+    for kind, a in _all_letters(_in(household, "VA"), brokers, "parent-1", "VA").items():
+        if kind in (LetterKind.LISTING, LetterKind.DIRECT):
+            continue
+        for secret in [
+            *p.phones,
+            *p.emails,
+            *p.relatives,
+            str(p.birth_year),
+            "Somewhere",
+            "Hello,\n\nI hope",
+        ]:
+            assert secret not in a.body, kind
+
+
+def test_dates_are_written_in_utc(household, brokers):
+    late = datetime(2026, 12, 31, 23, 30, tzinfo=UTC)
+    a = compose_followup(
+        LetterKind.REMINDER,
+        household,
+        _spokeo(brokers),
+        ThreadFacts("parent-1", "k" * 16, late),
+        NOW,
+    )
+    assert "On 31 December 2026" in a.body
+
+
+def test_a_voluntary_direct_letter_names_no_listing(household, brokers):
+    a = compose_direct(household, _spokeo(brokers), "parent-1")
+    assert "listing" not in a.body.lower()
+    assert "delete any personal information you hold about me" in a.body
+
+
+def test_relisted_wording_and_a_followup_without_a_channel(household, brokers):
+    spokeo = _spokeo(brokers)
+    body = compose_followup(LetterKind.RELISTED, household, spokeo, _facts(), NOW).body
+    assert "appears on your site" in body and "again" not in body
+    assert "Please remove it and stop selling or sharing it." in body
+    assert (
+        "by email."
+        not in compose_followup(LetterKind.ANSWER_ID, household, spokeo, _facts(), NOW).body
+    )
+    bare = spokeo.model_copy(update={"privacy_email": None, "opt_out_url": None})
+    a = compose_followup(LetterKind.REMINDER, household, bare, _facts(), NOW)
+    assert a.status.value == "skipped" and a.body == "" and a.to is None

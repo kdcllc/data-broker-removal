@@ -4,6 +4,7 @@
     dbr run --household ~/.local/share/dbr/household.yaml --fixtures tests/fixtures/search
     dbr run --household ... --searcher saved --pages DIR    # saved results pages
     dbr run --household ... --searcher browser              # headless Chromium
+    dbr letters --household ...                             # one letters pass (due letters)
     dbr inbox --household ...                               # read broker replies (IMAP)
     dbr inbox --household ... --mailbox-dir DIR             # read saved .eml files
     dbr scheduled --household ...                           # the 15-minute check (main job)
@@ -31,6 +32,7 @@ from dbr.agents.scout import FixtureSearcher, ScoutAgent, SiteSearcher
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
+from dbr.followups import letters_pass
 from dbr.gate import LiveGate, SendGate, fingerprint_for, load_gate
 from dbr.household_settings import (
     REQUEST_TTL,
@@ -39,14 +41,25 @@ from dbr.household_settings import (
     SettingsError,
     Work,
     claim_work,
+    default_off_ids,
     load_settings,
     record_finish,
 )
+from dbr.ledger import Ledger, LedgerError, MessageStatus, Thread, ThreadState
 from dbr.locks import LockHeld, exclusive
 from dbr.mail import MailError
 from dbr.mail.smtp import from_settings as smtp_from_settings
 from dbr.mail.vault import MailVaultError, Side, load_mail_settings, store_for
-from dbr.models import Broker, CycleRequest, Household, ReplyKind, inbox_counts
+from dbr.models import (
+    ActionStatus,
+    Broker,
+    CycleRequest,
+    Household,
+    LetterKind,
+    LetterMode,
+    ReplyKind,
+    inbox_counts,
+)
 from dbr.outbox import Outbox
 from dbr.profiles import ProfileError, load_household
 from dbr.workflow import build_workflow, clear_checkpoints, run_cycle
@@ -92,6 +105,16 @@ def _parser() -> argparse.ArgumentParser:
         "--mailbox-dir",
         type=Path,
         help="read saved *.eml files from this directory instead of IMAP",
+    )
+    letters = sub.add_parser("letters", help="one letters pass: send the letters that are due")
+    letters.add_argument(
+        "--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)"
+    )
+    letters.add_argument(
+        "--catalog", type=Path, help="broker catalog YAML (default $DBR_CATALOG_FILE, else bundled)"
+    )
+    letters.add_argument(
+        "--data-dir", type=Path, help="evidence and request ledger (default $DBR_DATA_DIR)"
     )
     web = sub.add_parser(
         "web", help="the owner's web UI (needs the web extra: uv sync --extra web)"
@@ -173,6 +196,62 @@ def _live_gate(
     )
 
 
+def _off_ids(stored: HouseholdSettings | None, brokers: list[Broker]) -> set[str]:
+    """The brokers that are off: the owner's choices and the default-off ones."""
+    return stored.brokers_off(brokers) if stored else default_off_ids(brokers)
+
+
+def _mode(stored: HouseholdSettings | None) -> LetterMode:
+    return stored.letter_mode if stored else LetterMode.MATCHED
+
+
+def _ledger_error(exc: LedgerError, *, may_have_sent: bool = False) -> int:
+    """Exit 2. "Nothing was sent" only when no letter could have gone yet; a ledger that
+    fails once letters may be on their way is rebuilt from the evidence log."""
+    tail = (
+        "letters may have been sent; the ledger will be rebuilt from the evidence log"
+        if may_have_sent
+        else "nothing was sent"
+    )
+    print(f"dbr: request ledger: {exc}; {tail}", file=sys.stderr)
+    return 2
+
+
+# The words the Brokers page uses for where a request stands (dbr.web.status, STATUS_LABELS);
+# tests/test_cli.py keeps this copy equal to them.
+_CLOSED_WORDS = {
+    ThreadState.CONFIRMED: "confirmed",
+    ThreadState.NO_RECORD: "no record",
+    ThreadState.NO_ANSWER: "no answer",
+    ThreadState.REFUSED: "refused",
+    ThreadState.UNRESOLVED: "unresolved",
+}
+_OPEN_WORDS = {
+    ThreadState.QUEUED: "queued",
+    ThreadState.SENDING: "being sent",
+    ThreadState.UNCERTAIN: "not certain it was sent",
+    ThreadState.FAILED: "failed",
+}
+
+
+def _thread_word(t: Thread) -> str:
+    """One request's state in the Brokers page's words."""
+    if t.state in _CLOSED_WORDS:
+        return _CLOSED_WORDS[t.state]
+    if t.state is ThreadState.SENT:
+        for kind, word in (
+            (LetterKind.FINAL_NOTICE, "final notice sent"),
+            (LetterKind.REMINDER, "reminder sent"),
+        ):
+            if any(
+                m.kind is kind and m.epoch == t.epoch and m.status is MessageStatus.SENT
+                for m in t.messages
+            ):
+                return word
+        return "waiting for reply"
+    return _OPEN_WORDS[t.state]
+
+
 def _sending_line(gate: SendGate) -> str:
     return f"Sending: {gate.label}"
 
@@ -199,9 +278,26 @@ def _check(args: argparse.Namespace, settings: Settings) -> int:
     with_consent = sum(1 for m in household.members if m.may_act)
     print(f"household {household.id}: {len(household.members)} members, {with_consent} may act")
     gate, stored = _household_settings(settings, data_dir, household, brokers)
-    off = set(stored.disabled_brokers) if stored else set()
+    off = _off_ids(stored, brokers)
     turned_off = sum(1 for b in brokers if b.id in off)
-    print(f"catalog: {len(brokers)} brokers, {turned_off} turned off for this household")
+    print(
+        f"catalog: {len(brokers)} brokers, {len(brokers) - turned_off} on, "
+        f"{turned_off} off for this household"
+    )
+    print(f"letter mode: {_mode(stored)}")
+    try:
+        threads = Ledger(data_dir, household.id).threads()
+    except LedgerError as exc:
+        print(f"dbr: request ledger: {exc}", file=sys.stderr)
+        return 2
+    by_state: dict[str, int] = {}
+    for t in threads:
+        word = _thread_word(t)
+        by_state[word] = by_state.get(word, 0) + 1
+    print(
+        "open requests: "
+        + (" · ".join(f"{k} {v}" for k, v in sorted(by_state.items())) if by_state else "none")
+    )
     print("data directory: writable")
     print(_sending_line(gate))
     return 0
@@ -317,38 +413,121 @@ async def _run(args: argparse.Namespace, settings: Settings) -> int:
         print("dbr: sending is off: mail settings not read, no email transport", file=sys.stderr)
     evidence = EvidenceLog(data_dir, household.id)
     match_agent, extract_agent = _agents(settings)
+    ledger = Ledger(data_dir, household.id)
+    try:
+        ledger.threads()  # an unreadable ledger stops the run before anything is searched
+    except LedgerError as exc:
+        return _ledger_error(exc)
 
+    notes: list[str] = []
     async with AsyncExitStack() as stack:
         searcher = await _searcher(args, brokers, extract_agent, stack)
         if searcher is None:
             return 2
         checkpoints = data_dir / "checkpoints" / household.id
+        outbox = Outbox(
+            # Both keys (the Azure switch and the household's own, for these
+            # letters), read again before each send.
+            gate=_live_gate(settings, data_dir, household, brokers, stored),
+            evidence=evidence,
+            # Given to the Outbox when configured; the send gate still decides.
+            email=smtp_from_settings(settings, household),
+            reply_to=household.contact_email,
+            ledger=ledger,
+        )
         workflow = build_workflow(
             scout=ScoutAgent(searcher),
             matcher=MatchAgent(match_agent),
             requester=RequestAgent(stored.wording if stored else None),
-            outbox=Outbox(
-                # Both keys (the Azure switch and the household's own, for these
-                # letters), read again before each send.
-                gate=_live_gate(settings, data_dir, household, brokers, stored),
-                evidence=evidence,
-                # Given to the Outbox when configured; the send gate still decides.
-                email=smtp_from_settings(settings, household),
-                reply_to=household.contact_email,
-            ),
+            outbox=outbox,
             evidence=evidence,
             checkpoint_dir=checkpoints,
+            ledger=ledger,
+            letter_mode=_mode(stored),
+            notes=notes,
         )
         request = CycleRequest(
             household=household,
             brokers=brokers,
-            disabled_brokers=stored.disabled_brokers if stored else [],
+            disabled_brokers=sorted(_off_ids(stored, brokers)),
         )
-        report = await run_cycle(workflow, request)
+        args.cycle_started = True  # from here on a letter may have gone out
+        try:
+            report = await run_cycle(workflow, request)
+        except LedgerError as exc:
+            return _ledger_error(exc, may_have_sent=True)
     clear_checkpoints(checkpoints)
     print("\n".join(report.summary_lines()))
+    if report.waiting:
+        print(f"letters waiting for a later day: {report.waiting}")
+    for note in notes:
+        print(note)
     print(_sending_line(gate))
-    return 0
+    return 1 if outbox.evidence_failed else 0
+
+
+async def _letters(args: argparse.Namespace, settings: Settings) -> int:
+    """One letters pass (``dbr letters``): the due follow-ups, then queued first letters,
+    within the daily limit. Gate off: prints the sending line and does nothing. Prints
+    ids and counts only. Exit codes as ``dbr run``; non-zero when an evidence line
+    could not be written."""
+    household = _load(args, settings)
+    if household is None:
+        return 2
+    try:
+        brokers = load_catalog(args.catalog or settings.catalog_file)
+    except (OSError, ValueError) as exc:
+        print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    data_dir = args.data_dir or settings.data_dir
+    gate, stored = _household_settings(settings, data_dir, household, brokers)
+    for note in stored.notes if stored else []:
+        print(f"dbr: settings: {note}", file=sys.stderr)
+    if not gate.on:
+        print(f"household {household.id} · letters: nothing done")
+        print(_sending_line(gate))
+        return 0
+    loaded, _, code = await asyncio.to_thread(_with_mail, settings, "smtp")
+    if loaded is None:
+        return code
+    settings = loaded
+    evidence = EvidenceLog(data_dir, household.id)
+    ledger = Ledger(data_dir, household.id)
+    outbox = Outbox(
+        gate=_live_gate(settings, data_dir, household, brokers, stored),
+        evidence=evidence,
+        email=smtp_from_settings(settings, household),
+        reply_to=household.contact_email,
+        ledger=ledger,
+    )
+    off = _off_ids(stored, brokers)
+    try:
+        result = await letters_pass(
+            household=household,
+            brokers_on=[b for b in brokers if b.id not in off],
+            mode=_mode(stored),
+            ledger=ledger,
+            outbox=outbox,
+            requester=RequestAgent(stored.wording if stored else None),
+            now=datetime.now(UTC),
+            evidence=evidence,
+        )
+    except LedgerError as exc:
+        return _ledger_error(exc, may_have_sent=True)
+    counts: dict[str, int] = {}
+    for a in result.actions:
+        counts[str(a.status)] = counts.get(str(a.status), 0) + 1
+    sent = counts.get(str(ActionStatus.SENT), 0)
+    print(
+        f"household {household.id} · letters: sent {sent} · held "
+        f"{counts.get(str(ActionStatus.HELD), 0)} · failed "
+        f"{counts.get(str(ActionStatus.FAILED), 0)} · closed {len(result.closed)} · "
+        f"waiting {result.waiting}"
+    )
+    for note in result.notes:
+        print(note)
+    print(_sending_line(gate))
+    return 1 if (result.failed or outbox.evidence_failed) else 0
 
 
 def _inbox_model(settings: Settings) -> Any | None:
@@ -412,6 +591,18 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
     inbox_agent = InboxAgent(
         brokers, opener, _inbox_model(settings), authserv_id=settings.imap_authserv_id
     )
+    ledger = Ledger(data_dir, household.id)
+    try:
+        # Messages left `sending` by a crash become uncertain before any reply is read;
+        # skipped when a letters pass holds the lock (it recovers itself).
+        try:
+            with ledger.pass_lock():
+                ledger.recover(datetime.now(UTC))
+        except LockHeld:
+            print("inbox: a letters pass is running; recovery skipped")
+    except LedgerError as exc:
+        print(f"dbr: request ledger: {exc}", file=sys.stderr)
+        return 2
     # One inbox read at a time per household: `dbr inbox` by hand, the inbox job and the
     # scheduled check all write the same InboxState. Not waited for: the other read is
     # doing the same work.
@@ -423,6 +614,7 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
                 inbox_agent,
                 EvidenceLog(data_dir, household.id),
                 InboxState(data_dir, household.id),
+                ledger,
             )
     except LockHeld:
         print("inbox: another inbox read is running for this household; nothing read")
@@ -445,6 +637,13 @@ async def _inbox(args: argparse.Namespace, settings: Settings) -> int:
         print("mailbox renumbered (UIDVALIDITY changed): read again from the start")
     if run.dropped:
         print(f"rechecks dropped: {run.dropped} (pending limit or failed fetches)")
+    if run.ledger_failed:
+        try:
+            ledger.threads()
+        except LedgerError as exc:
+            print(f"dbr: request ledger: {exc}; replies not applied", file=sys.stderr)
+            return 2
+        print("inbox: the request ledger was busy; that mail stays unread until the next read")
     if run.skipped:
         print(f"skipped {len(run.skipped)} mail(s) the server failed to return three times")
     if run.stopped_at is not None:
@@ -528,6 +727,7 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
         print(f"{work}: the request of {_when(at)} was dropped ({why})")
     inbox_reason = stored.inbox_reason(now)
     cycle_reason = stored.cycle_reason(now)
+    letters_reason = stored.letters_reason(now)
     mail = bool(args.mailbox_dir is not None or settings.imap_host or settings.mail_vault_uri)
     if inbox_reason is not None and not mail:
         print("inbox: skipped (no mailbox is configured)")
@@ -543,6 +743,8 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
         start.append("inbox")
     if cycle_reason is not None:
         start.append("cycle")
+    if letters_reason is not None:
+        start.append("letters")
     if not clear and not start:
         if stored.schedule is Schedule.OFF:
             print("not due: the schedule is off and nothing was requested")
@@ -550,6 +752,7 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
             if inbox_reason is None:
                 print("inbox: not due (already read today)")
             _cycle_not_due(stored, now)
+            print("letters: not due (already done today)")
         return 0
     try:
         claimed = claim_work(data_dir, household.id, stored, start, clear, now=now)
@@ -586,11 +789,47 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
         finally:
             finished("inbox", code)
         codes.append(code)
+    cycle_code: int | None = None
+    cycle_started = False
     if "cycle" not in claimed:
         if cycle_reason is None:
             _cycle_not_due(stored, now)
-        return max(codes, default=0)
-    print(f"cycle: starting ({cycle_reason})")
+    else:
+        cycle_code, cycle_started = await _scheduled_cycle(args, settings, cycle_reason, finished)
+        codes.append(cycle_code)
+    if "letters" in claimed:
+        code = 1
+        try:
+            if cycle_code is not None and cycle_started:
+                if cycle_code == 0:
+                    print("letters: done by the cycle in this check")
+                else:
+                    # The cycle began its pass and ended badly: no second pass.
+                    print(f"letters: not run (cycle ended with code {cycle_code})")
+                code = cycle_code
+            else:
+                # No cycle in this check, or it stopped before it started: the daily pass.
+                why = "cycle failed" if cycle_code is not None else letters_reason
+                print(f"letters: starting ({why})")
+                letters_args = argparse.Namespace(
+                    household=args.household, catalog=args.catalog, data_dir=args.data_dir
+                )
+                code = await _letters(letters_args, settings)
+        except Exception as exc:  # noqa: BLE001 - recorded, reported by class name
+            print(f"dbr: letters step failed: {type(exc).__name__}", file=sys.stderr)
+            code = 1
+        finally:
+            finished("letters", code)
+        codes.append(code)
+    elif letters_reason is not None:
+        print("letters: not started (another check started it first)")
+    return max(codes, default=0)
+
+
+async def _scheduled_cycle(
+    args: argparse.Namespace, settings: Settings, reason, finished
+) -> tuple[int, bool]:
+    print(f"cycle: starting ({reason})")
     run_args = argparse.Namespace(
         household=args.household,
         catalog=args.catalog,
@@ -600,13 +839,13 @@ async def _scheduled(args: argparse.Namespace, settings: Settings) -> int:
         flows=args.flows,
         data_dir=args.data_dir,
     )
+    run_args.cycle_started = False  # set by `_run` once the cycle itself begins
     code = 1  # recorded if the cycle raises or is cut short
     try:
         code = await _run(run_args, settings)
     finally:
         finished("cycle", code)
-    codes.append(code)
-    return max(codes)
+    return code, run_args.cycle_started
 
 
 def _web(args: argparse.Namespace, settings: Settings) -> int:
@@ -666,6 +905,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_inbox(args, settings))
     if args.command == "web":
         return _web(args, settings)
+    if args.command == "letters":
+        return asyncio.run(_letters(args, settings))
     if args.command == "scheduled":
         return asyncio.run(_scheduled(args, settings))
     return asyncio.run(_run(args, settings))

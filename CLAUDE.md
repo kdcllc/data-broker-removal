@@ -59,9 +59,10 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
   switch;** it is owner-only behind Entra sign-in, or loopback-only locally
   (`dbr web --local`). It writes only the household file, the household's settings file
   (`<data dir>/settings/<household id>.yaml`: the schedule, the Run page's requests and
-  run times, the household's sending switch, `disabled_brokers`, `letter_intro` and
-  `letter_closing`), each atomically with a backup in the data directory, and the
-  mailbox settings, to the mail Key Vault only, after a check that logs in and leaves.
+  run times, the household's sending switch, `disabled_brokers`, `enabled_brokers`,
+  `letter_mode`, `letter_intro` and `letter_closing`), each atomically with a backup in
+  the data directory, and the mailbox settings, to the mail Key Vault only, after a
+  check that logs in and leaves.
   Connecting Outlook.com (Microsoft device code sign-in) also keeps the started sign-in
   in `<data dir>/mail-signin/<household id>.json` (0600, under its lock file, deleted
   when the sign-in ends); a refresh token or device code is never shown, logged or put
@@ -69,10 +70,10 @@ the Terraform state group stays separate. See `docs/DEPLOY.md`.
   Its Sending page sets only the household's half of the send gate: on only after the
   owner ticks that they read the letter previews (built from files only: no site
   visited, nothing sent; changed letters refuse the post, checked again under the
-  settings lock), off at any time; changing brokers or wording turns it off again. A
-  letter's legal core (opener, listing block, confirm line, signer) is fixed in
-  `dbr.letters`; the owner's words go only around it, only in letters the owner signs
-  (their own and a minor's), and are checked there by an allowlist (no links,
+  settings lock), off at any time; changing brokers, the letter mode or wording turns
+  it off again. A letter's legal core (opener, listing block, confirm line, signer) is
+  fixed in `dbr.letters`; the owner's words go only around it, only in letters the owner
+  signs (their own and a minor's), and are checked there by an allowlist (no links,
   addresses, header-like or listing-like lines, or legal claims). Its Run
   page's two buttons only write a request time (`run_requested_at`,
   `inbox_requested_at`; nothing typed), at most once in ten minutes each; the main

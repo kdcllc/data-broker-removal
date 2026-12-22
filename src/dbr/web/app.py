@@ -22,7 +22,7 @@ shown above the button (and only for the letters they read: changed letters refu
 post, checked again under the settings lock, and the letters' fingerprint is stored so
 the jobs hold sending if the letters change later); off, at any time. Nothing is sent
 until the Azure switch is on as well, and even then only by the jobs, through the
-outbox. Changing the letter wording or the
+outbox. Changing the letter wording, the letter mode or the
 brokers turned off turns the household's key off again, so the owner reads the new
 letters before any of them can go.
 
@@ -72,10 +72,12 @@ from dbr.household_settings import (
     Schedule,
     SettingsError,
     Work,
+    default_off_ids,
     load_settings,
     recent,
     update_settings,
 )
+from dbr.ledger import DAILY_LIMIT
 from dbr.letters import MAX_CHARS, MAX_LINES, LetterWording, check_wording
 from dbr.locks import LockHeld, exclusive
 from dbr.mail.check import BUSY as CHECK_BUSY
@@ -101,7 +103,7 @@ from dbr.mail.vault import (
     save_outlook,
     store_for,
 )
-from dbr.models import Broker, Consent, Household
+from dbr.models import Broker, BrokerTier, Consent, Household, LetterMode
 from dbr.preview import build_preview, example_person, sample_letter
 from dbr.profiles import ProfileError, load_household, save_household
 from dbr.search.flows import load_flows
@@ -130,7 +132,15 @@ from dbr.web.outlook import (
 )
 from dbr.web.security import Csrf, Guard, PersonIds
 from dbr.web.settings import AuthMode, WebSettings
-from dbr.web.status import LINK_STATUSES, REPLY_KINDS, build_status, history_rows, read_evidence
+from dbr.web.status import (
+    LINK_STATUSES,
+    REPLY_KINDS,
+    Status,
+    build_status,
+    history_rows,
+    load_threads,
+    read_evidence,
+)
 
 HERE = Path(__file__).parent
 MAX_FORM_BYTES = 64 * 1024
@@ -152,7 +162,23 @@ STATUS_LABELS = {
     "needs_confirmation": "needs confirmation",
     "needs_info": "needs info",
     "rejected": "rejected",
+    # Where a request stands in the request ledger.
+    "queued": "queued",
+    "sending": "being sent",
+    "waiting_reply": "waiting for reply",
+    "reminder_sent": "reminder sent",
+    "final_notice_sent": "final notice sent",
+    "no_record": "no record",
+    "no_answer": "no answer",
+    "refused": "refused",
+    "unresolved": "unresolved",
+    "uncertain": "not certain it was sent",
 }
+TIER_GROUPS = (
+    (BrokerTier.PEOPLE_SEARCH, "People-search sites"),
+    (BrokerTier.LARGEST, "Largest brokers"),
+    (BrokerTier.OTHER, "Other brokers"),
+)
 
 
 @dataclass
@@ -225,6 +251,8 @@ SCHEDULE_CHOICES = [
     ),
 ]
 WORK_LABELS: dict[str, Work] = {"cycle": "cycle", "inbox": "inbox"}
+# The works whose last run the Run page shows (the letters pass has no request button).
+RUN_WORKS: tuple[Work, ...] = ("cycle", "inbox", "letters")
 
 
 def channel_label(broker: Broker) -> str:
@@ -238,6 +266,15 @@ def channel_label(broker: Broker) -> str:
 
 def _when(at: datetime | None) -> str | None:
     return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC") if at else None
+
+
+def _when_iso(text: str | None) -> str | None:
+    """An evidence line's ISO time in the Run page's format (``None`` if absent or odd)."""
+    try:
+        at = datetime.fromisoformat(text) if text else None
+        return _when(at.replace(tzinfo=UTC) if at and at.tzinfo is None else at)
+    except (ValueError, OverflowError):
+        return None
 
 
 def create_app(
@@ -408,20 +445,33 @@ def create_app(
     def write(household: Household) -> None:
         save_household(household_path, household, backups)
 
+    def status_of(ctx: Context) -> Status | None:
+        """The evidence log and the request ledger as the pages show them. Reads only: a
+        ledger that cannot be read leaves a plain notice, not an error."""
+        if ctx.household is None:
+            return None
+        lines, bad = read_evidence(
+            EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
+        )
+        threads, problem = load_threads(settings.data_dir, ctx.household.id)
+        return build_status(lines, bad, threads, problem)
+
     # --- pages ---------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
     async def overview(request: Request) -> Response:
         ctx = context()
-        rows, status = [], None
-        if ctx.household is not None:
-            lines, bad = read_evidence(
-                EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
-            )
-            status = build_status(lines, bad)
+        rows, status = [], status_of(ctx)
+        if ctx.household is not None and status is not None:
             for m in ctx.household.members:
                 rows.append({"member": m, "counts": status.people.get(m.id)})
-        return render(request, "overview.html", {"ctx": ctx, "rows": rows, "status": status})
+        times = {
+            "last_cycle": _when_iso(status.last_cycle_at) if status else None,
+            "last_inbox": _when_iso(status.last_inbox_at) if status else None,
+        }
+        return render(
+            request, "overview.html", {"ctx": ctx, "rows": rows, "status": status, "times": times}
+        )
 
     @app.get("/family", response_class=HTMLResponse)
     async def family(request: Request) -> Response:
@@ -1039,7 +1089,7 @@ def create_app(
         ended (finished with an exit code, still running, did not finish, or a start
         time that is not valid)."""
         rows: list[dict[str, Any]] = []
-        for work in WORK_LABELS.values():
+        for work in RUN_WORKS:
             if stored is None:
                 rows.append({"work": work, "state": "never"})
                 continue
@@ -1072,6 +1122,7 @@ def create_app(
             "version": stored.owner_version() if stored else "none",
             "runs": run_rows(stored, at),
             "timeout_minutes": int(JOB_TIMEOUT.total_seconds() // 60),
+            "daily_limit": DAILY_LIMIT,
             "requests": request_rows(stored, at),
             "next_cycle": stored.next_cycle_on(at) if stored else None,
             "local": web.auth is AuthMode.LOCAL,
@@ -1217,6 +1268,16 @@ def create_app(
     def wording_of(stored: HouseholdSettings | None) -> LetterWording:
         return stored.wording if stored is not None else LetterWording()
 
+    def preview_of(
+        ctx: Context, stored: HouseholdSettings | None, lines: list[dict[str, Any]]
+    ) -> Any:
+        """The letters as a run composes them: the brokers off by choice or by default,
+        the letter mode and the wording (the same inputs as the send gate's fingerprint)."""
+        assert ctx.household is not None
+        off = stored.brokers_off(ctx.brokers) if stored else default_off_ids(ctx.brokers)
+        mode = stored.letter_mode if stored else LetterMode.MATCHED
+        return build_preview(ctx.household, ctx.brokers, off, wording_of(stored), lines, mode=mode)
+
     def sending_page(
         request: Request, status: int = 200, *, errors: list[str] | None = None, **extra: Any
     ) -> Response:
@@ -1227,14 +1288,14 @@ def create_app(
             lines, _ = read_evidence(
                 EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
             )
-            disabled = set(stored.disabled_brokers) if stored else set()
-            preview = build_preview(ctx.household, ctx.brokers, disabled, wording_of(stored), lines)
+            preview = preview_of(ctx, stored, lines)
         data = {
             "ctx": ctx,
             "stored": stored,
             "settings_problem": problem,
             "gate": gate_for(ctx),
             "preview": preview,
+            "daily_limit": DAILY_LIMIT,
             "version": preview.version if preview else "none",
             "requested_at": _when(stored.sending_requested_at) if stored else None,
             "errors": errors or [],
@@ -1314,9 +1375,7 @@ def create_app(
         lines, _ = read_evidence(
             EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
         )
-        current = build_preview(
-            ctx.household, ctx.brokers, set(stored.disabled_brokers), wording_of(stored), lines
-        )
+        current = preview_of(ctx, stored, lines)
         if posted.get("version") != current.version:
             return sending_page(
                 request,
@@ -1391,15 +1450,22 @@ def create_app(
     ) -> Response:
         ctx = context()
         stored, problem = read_settings(ctx)
-        disabled = set(stored.disabled_brokers) if stored else set()
-        rows = [
-            {"broker": b, "on": b.id not in disabled, "channel": channel_label(b)}
-            for b in ctx.brokers
-        ]
+        off = stored.brokers_off(ctx.brokers) if stored else default_off_ids(ctx.brokers)
+        groups = []
+        for tier, title in TIER_GROUPS:
+            rows = [
+                {"broker": b, "on": b.id not in off, "channel": channel_label(b)}
+                for b in ctx.brokers
+                if b.tier is tier
+            ]
+            if rows:
+                groups.append({"tier": str(tier), "title": title, "rows": rows})
         data = {
             "ctx": ctx,
             "stored": stored,
-            "rows": rows,
+            "groups": groups,
+            "modes": [str(m) for m in LetterMode],
+            "mode": str(stored.letter_mode) if stored else str(LetterMode.MATCHED),
             "settings_problem": problem,
             "version": stored.owner_version(BROKER_FIELDS) if stored else "none",
             "errors": errors or [],
@@ -1436,6 +1502,14 @@ def create_app(
                     errors=["brokers: only catalog brokers can be chosen. Nothing was saved."],
                 )
             ticked.add(broker_id)
+        mode_value = posted.get("letter_mode")
+        if mode_value is not None and mode_value not in {str(m) for m in LetterMode}:
+            # Names the rule only: the posted value is not echoed.
+            return brokers_page(
+                request,
+                400,
+                errors=["letter_mode: choose one of the two options. Nothing was saved."],
+            )
         stored, problem = read_settings(ctx)
         if stored is None:
             return brokers_page(request, 409, errors=[f"{problem} Nothing was saved."])
@@ -1453,12 +1527,24 @@ def create_app(
         def change(current: HouseholdSettings) -> HouseholdSettings:
             nonlocal turned_off
             # Ids the catalog no longer lists stay off, so a broker that comes back does too.
-            gone = {x for x in current.disabled_brokers if x not in known}
-            disabled = sorted((known - ticked) | gone)
-            changed = disabled != sorted(set(current.disabled_brokers))
+            defaults = default_off_ids(ctx.brokers)
+            gone_off = {x for x in current.disabled_brokers if x not in known}
+            gone_opted = {x for x in current.enabled_brokers if x not in known}
+            mode = LetterMode(mode_value) if mode_value is not None else current.letter_mode
+            chosen = {
+                "disabled_brokers": sorted(((known - ticked) - defaults) | gone_off),
+                "enabled_brokers": sorted((ticked & defaults) | gone_opted),
+                "letter_mode": mode,
+            }
+            new = current.model_copy(update=chosen)
+            # A change is what the letters would show: who is off, or who gets a letter.
+            changed = (
+                new.brokers_off(ctx.brokers) != current.brokers_off(ctx.brokers)
+                or mode is not current.letter_mode
+            )
             update = turn_off_if(changed, current)
             turned_off = bool(update)
-            return current.model_copy(update={"disabled_brokers": disabled, **update})
+            return new.model_copy(update=update)
 
         try:
             await asyncio.to_thread(
@@ -1585,15 +1671,20 @@ def create_app(
     @app.get("/brokers", response_class=HTMLResponse)
     async def brokers(request: Request) -> Response:
         ctx = context()
-        cells: dict[tuple[str, str], str] = {}
-        if ctx.household is not None:
-            lines, bad = read_evidence(
-                EvidenceLog(settings.data_dir, ctx.household.id).path, ctx.household.id
-            )
-            cells = build_status(lines, bad).cells
+        status = status_of(ctx)
+        cells = status.cells if status else {}
         stored, _ = read_settings(ctx)
-        disabled = set(stored.disabled_brokers) if stored else set()
-        data = {"ctx": ctx, "cells": cells, "disabled": disabled}
+        disabled = stored.brokers_off(ctx.brokers) if stored else default_off_ids(ctx.brokers)
+        with_status = {broker for (_person, broker) in cells}
+        shown = [b for b in ctx.brokers if b.id not in disabled or b.id in with_status]
+        data = {
+            "ctx": ctx,
+            "cells": cells,
+            "disabled": disabled,
+            "shown": shown,
+            "hidden_count": len(ctx.brokers) - len(shown),
+            "ledger_problem": status.ledger_problem if status else None,
+        }
         return render(request, "brokers.html", data)
 
     @app.get("/inbox", response_class=HTMLResponse)

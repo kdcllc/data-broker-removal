@@ -7,7 +7,8 @@ off: the job's `DBR_SENDING_ENABLED` (the Azure switch of the two-key
 [send gate](#the-send-gate)) is fixed to `false`. The job runs `dbr scheduled`
 every 15 minutes: it honours the requests you make on the web UI's **Run** page and
 follows the schedule you pick there, which is off until you choose weekly or monthly
-(see [Schedule and run now](#schedule-and-run-now)).
+(see [Schedule and run now](#schedule-and-run-now)). On a schedule it also runs the
+daily letters pass, which sends nothing while sending is off.
 While the bundled search flows are empty, a scheduled cycle visits no broker site.
 
 Everything below runs in **your** Azure subscription and GitHub repository settings.
@@ -257,8 +258,10 @@ Each job run reads the settings from the vault with the job's managed identity
 Terraform apply and no GitHub variable is needed. The main job (`dbr run`) reads only
 `dbr-mail-smtp` (and, for Outlook.com, `dbr-mail-oauth`), and only while sending is
 on: with sending off it does not open the mail vault at all, so a vault it cannot read
-does not stop the run. The inbox job (`dbr inbox`) reads only `dbr-mail-imap` (and
-`dbr-mail-oauth`), never the SMTP document, and only the configured folder. Until a mailbox is
+does not stop the run. `dbr letters` and the letters pass of `dbr scheduled` likewise
+read only `dbr-mail-smtp` (and `dbr-mail-oauth`), and only while sending is on. The
+inbox job (`dbr inbox`) reads only `dbr-mail-imap` (and `dbr-mail-oauth`), never the
+SMTP document, and only the configured folder. Until a mailbox is
 saved, the job sends nothing and the inbox job reads nothing and exits cleanly. Sending
 still needs the send gate (both keys), which stays off.
 
@@ -433,7 +436,13 @@ neither the schedule nor a request needs a Terraform change. Each check, in this
 2. reads the inbox, when the Run page asked for it, or when the schedule is weekly or
    monthly and today's (UTC) read has not started yet; skipped, with a note, when no
    mailbox is configured;
-3. runs a cycle, when the Run page asked for one, or when the schedule is due.
+3. runs a cycle, when the Run page asked for one, or when the schedule is due;
+4. runs the letters pass (`dbr letters`: the follow-ups that are due, then queued first
+   letters, within the daily limit), once a UTC day while the schedule is weekly or
+   monthly; never while it is off, and not on a request. When a cycle started in the same
+   check, the check runs no second pass (the cycle has its own letters step); when the
+   cycle stopped before it started, the daily pass runs. With sending off, the pass
+   does nothing and prints the sending line.
 
 The schedule:
 
@@ -512,11 +521,12 @@ Either key alone does nothing.
 | Azure switch | `DBR_SENDING_ENABLED` of the main job (`resources/container-apps/main.tf`) and of the web app (`resources/web`, so its pages show the truth) | The owner, with a reviewed Terraform apply. It stays `"false"` in this repo, and tests fail if it changes. |
 | Your switch | `sending_requested` in the household's settings file (`<data dir>/settings/<household id>.yaml`) | The owner, on the web UI's **Sending** page: on only after ticking "I have read the letter previews above" (the page shows every letter the next cycle would send); off at any time. |
 
-Every run combines them in one place (`dbr.gate`): `dbr check`, `dbr run`, `dbr inbox`
-and `dbr scheduled` print `Sending: off (Azure switch off)`, `Sending: off (your switch
-off)` or `Sending: on`. Your switch also reads off while the settings file cannot be
-read or holds a choice that is not valid, and it is turned off again whenever you change
-the brokers or the letter wording, so the letters you approved are the ones that go.
+Every run combines them in one place (`dbr.gate`): `dbr check`, `dbr run`, `dbr inbox`,
+`dbr letters` and `dbr scheduled` print `Sending: off (Azure switch off)`, `Sending:
+off (your switch off)` or `Sending: on`. Your switch also reads off while the settings
+file cannot be read or holds a choice that is not valid, and it is turned off again
+whenever you change the brokers, the letter mode or the letter wording, so the letters
+you approved are the ones that go.
 
 Turning your switch on stores a fingerprint of the letters you read
 (`sending_fingerprint`: a hash of every letter, from the household file, the catalog,

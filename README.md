@@ -27,6 +27,10 @@ scout ──▶ match ──▶ request ──▶ outbox
 - **Request** writes the removal request from fixed templates. It cites a privacy law only
   where the person actually lives under one (California's CCPA, or another state's law);
   everywhere else, including North Carolina, it is a polite voluntary request.
+- **Request ledger** (`<data dir>/requests/<household id>.json`) records each request
+  as a thread: ids, dates, counts and the listing's page address while it is open,
+  never a name, email or phone. It lets a request go out once, and lets the letters pass
+  send the follow-ups that fall due. A request waits there until it is sent.
 - **Outbox** is the only way anything leaves. Its send gate is **off by default** and
   has two keys: the Azure switch (`DBR_SENDING_ENABLED`, in Terraform) and your
   household's own switch (on the web UI's Sending page, after you read the letter
@@ -84,13 +88,25 @@ schedule is due. A request is honoured whatever the schedule, even `off` (the
 default), because the owner asked for it; with `off` and no request it does nothing. It
 records the start times and clears the honoured requests before running anything (if
 that write fails, nothing runs), and drops a request older than two hours with a
-one-line note. It takes `dbr run`'s options, with `--searcher browser` as the default,
-and `--mailbox-dir` like `dbr inbox`:
+one-line note. Whenever the schedule is not `off`, it also runs the letters pass
+(below) once a UTC day; with the schedule `off` the pass is not started. When a cycle
+ran in the same check, the pass is that cycle's own letters step. It takes `dbr run`'s
+options, with `--searcher browser` as the default, and `--mailbox-dir` like `dbr inbox`:
 
 ```bash
 uv run dbr scheduled --household examples/household.example.yaml \
   --catalog tests/fixtures/search_catalog.yaml --searcher fixtures \
   --fixtures tests/fixtures/search --mailbox-dir tests/fixtures/mail
+```
+
+`dbr letters` is one letters pass: with sending on (both keys) it sends the letters
+that are due, follow-ups first (a reminder, an answer to a broker's ask, a final notice,
+a letter for a listing that came back), then queued listing letters, then queued direct
+letters, at most 10 a day. With sending off it prints the Sending line and does nothing.
+It takes `--household`, `--catalog` and `--data-dir`:
+
+```bash
+uv run dbr letters --household ~/.local/share/dbr/household.yaml
 ```
 
 Optional Azure OpenAI for the match agent (signs in with your Azure identity, no key):
@@ -127,7 +143,14 @@ own computer, with the variables below.
   broker's domain is sorted into confirmed, needs confirmation, needs info, rejected,
   auto reply or unknown, by rules and, when configured, the Azure OpenAI model (the
   subject and up to 4,000 characters of the mail text then go to the owner's Azure
-  OpenAI deployment).
+  OpenAI deployment). A reply from an authenticated broker is also recorded on its
+  request's thread in the ledger by the `[ref ...]` token: "removed" closes it as
+  confirmed, "no record" closes it as no record, and a request for ID, a form or details,
+  or a refusal, is kept so the letters pass can answer it. A broker is also matched by
+  its `mail_domain` when the catalog sets one. A verified reply that asks for something,
+  refuses or needs a confirmation, but whose detail the rules cannot read, holds the
+  reminder and final notice. An unverified "removed" reply only holds letters back; any
+  other unclear reply is recorded and not answered.
 - **Who sent it.** Only the `Authentication-Results` header written by your own
   receiving server counts: set `DBR_IMAP_AUTHSERV_ID` to its authserv-id. **Without
   `DBR_IMAP_AUTHSERV_ID` no mail is ever authenticated.** A pass is read only from the
@@ -160,8 +183,11 @@ own computer, with the variables below.
   as a plain GET with no browser, no JavaScript and no form, within 30 seconds in all;
   up to three redirects are followed by hand, each checked against the broker's domain
   (https, port 443) and for the same bad words before it is requested. ID uploads and
-  phone checks are never attempted. Missing a confirmation is cheap: the request is
-  sent again later.
+  phone checks are never attempted. A request that was sent is not sent again: the ledger
+  refuses a second first letter for the same listing (`already_sent`), a follow-up
+  that is not open (`not_open`) and any letter past 10 in a UTC day (`daily_limit`).
+  A letter that was not sent is tried again later, at most 3 tries; it is then
+  marked failed.
 - **Rechecks.** An unknown mail or a link held because sending is off is read again on
   each run, at most 10 times; after that it is recorded `expired` and the mail is not
   read again, so a link held that long is never opened. At most 1,000 mails wait for a
@@ -182,12 +208,13 @@ uv run dbr inbox --household examples/household.example.yaml \
 It prints counts by kind and link status, unverified "removed" replies on their own
 line, whether sender checks are on, and the send gate's two keys
 (`Sending: off (Azure switch off)`, `off (your switch off)` or `on`), never addresses
-or names. `dbr check` and `dbr run` print the same line.
+or names. `dbr check`, `dbr run` and `dbr letters` print the same line.
 
 In Azure the mail settings live in the mail Key Vault (`DBR_MAIL_VAULT_URI`): the web UI
 saves them there as two JSON secrets, `dbr-mail-smtp` and `dbr-mail-imap`, each
 written whole in one call, and each run reads them with the job's managed identity:
-`dbr run` only `dbr-mail-smtp` and only while sending is on (both keys), `dbr inbox` only
+`dbr run`, `dbr letters` and the letters pass in `dbr scheduled` only `dbr-mail-smtp` and
+only while sending is on (both keys), `dbr inbox` only
 `dbr-mail-imap`. Both jobs share one identity, so that split is kept in code, not by
 Azure (see [docs/DEPLOY.md](docs/DEPLOY.md#mail-settings)). Variables win: a side
 whose host is set (`DBR_SMTP_HOST`, `DBR_IMAP_HOST`) comes wholly from the
@@ -207,7 +234,9 @@ directory and household file as the job:
   the previous version is kept in `<data dir>/backups/` for up to 30 days. The last
   member cannot be removed.
 - **Brokers**: each member's latest status at each broker, and which brokers have a
-  search flow.
+  search flow. Once a letter is queued, the request's own state from the request ledger
+  is shown: queued, waiting for reply, reminder sent, final notice sent, confirmed, no
+  record, no answer, refused, unresolved, or not certain it was sent.
 - **Inbox**: per broker, counts of reply kinds and link statuses. Nothing from mail text.
 - **History**: the evidence log, newest first, ids and statuses only.
 - **Settings, Household**: the state of residence and the reply address
@@ -238,17 +267,20 @@ directory and household file as the job:
   `off` included, and drops it if it has waited more than two hours. The page starts
   no job and holds no Azure role on the jobs, and nothing typed on it is stored or
   reaches a job. Locally the buttons work the same, and `uv run dbr scheduled`
-  honours the request. The page shows the last runs (started, and finished with an exit
-  code, still running, or did not finish), the next scheduled cycle and the send gate
-  (shown, not changed here). With weekly or monthly and no cycle run yet, the first one
-  starts at the next check. The settings file is written atomically with a backup.
+  honours the request. The page shows the last runs of the cycle, the inbox read and the
+  letters pass (started, and finished with an exit code, still running, or did not
+  finish), the next scheduled cycle and the send gate (shown, not changed here). With
+  weekly or monthly and no cycle run yet, the first one starts at the next check. The
+  settings file is written atomically with a backup.
 - **Sending**: the send gate's two keys, and a preview of every letter the next cycle
   would send: for each family member with consent and each broker that is on and has a
   removal email in the catalog, the subject and the whole letter with the household's
-  real details, plus who and which brokers are skipped and why. No listing page is
-  saved anywhere (the evidence log keeps ids; a cycle's results are cleared when it
-  ends), so the listing line shows a marked "example listing"; the page adds how many
-  listings the latest cycle marked for removal at each broker. Making the preview
+  real details, plus who and which brokers are skipped and why. The previews are in
+  groups: listing letters, direct letters (only in direct mode) and samples of the
+  follow-ups. At most 10 letters go a day, all kinds together. The request ledger keeps a
+  request's listing page address while its thread is open, but a preview is built from
+  files only, so the listing line shows a marked "example listing"; the page adds how
+  many listings the latest cycle marked for removal at each broker. Making the preview
   visits no site and sends nothing. **Turn my switch on** needs the box "I have read the
   letter previews above" ticked, is refused if the letters changed since the page was
   loaded (checked again under the settings lock), and records when, who (`owner`
@@ -263,6 +295,16 @@ directory and household file as the job:
   (`disabled_brokers`), so a broker added to the catalog later starts on, and is listed
   on the Sending page before any letter can go to it. A broker that is off is not
   searched and gets no letter; a cycle writes one evidence line with the ids it skipped.
+  Brokers the catalog marks off by default stay off until you opt in (`enabled_brokers`
+  in the settings file). The brokers are in groups, and the page also sets **who gets
+  letters** (`letter_mode`): **matched** (the default), a letter goes only to a broker
+  where a cycle found a listing of the person; or **direct**, which also sends a letter
+  naming no listing to the people-search and largest brokers that are on and take email,
+  once per person and broker, for adults whose consent is `self` or `agreed`. The largest
+  tier in the catalog includes the three credit bureaus (Equifax, Experian, TransUnion),
+  so in direct mode they get a letter that names no listing; in matched mode only a found
+  listing gets a letter. A direct letter reveals only the name, city and state and the
+  reply address.
 - **Settings, Letters**: your own intro (after "Hello,") and closing (after "Please
   confirm by reply once it is done.", before the signature), each at most 600
   characters and 8 lines. Only letters (accented Latin letters too), digits, spaces and
@@ -277,7 +319,8 @@ directory and household file as the job:
   name, places), the confirm sentence and the signer stay fixed. **Preview** shows an
   example letter without saving.
 
-Changing the brokers or the letter wording turns your sending switch off again, so you
+Changing the brokers, the letter mode or the letter wording turns your sending switch
+off again, so you
 read the new previews before any of them can go. The settings file holds no personal
 data except your own letter words, if you write any; a choice in it that is not valid
 is read as its default with a note, and while a note stands your switch counts as off.
@@ -324,7 +367,8 @@ outside Azure Container Apps. All the app's resources live in one resource group
 | Piece | State |
 |-------|-------|
 | Agent core: models, scout, match, request, outbox, workflow, CLI | Built |
-| Broker catalog | Seed list; contact channels imported next |
+| Broker catalog | Built; contact channels imported |
+| Request ledger, letters pass and follow-ups (`dbr letters`) | Built; sending off |
 | Browser searcher (saved pages and headless Chromium) | Built; real broker flows not yet captured |
 | Email: SMTP transport and the inbox agent (IMAP, read-only) | Built; sending off |
 | Repair agent | Planned |

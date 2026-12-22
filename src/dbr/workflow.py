@@ -12,6 +12,8 @@ cycle finishes.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
@@ -30,14 +32,27 @@ from dbr.agents.match import MatchAgent
 from dbr.agents.request import RequestAgent
 from dbr.agents.scout import ScoutAgent
 from dbr.evidence import EvidenceLog
+from dbr.followups import letters_pass
+from dbr.ledger import Ledger
+from dbr.letters import channel_for
 from dbr.models import (
     ActionBatch,
+    ActionStatus,
+    BrokerTier,
+    Channel,
+    Consent,
     CycleReport,
     CycleRequest,
     Decision,
+    LetterKind,
+    LetterMode,
     MatchBatch,
+    RemovalAction,
     ScoutResult,
+    SearchStatus,
+    direct_key,
     search_counts,
+    utcnow,
 )
 from dbr.outbox import Outbox
 
@@ -59,15 +74,20 @@ class ScoutExecutor(Executor):
 
     @handler
     async def run(self, request: CycleRequest, ctx: WorkflowContext[ScoutResult]) -> None:
-        off = sorted(set(request.disabled_brokers) & {b.id for b in request.brokers})
+        in_catalog = {b.id: b for b in request.brokers}
+        off = sorted(set(request.disabled_brokers) & in_catalog.keys())
         if off:
-            # One line, ids only: these brokers are not searched, matched or written to.
-            self.evidence.write(
-                "brokers",
-                cycle_id=request.cycle_id,
-                status="skipped: turned off for this household",
-                broker_ids=off,
-            )
+            # One line: the ids the owner turned off, and only a count of the brokers
+            # that are off by default. These brokers are not searched, matched or written to.
+            owner_off = [i for i in off if not in_catalog[i].default_off]
+            line: dict[str, object] = {
+                "status": "skipped: turned off for this household",
+                "broker_ids": owner_off,
+            }
+            default_off = len(off) - len(owner_off)
+            if default_off:
+                line["default_off"] = default_off
+            self.evidence.write("brokers", cycle_id=request.cycle_id, **line)
             request = request.model_copy(
                 update={"brokers": [b for b in request.brokers if b.id not in off]}
             )
@@ -158,13 +178,35 @@ class RequestExecutor(Executor):
 
 
 class OutboxExecutor(Executor):
-    def __init__(self, outbox: Outbox) -> None:
+    """Queues this cycle's first letters in the ledger (each FILE match; in mode ``direct``
+    each eligible direct letter), then runs one letters pass: due follow-ups, then queued
+    listing letters, then queued direct letters, until the daily limit. Without a ledger
+    the actions go straight to the outbox (which holds them: no request ledger)."""
+
+    def __init__(
+        self,
+        outbox: Outbox,
+        ledger: Ledger | None,
+        requester: RequestAgent,
+        mode: LetterMode,
+        notes: list[str] | None,
+        clock: Callable[[], datetime],
+    ) -> None:
         super().__init__(id="outbox")
         self.outbox = outbox
+        self.ledger = ledger
+        self.requester = requester
+        self.mode = mode
+        self.notes = notes if notes is not None else []
+        self.clock = clock
 
     @handler
     async def run(self, batch: ActionBatch, ctx: WorkflowContext[None, CycleReport]) -> None:
-        done = [await self.outbox.dispatch(a) for a in batch.actions]
+        waiting = 0
+        if self.ledger is None:
+            done = [await self.outbox.dispatch(a) for a in batch.actions]
+        else:
+            done, waiting = await self._with_ledger(batch, self.ledger)
         decisions = [m.decision for m in batch.matches]
         await ctx.yield_output(
             CycleReport(
@@ -178,8 +220,94 @@ class OutboxExecutor(Executor):
                 skipped_people=batch.skipped_people,
                 sending_enabled=self.outbox.sending_enabled,
                 searches=search_counts(batch.search_outcomes),
+                waiting=waiting,
             )
         )
+
+    def _direct_actions(self, batch: ActionBatch, ledger: Ledger) -> list[RemovalAction]:
+        """Direct letters this cycle's search outcomes allow (design.md § Who gets one)."""
+        if self.mode is not LetterMode.DIRECT:
+            return []
+        household = batch.request.household
+        brokers = {b.id: b for b in batch.request.brokers}  # the scout dropped the off ones
+        found = {(m.person_id, m.listing.broker_id) for m in batch.matches}
+        threads = ledger.threads()
+        out = []
+        for o in batch.search_outcomes:
+            pair = (o.person_id, o.broker_id)
+            broker = brokers.get(o.broker_id)
+            if broker is None or pair in found or o.status is SearchStatus.FOUND:
+                continue
+            try:
+                person = household.member(o.person_id)
+            except KeyError:
+                continue
+            if person.consent not in (Consent.SELF, Consent.AGREED):
+                continue
+            if broker.tier not in (BrokerTier.PEOPLE_SEARCH, BrokerTier.LARGEST):
+                continue
+            if channel_for(broker)[0] is not Channel.EMAIL:
+                continue
+            own = direct_key(household.id, person.id, broker.id)
+            if any(
+                (t.person_id, t.broker_id) == pair
+                and not (t.key == own and t.kind is LetterKind.DIRECT and t.state.value == "queued")
+                for t in threads
+            ):
+                continue
+            out.append(self.requester.compose_direct(household, broker, person.id))
+        return out
+
+    async def _with_ledger(
+        self, batch: ActionBatch, ledger: Ledger
+    ) -> tuple[list[RemovalAction], int]:
+        now = self.clock()
+        request = batch.request
+        household = request.household
+        filed: dict[tuple[str, str], set[str]] = {}
+        for m in batch.matches:
+            if m.decision is Decision.FILE:
+                filed.setdefault((m.person_id, m.listing.broker_id), set()).add(m.listing.key)
+        # Settle each searched pair first: a letter waiting for quota is dropped when
+        # this search no longer supports it.
+        for o in batch.search_outcomes:
+            ledger.settle_queue(
+                o.person_id, o.broker_id, o.status, filed.get((o.person_id, o.broker_id), set())
+            )
+
+        def queueable(a: RemovalAction) -> bool:
+            return a.status is ActionStatus.HELD and a.channel is Channel.EMAIL
+
+        first = [a for a in [*batch.actions, *self._direct_actions(batch, ledger)] if queueable(a)]
+        for a in first:
+            ledger.queue(a.letter, a.person_id, a.broker_id, a.listing_key, a.listing_url, now)
+        # Other channels (a form, no channel) never queue: the outbox says why as before.
+        skipped = [await self.outbox.dispatch(a) for a in batch.actions if not queueable(a)]
+        if not self.outbox.gate.on():
+            # Held and kept queued: the evidence line says so, nothing else is written.
+            held = [await self.outbox.dispatch(a) for a in first]
+            return skipped + held, 0
+        off = set(request.disabled_brokers)
+        brokers_on = [b for b in request.brokers if b.id not in off]
+        result = await letters_pass(
+            household=household,
+            brokers_on=brokers_on,
+            mode=self.mode,
+            ledger=ledger,
+            outbox=self.outbox,
+            requester=self.requester,
+            now=now,
+            evidence=self.outbox.evidence,
+        )
+        self.notes.extend(result.notes)
+        actions = skipped + result.actions
+        if result.busy:
+            actions += [
+                a.model_copy(update={"status_reason": "letters pass busy; stays queued"})
+                for a in first
+            ]
+            return actions, len(first)
+        return actions, result.waiting
 
 
 def build_workflow(
@@ -190,11 +318,15 @@ def build_workflow(
     outbox: Outbox,
     evidence: EvidenceLog,
     checkpoint_dir: Path | None = None,
+    ledger: Ledger | None = None,
+    letter_mode: LetterMode = LetterMode.MATCHED,
+    notes: list[str] | None = None,
+    clock: Callable[[], datetime] = utcnow,
 ) -> Workflow:
     s = ScoutExecutor(scout, evidence)
     m = MatchExecutor(matcher, evidence)
     r = RequestExecutor(requester)
-    o = OutboxExecutor(outbox)
+    o = OutboxExecutor(outbox, ledger, requester, letter_mode, notes, clock)
     storage = None
     if checkpoint_dir is not None:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
