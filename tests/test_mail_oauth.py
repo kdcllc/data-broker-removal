@@ -57,9 +57,9 @@ from .conftest import EXAMPLE
 APP_ID = "0f1e2d3c-4b5a-6978-8091-a2b3c4d5e6f7"
 SIGN_IN = "owner@example.test"
 ALIAS = "removals@example.test"
-REFRESH = "rt-old-0123456789-secret"
-ROTATED = "rt-new-9876543210-secret"
-ACCESS = "at-0123456789-secret"
+REFRESH = "fake-refresh-old"
+ROTATED = "fake-refresh-new"
+ACCESS = "fake-access-token"
 SECRETS = (REFRESH, ROTATED, ACCESS)
 VAULT_URI = "https://kv-test-dbr-mail-prod.vault.azure.net/"
 
