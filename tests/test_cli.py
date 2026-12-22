@@ -498,7 +498,8 @@ def test_the_brokers_evidence_line_names_owner_choices_and_counts_default_off(
     catalog.write_text(
         "brokers:\n"
         "  - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search}\n"
-        "  - {id: sleepy, name: Sleepy, domain: sleepy.test, kind: people_search, default_off: true}\n"
+        "  - {id: sleepy, name: Sleepy, domain: sleepy.test, kind: people_search,"
+        " default_off: true}\n"
         "  - {id: other, name: Other, domain: other.test, kind: people_search}\n"
     )
     from dbr.household_settings import update_settings

@@ -72,14 +72,14 @@ class World:
         r = self.ledger.reserve(action(kind, law=self.law), at)
         self.ledger.finish(r, SendOutcome.SENT, at)
 
-    def reply(self, kind, detail, at, *, verified=True, decided_by="rules", n=[0]):
-        n[0] += 1
+    def reply(self, kind, detail, at, *, verified=True, decided_by="rules"):
+        self._n = getattr(self, "_n", 0) + 1
         return self.ledger.apply_reply(
             "spokeo",
             KEY[:10],
             kind,
             detail,
-            f"m{n[0]}",
+            f"m{self._n}",
             at,
             verified=verified,
             decided_by=decided_by,
