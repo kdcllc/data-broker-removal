@@ -540,7 +540,8 @@ def _connected(data_dir, **kw):
 def test_disconnect_removes_the_refresh_token_and_leaves_no_mailbox(data_dir):
     c, store = _connected(data_dir)
     page = c.get("/settings/mailbox").text
-    assert "outlook/disconnect" in page and "account.microsoft.com" in page
+    assert "outlook/disconnect" in page
+    assert re.search(r"\baccount\.microsoft\.com\b", page)
     r = c.post("/settings/mailbox/outlook/disconnect", data=_csrf(c), follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/settings/mailbox?disconnected=1"
     assert store.writes == [OAUTH_SECRET]
