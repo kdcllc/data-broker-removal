@@ -674,3 +674,30 @@ def test_a_setup_failure_with_the_gate_on_sends_a_due_reminder_once(tmp_path, mo
     out = capsys.readouterr().out
     assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
     assert "sent 1" in out and len(transport.sent) == 1
+
+
+def test_dbr_run_steps_aside_while_another_cycle_holds_the_lock(tmp_path, capsys):
+    lock = cli.cycle_lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held by the scheduled check")
+    args = ["run", "--household", str(EXAMPLE), "--data-dir", str(tmp_path), *FIXTURE_CYCLE]
+    assert cli.main(args) == 0
+    assert "run: another cycle is running for this household; nothing run" in (
+        capsys.readouterr().out
+    )
+    assert not (tmp_path / "evidence").exists()  # nothing ran, nothing logged
+    assert lock.read_text() == "held by the scheduled check"
+    # Once it is released, the cycle runs and leaves no lock behind.
+    lock.unlink()
+    assert cli.main(args) == 0
+    assert not lock.exists()
+
+
+def test_a_scheduled_cycle_steps_aside_while_dbr_run_holds_the_lock(tmp_path, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(days=8))
+    lock = cli.cycle_lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held by dbr run")
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 0
+    assert "another cycle is running" in capsys.readouterr().out
+    assert lock.read_text() == "held by dbr run"
