@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -741,6 +741,7 @@ azure = [
     { name = "aiohttp" },
     { name = "azure-identity" },
     { name = "azure-keyvault-secrets" },
+    { name = "msal" },
 ]
 browser = [
     { name = "playwright" },
@@ -771,6 +772,7 @@ requires-dist = [
     { name = "beautifulsoup4", specifier = "==4.15.0" },
     { name = "fastapi", marker = "extra == 'web'", specifier = "==0.168.1" },
     { name = "jinja2", marker = "extra == 'web'", specifier = "==3.1.6" },
+    { name = "msal", marker = "extra == 'azure'", specifier = "==1.40.0" },
     { name = "playwright", marker = "extra == 'browser'", specifier = "==1.66.0" },
     { name = "pydantic", specifier = ">=2.7,<3" },
     { name = "python-multipart", marker = "extra == 'web'", specifier = "==0.0.34" },

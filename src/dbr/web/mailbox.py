@@ -1,4 +1,5 @@
-"""The Mailbox page's form: the broker mailbox's servers, address and app password.
+"""The Mailbox page's password form: the broker mailbox's servers, address, app password
+and folder. (An Outlook.com mailbox signs in with Microsoft instead: ``dbr.web.outlook``.)
 
 The password is read from the post and handed on, never kept on the form object, so a
 form shown again (after an error) cannot carry it. Error messages name the field and
@@ -11,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from dbr.config import authserv_id, host_name, port_number
+from dbr.config import DEFAULT_FOLDER, authserv_id, host_name, mail_folder, port_number
 from dbr.mail.vault import MailboxSettings, StoredMailbox
 from dbr.web.family import plain_address
 
@@ -33,7 +34,7 @@ MAX_FIELD = 253
 HINTS = {
     "SMTPAuthenticationError": "The server refused the login. For Gmail, use an app "
     "password (2-Step Verification must be on), not the account's own password.",
-    "IMAP4.error": "The server refused the login or the Inbox. For Gmail, use an app "
+    "IMAP4.error": "The server refused the login or the folder. For Gmail, use an app "
     "password and check that IMAP is on.",
     "StartTlsMissing": "The server offers no STARTTLS on this port. Use 587 (STARTTLS) "
     "or 465 (TLS).",
@@ -55,6 +56,7 @@ class MailboxForm:
     imap_host: str = ""
     imap_port: str = ""
     authserv_id: str = ""
+    folder: str = DEFAULT_FOLDER
     use_as_reply: bool = True
     errors: list[str] = field(default_factory=list)
 
@@ -71,6 +73,7 @@ class MailboxForm:
         if imap is not None:
             form.imap_host, form.imap_port = imap.host, str(imap.port)
             form.authserv_id = imap.authserv_id or ""
+            form.folder = imap.folder
         shown = {
             "smtp_host": form.smtp_host,
             "smtp_port": form.smtp_port,
@@ -99,6 +102,7 @@ class MailboxForm:
                 imap_host=text("imap_host").strip(),
                 imap_port=text("imap_port").strip(),
                 authserv_id=text("authserv_id").strip(),
+                folder=text("folder").strip() or DEFAULT_FOLDER,
                 use_as_reply=text("use_as_reply") == "1",
             ),
             text("password"),
@@ -131,6 +135,11 @@ def parse_mailbox(form: MailboxForm, password: str) -> tuple[MailboxSettings | N
     elif not plain_address(form.address):
         errors.append("address: one plain email address, like removals@example.test")
     secret = _password(form, password, errors)
+    folder = DEFAULT_FOLDER
+    try:
+        folder = mail_folder(form.folder, "folder")
+    except ValueError as exc:
+        errors.append(str(exc).replace("folder ", "folder: ", 1))
     if form.provider == "gmail":
         servers: dict[str, Any] = dict(GMAIL)
     else:
@@ -166,6 +175,7 @@ def parse_mailbox(form: MailboxForm, password: str) -> tuple[MailboxSettings | N
             address=form.address,
             password=secret,
             authserv_id=servers["authserv_id"],
+            folder=folder,
         ),
         [],
     )

@@ -307,8 +307,10 @@ ensure_role() {
 
 say "== Roles"
 ids=""
-# Key Vault Secrets Officer is for the web UI's identity on the mail vault only (it
-# saves the mailbox settings); the key-vaults stack grants it nowhere else.
+# Key Vault Secrets Officer is for the web UI's identity on the mail vault (it saves the
+# mailbox settings) and the job's identity on the mail vault's dbr-mail-oauth secret
+# only (a job writes back a refreshed Outlook.com sign-in token); the key-vaults stack
+# grants it nowhere else.
 for r in "AcrPull" "AcrPush" "Key Vault Secrets User" "Key Vault Secrets Officer" "Cognitive Services OpenAI User"; do
   ids="${ids:+${ids},}$(role_id "${r}")"
 done
@@ -414,6 +416,8 @@ fi
 ENV_VARS="repositories/${REPO_ID}/environments/${ENVIRONMENT}/variables"
 ensure_var "${ENV_VARS}" ACR_NAME "${ACR_NAME}" set
 ensure_var "${ENV_VARS}" WEB_SECRETS_READY false absent
+# The owner sets it to true after the first Outlook.com sign-in (docs/DEPLOY.md).
+ensure_var "${ENV_VARS}" MAIL_OAUTH_READY false absent
 REPO_VARS="repos/${REPO}/actions/variables"
 ensure_var "${REPO_VARS}" TFSTATE_RESOURCE_GROUP "${STATE_RG}" set
 ensure_var "${REPO_VARS}" TFSTATE_STORAGE_ACCOUNT "${STATE_ACCOUNT}" set

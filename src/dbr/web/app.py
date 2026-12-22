@@ -12,6 +12,9 @@ household's own sending switch, the brokers turned off and the letter wording; s
 the data directory; and the mailbox settings, to the mail Key Vault only (never to
 disk), after a connection check that logs in to the mail servers and leaves without
 sending or reading a message. A password is never shown back, logged or kept on disk.
+An Outlook.com mailbox is connected with Microsoft's device code sign-in
+(``dbr.web.outlook``): the started sign-in is kept in a 0600 file in the data directory
+until it finishes, and the refresh token goes to the mail Key Vault only, never shown.
 
 The Sending page sets only the household's key of the two-key send gate
 (``dbr.gate.SendGate``): on, after the owner ticks that they read the letter previews
@@ -51,6 +54,7 @@ from jinja2 import Environment, FileSystemLoader
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+import dbr.mail.oauth as mail_oauth
 from dbr.catalog import load_catalog
 from dbr.config import Settings
 from dbr.evidence import EvidenceLog
@@ -75,17 +79,28 @@ from dbr.household_settings import (
 )
 from dbr.ledger import DAILY_LIMIT
 from dbr.letters import MAX_CHARS, MAX_LINES, LetterWording, check_wording
+from dbr.locks import LockHeld, exclusive
+from dbr.mail.check import BUSY as CHECK_BUSY
 from dbr.mail.check import CheckBusy, CheckResult, check_mailbox
+from dbr.mail.check import running as check_running
+from dbr.mail.oauth import IMAP_HOST as OUTLOOK_IMAP_HOST
+from dbr.mail.oauth import SCOPES, AppFactory, TokenProvider, error_code
+from dbr.mail.oauth import SMTP_HOST as OUTLOOK_SMTP_HOST
 from dbr.mail.vault import (
     IMAP_SECRET,
+    OAUTH_SECRET,
     SMTP_SECRET,
-    MailboxSettings,
+    MailSettingsInvalid,
     MailVaultError,
+    OutlookMailbox,
     SecretStore,
     StoredMailbox,
+    disconnect_outlook,
+    parse_oauth,
     read_stored,
     same_servers,
     save_mailbox,
+    save_outlook,
     store_for,
 )
 from dbr.models import Broker, BrokerTier, Consent, Household, LetterMode
@@ -103,6 +118,18 @@ from dbr.web.family import (
     remove_member,
 )
 from dbr.web.mailbox import GMAIL, HINTS, MailboxForm, parse_mailbox
+from dbr.web.outlook import (
+    OUTLOOK_HINTS,
+    OutlookForm,
+    PendingSignin,
+    clear_pending,
+    lock_path,
+    parse_outlook,
+    pending_from_flow,
+    read_pending,
+    signin_key,
+    write_pending,
+)
 from dbr.web.security import Csrf, Guard, PersonIds
 from dbr.web.settings import AuthMode, WebSettings
 from dbr.web.status import (
@@ -164,7 +191,15 @@ class Context:
     flows: set[str]
 
 
-MailCheck = Callable[[MailboxSettings], Awaitable[CheckResult]]
+MailCheck = Callable[..., Awaitable[CheckResult]]
+# Shown after Disconnect Outlook. Key Vault keeps the secret's earlier versions, so the
+# owner also revokes the app at Microsoft.
+DISCONNECTED_NOTE = (
+    "Outlook.com is disconnected: the stored sign-in no longer holds a refresh token, and "
+    "no mailbox is set up. Also remove the app's access in your Microsoft account "
+    "(account.microsoft.com, Privacy, Apps and services): Key Vault keeps earlier "
+    "versions of the secret, and that is what ends the sign-in for good."
+)
 # The variables to set for the mailbox instead, where there is no mail vault (local use).
 MAIL_ENV_VARS = [
     "DBR_SMTP_HOST",
@@ -176,6 +211,7 @@ MAIL_ENV_VARS = [
     "DBR_IMAP_USERNAME",
     "DBR_IMAP_PASSWORD",
     "DBR_IMAP_AUTHSERV_ID",
+    "DBR_IMAP_FOLDER",
 ]
 
 
@@ -250,12 +286,18 @@ def create_app(
     secret_store: SecretStore | None = None,
     mail_check: MailCheck = check_mailbox,
     clock: Callable[[], datetime] | None = None,
+    outlook_app: AppFactory | None = None,
+    check_busy: Callable[[], bool] = check_running,
 ) -> Any:
     """Build the app. ``web`` defaults to ``WebSettings.from_env()``, which refuses to
     start in entra mode without ``DBR_WEB_SECRET``. ``secret_store`` defaults to the
     mail vault named by ``DBR_MAIL_VAULT_URI`` (none without it); ``mail_check`` to the
-    real connection check; ``clock`` to the current UTC time. Tests pass fakes."""
+    real connection check; ``clock`` to the current UTC time; ``outlook_app`` to an msal
+    public client for Microsoft sign-in; ``check_busy`` to whether a connection check is
+    still running. Tests pass fakes."""
     web = web or WebSettings.from_env()
+    # Looked up now, not at import, so a test's replacement of public_app counts.
+    microsoft: AppFactory = outlook_app or mail_oauth.public_app
     store_problem: str | None = None
     if secret_store is None:
         secret_store, store_problem = _mail_store(settings)
@@ -579,36 +621,91 @@ def create_app(
         """Each side's secret: set or not, and when it was last saved. Never a value."""
         if secret_store is None:
             return [], None
-        sides = (("SMTP", SMTP_SECRET), ("IMAP", IMAP_SECRET))
+        sides = (
+            ("SMTP", SMTP_SECRET),
+            ("IMAP", IMAP_SECRET),
+            ("Microsoft sign-in", OAUTH_SECRET),
+        )
+        store = secret_store
         try:
-            found = await asyncio.to_thread(secret_store.status, [n for _, n in sides])
+            found = await asyncio.to_thread(store.status, [n for _, n in sides])
+            signed_in = found.get(OAUTH_SECRET) is not None and await asyncio.to_thread(
+                oauth_connected, store
+            )
         except MailVaultError as exc:
             return [], f"The mail vault could not be read ({exc.kind}). Nothing was changed."
         rows = []
         for side, name in sides:
             when = found.get(name)
             at = when.strftime("%Y-%m-%d %H:%M UTC") if when else None
-            rows.append({"side": side, "name": name, "set": when is not None, "at": at})
+            state = "set" if when is not None else "not set"
+            if name == OAUTH_SECRET and when is not None and not signed_in:
+                state = "disconnected"  # saved, but holds no refresh token
+            rows.append(
+                {"side": side, "name": name, "set": state == "set", "state": state, "at": at}
+            )
         return rows, None
 
+    def oauth_connected(store: SecretStore) -> bool:
+        """Whether ``dbr-mail-oauth`` holds a live sign-in (blocking). The token stays
+        here; only the answer leaves."""
+        try:
+            return parse_oauth(store.get(OAUTH_SECRET)) is not None
+        except MailSettingsInvalid:
+            return False
+
+    def household_key(ctx: Context) -> str:
+        return signin_key(ctx.household.id if ctx.household else None)
+
     async def mailbox_page(
-        request: Request, form: MailboxForm, status: int = 200, **extra: Any
+        request: Request,
+        form: MailboxForm,
+        status: int = 200,
+        *,
+        outlook: OutlookForm | None = None,
+        **extra: Any,
     ) -> Response:
         ctx = context()
         rows, problem = await vault_status()
+        key = household_key(ctx)
+        # Read without the lock, so nothing is deleted here: a sign-in started meanwhile
+        # could be lost. An expired one is deleted only if the lock is free at once.
+        pending, expired = read_pending(settings.data_dir, key, now().timestamp(), delete=False)
+        if expired:
+            await asyncio.to_thread(drop_expired, key)
         data = {
             "ctx": ctx,
             "form": form,
+            "outlook": outlook or OutlookForm(),
+            "pending": pending,
+            "pending_expired": expired,
+            "pending_until": (
+                _when(datetime.fromtimestamp(pending.expires_at, UTC)) if pending else None
+            ),
             "rows": rows,
+            "outlook_connected": any(
+                r["name"] == OAUTH_SECRET and r["state"] == "set" for r in rows
+            ),
             "store": secret_store is not None,
             "store_problem": store_problem,
             "vault_problem": problem,
             "gmail": GMAIL,
+            "outlook_hosts": {"smtp": OUTLOOK_SMTP_HOST, "imap": OUTLOOK_IMAP_HOST},
             "env_vars": MAIL_ENV_VARS,
             "version": file_version(household_path),
             **extra,
         }
         return render(request, "settings_mailbox.html", data, status_code=status)
+
+    def drop_expired(key: str) -> None:
+        """Delete an expired pending sign-in, holding its lock; skipped when the lock is
+        held (the next step that holds it deletes it). Read again under the lock, so a
+        sign-in started meanwhile is kept. Blocking: run in a thread."""
+        try:
+            with exclusive(lock_path(settings.data_dir, key), wait=0):
+                read_pending(settings.data_dir, key, now().timestamp())
+        except (LockHeld, OSError):
+            pass
 
     async def stored_mailbox() -> StoredMailbox:
         """Both sides as stored (raises MailVaultError). The values stay on the server:
@@ -620,16 +717,31 @@ def create_app(
     async def mailbox_settings(request: Request) -> Response:
         saved = request.query_params.get("saved") == "1"
         form = MailboxForm()
+        outlook = OutlookForm()
         notes: list[str] = []
+        if request.query_params.get("disconnected") == "1":
+            notes.append(DISCONNECTED_NOTE)
+        if request.query_params.get("reply") == "kept":
+            notes.append(
+                "The household file changed during the sign-in, so its reply address was "
+                "left as it was; change it on Settings, Household."
+            )
         if secret_store is not None:
             try:
                 stored = await stored_mailbox()
             except MailVaultError as exc:
                 notes.append(f"The stored settings could not be read ({exc.kind}).")
             else:
-                form = MailboxForm.from_stored(stored)
+                outlook = OutlookForm.from_stored(stored)
+                if stored.disconnected:
+                    notes.append(
+                        "Outlook.com is disconnected: no mailbox is set up. Connect Outlook "
+                        "again, or save a mailbox with an app password."
+                    )
+                elif not stored.outlook:
+                    form = MailboxForm.from_stored(stored)
                 notes.extend(f"{p}; save the mailbox again." for p in stored.problems)
-        return await mailbox_page(request, form, saved=saved, notes=notes)
+        return await mailbox_page(request, form, outlook=outlook, saved=saved, notes=notes)
 
     @app.post("/settings/mailbox", response_class=HTMLResponse)
     async def save_mailbox_settings(request: Request) -> Response:
@@ -704,6 +816,249 @@ def create_app(
             if updated is not None:
                 write(updated)
         return RedirectResponse("/settings/mailbox?saved=1", status_code=303)
+
+    # --- settings: mailbox, Outlook.com (Microsoft sign-in) ----------------------------
+
+    def outlook_page(
+        request: Request, outlook: OutlookForm, status: int, **extra: Any
+    ) -> Awaitable[Response]:
+        return mailbox_page(request, MailboxForm(), status, outlook=outlook, **extra)
+
+    def locked(key: str, change: Callable[[], None]) -> None:
+        """Run ``change`` holding the pending sign-in's lock (waits a little; blocking,
+        so run it in a thread)."""
+        with exclusive(lock_path(settings.data_dir, key), wait=5.0):
+            change()
+
+    def poll(pending: PendingSignin) -> Any:
+        """Ask Microsoft once whether the sign-in is done (msal's loop is cut to one
+        round by ``exit_condition``). Blocking: run in a thread."""
+        app_ = microsoft(pending.mailbox.client_id)
+        return app_.acquire_token_by_device_flow(pending.flow, exit_condition=lambda _: True)
+
+    def start_flow(client_id: str) -> Any:
+        return microsoft(client_id).initiate_device_flow(scopes=list(SCOPES))
+
+    @app.post("/settings/mailbox/outlook/connect", response_class=HTMLResponse)
+    async def connect_outlook(request: Request) -> Response:
+        posted = await checked_form(request)
+        outlook = OutlookForm.from_post(posted)
+        if secret_store is None:
+            outlook.errors = ["Saving needs the mail Key Vault, on Azure. Nothing was started."]
+            return await outlook_page(request, outlook, 409)
+        mailbox, errors = parse_outlook(outlook)
+        ctx = context()
+        if outlook.use_as_reply:
+            if ctx.household is None:
+                errors.append(
+                    "use_as_reply: the household file could not be read; untick it or "
+                    "fix the file first"
+                )
+            elif stale(posted):
+                outlook.errors = [STALE]
+                return await outlook_page(request, outlook, 409)
+        if mailbox is None or errors:
+            outlook.errors = errors
+            return await outlook_page(request, outlook, 400)
+        failure: str | None = None
+        flow: Any = None
+        try:
+            flow = await asyncio.to_thread(start_flow, mailbox.client_id)
+        except Exception as exc:  # noqa: BLE001 - only the class is shown
+            failure = type(exc).__name__
+        if failure is not None:
+            outlook.errors = [f"Microsoft sign-in could not start ({failure}). Nothing was saved."]
+            return await outlook_page(request, outlook, 502)
+        pending = pending_from_flow(
+            mailbox,
+            flow,
+            now=now().timestamp(),
+            use_as_reply=outlook.use_as_reply,
+            household_version=file_version(household_path),
+        )
+        del flow
+        if pending is None:
+            outlook.errors = [
+                "Microsoft did not start a sign-in on its own sign-in address. Check the "
+                "client ID and that the app allows public client flows. Nothing was saved."
+            ]
+            return await outlook_page(request, outlook, 502)
+        key = household_key(ctx)
+        try:
+            await asyncio.to_thread(
+                locked, key, lambda: write_pending(settings.data_dir, key, pending)
+            )
+        except LockHeld:
+            outlook.errors = ["A sign-in step is already running; try again shortly."]
+            return await outlook_page(request, outlook, 429)
+        except OSError as exc:
+            outlook.errors = [
+                f"The sign-in could not be kept ({type(exc).__name__}). Nothing was saved."
+            ]
+            return await outlook_page(request, outlook, 500)
+        return RedirectResponse("/settings/mailbox", status_code=303)
+
+    @app.post("/settings/mailbox/outlook/cancel", response_class=HTMLResponse)
+    async def cancel_outlook(request: Request) -> Response:
+        await checked_form(request)
+        key = household_key(context())
+        try:
+            await asyncio.to_thread(locked, key, lambda: clear_pending(settings.data_dir, key))
+        except LockHeld:
+            return await outlook_page(
+                request,
+                OutlookForm(errors=["A sign-in step is already running; try again shortly."]),
+                429,
+            )
+        return RedirectResponse("/settings/mailbox", status_code=303)
+
+    @app.post("/settings/mailbox/outlook/disconnect", response_class=HTMLResponse)
+    async def disconnect_outlook_route(request: Request) -> Response:
+        """Overwrite the stored Microsoft sign-in with one that holds no refresh token
+        and drop any sign-in in progress. The SMTP and IMAP documents stay as they are,
+        and without a sign-in an Outlook.com side is not set up."""
+        await checked_form(request)
+        if secret_store is None:
+            outlook = OutlookForm(errors=["Disconnecting needs the mail Key Vault, on Azure."])
+            return await outlook_page(request, outlook, 409)
+        store = secret_store
+        key = household_key(context())
+
+        def change() -> None:
+            # Under the pending sign-in's lock, so a Finish cannot save a new sign-in
+            # between the two steps.
+            disconnect_outlook(store)
+            clear_pending(settings.data_dir, key)
+
+        try:
+            await asyncio.to_thread(locked, key, change)
+        except LockHeld:
+            outlook = OutlookForm(errors=["A sign-in step is already running; try again shortly."])
+            return await outlook_page(request, outlook, 429)
+        except MailVaultError as exc:
+            outlook = OutlookForm(errors=[f"The mail vault refused the change: {exc}. Try again."])
+            return await outlook_page(request, outlook, 502)
+        return RedirectResponse("/settings/mailbox?disconnected=1", status_code=303)
+
+    @app.post("/settings/mailbox/outlook/finish", response_class=HTMLResponse)
+    async def finish_outlook(request: Request) -> Response:
+        await checked_form(request)
+        if secret_store is None:
+            outlook = OutlookForm(errors=["Saving needs the mail Key Vault, on Azure."])
+            return await outlook_page(request, outlook, 409)
+        key = household_key(context())
+        try:
+            # Held until the end, so a double click cannot redeem the code twice.
+            with exclusive(lock_path(settings.data_dir, key), wait=0, keep_fresh=True):
+                return await finish_signin(request, key)
+        except LockHeld:
+            outlook = OutlookForm(errors=["A sign-in step is already running; try again shortly."])
+            return await outlook_page(request, outlook, 429)
+
+    async def finish_signin(request: Request, key: str) -> Response:
+        """The Finish step, holding the pending sign-in's lock."""
+        assert secret_store is not None
+        pending, expired = await asyncio.to_thread(
+            read_pending, settings.data_dir, key, now().timestamp()
+        )
+        if pending is None:
+            why = "The sign-in expired" if expired else "No sign-in is waiting"
+            outlook = OutlookForm(errors=[f"{why}. Press Connect Outlook to start again."])
+            return await outlook_page(request, outlook, 409)
+        box = pending.mailbox
+        outlook = OutlookForm(
+            client_id=box.client_id,
+            sign_in=box.sign_in,
+            from_address=box.from_address,
+            folder=box.folder,
+            authserv_id=box.authserv_id or "",
+            use_as_reply=pending.use_as_reply,
+        )
+        if check_busy():
+            # Before the poll: once Microsoft has redeemed the device code, a busy check
+            # would throw its refresh token away. The sign-in is kept for another press.
+            outlook.errors = [f"{CHECK_BUSY}. Nothing was saved; press Finish sign-in again."]
+            return await outlook_page(request, outlook, 429)
+        failure: str | None = None
+        result: Any = None
+        try:
+            result = await asyncio.to_thread(poll, pending)
+        except Exception as exc:  # noqa: BLE001 - only the class is shown
+            failure = type(exc).__name__
+        if failure is not None:
+            outlook.errors = [f"Microsoft could not be asked ({failure}). Press Finish again."]
+            return await outlook_page(request, outlook, 502)
+        token = result.get("refresh_token") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or "access_token" not in result:
+            code = error_code(result)
+            if code in ("authorization_pending", "slow_down"):
+                # msal noted the attempt in the flow; keep it for the next press.
+                await asyncio.to_thread(write_pending, settings.data_dir, key, pending)
+                return await outlook_page(request, outlook, 200, not_yet=True)
+            await asyncio.to_thread(clear_pending, settings.data_dir, key)
+            outlook.errors = [
+                f"The sign-in did not finish ({code}). Nothing was saved; press Connect "
+                "Outlook to start again."
+            ]
+            return await outlook_page(request, outlook, 400, hint=OUTLOOK_HINTS.get(code))
+        # The device code is spent: whatever happens next, the sign-in is over.
+        await asyncio.to_thread(clear_pending, settings.data_dir, key)
+        claims = result.get("id_token_claims")
+        who = claims.get("preferred_username") if isinstance(claims, dict) else None
+        del result
+        if not isinstance(who, str) or who.strip().lower() != box.sign_in.lower():
+            outlook.errors = [
+                "Microsoft signed in another account than the sign-in address entered. "
+                "Nothing was saved; sign in with that account."
+            ]
+            return await outlook_page(request, outlook, 400)
+        if not isinstance(token, str) or not token:
+            outlook.errors = [
+                "Microsoft gave no refresh token: the app registration needs the "
+                "offline_access permission. Nothing was saved."
+            ]
+            return await outlook_page(request, outlook, 400)
+        mailbox: OutlookMailbox = dataclasses.replace(box, refresh_token=token)
+        del token
+        tokens = TokenProvider(mailbox.grant, app_factory=microsoft)
+        try:
+            checked = await mail_check(mailbox, tokens)
+        except CheckBusy as exc:
+            outlook.errors = [f"{exc}. Nothing was saved; connect Outlook again."]
+            return await outlook_page(request, outlook, 429)
+        if not checked.ok:
+            failures = [
+                {"side": side, "error": error, "hint": OUTLOOK_HINTS.get(error)}
+                for side, error in (
+                    ("Microsoft sign-in", checked.token),
+                    ("SMTP", checked.smtp),
+                    ("IMAP", checked.imap),
+                )
+                if error is not None
+            ]
+            outlook.errors = ["The connection check failed. Nothing was saved."]
+            return await outlook_page(request, outlook, 400, failures=failures)
+        # The check may have been handed a new refresh token: save the newest.
+        mailbox = dataclasses.replace(mailbox, refresh_token=tokens.grant.refresh_token)
+        del tokens
+        try:
+            await asyncio.to_thread(save_outlook, secret_store, mailbox)
+        except MailVaultError as exc:
+            again = "" if exc.hint else " Connect Outlook again."
+            outlook.errors = [f"The mail vault refused the change: {exc}.{again}"]
+            return await outlook_page(request, outlook, 502)
+        del mailbox
+        target = "/settings/mailbox?saved=1"
+        household = context().household if pending.use_as_reply else None
+        if household is not None and household.contact_email != box.from_address:
+            if file_version(household_path) != pending.household_version:
+                target += "&reply=kept"
+            else:
+                reply = HouseholdForm(household.residence_state, box.from_address)
+                updated, _ = apply_household(household, reply)
+                if updated is not None:
+                    write(updated)
+        return RedirectResponse(target, status_code=303)
 
     # --- run now and schedule ---------------------------------------------------------
 

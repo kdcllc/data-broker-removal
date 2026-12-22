@@ -6,6 +6,10 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from dbr.mail.oauth import OAuthGrant
 
 _PORT = re.compile(r"[0-9]{1,5}")  # ASCII digits only: int() also takes "+465" and "４６５"
 _HOSTLIKE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$")
@@ -64,6 +68,25 @@ def authserv_id(value: str | None, name: str) -> str | None:
     return _authserv_id(value, name)
 
 
+DEFAULT_FOLDER = "INBOX"
+MAX_FOLDER = 200
+
+
+def mail_folder(value: str | None, name: str) -> str:
+    """An IMAP folder name (``INBOX`` when empty). Printable ASCII only: no control
+    characters, line breaks or NUL, at most ``MAX_FOLDER`` characters. The message
+    names the setting only, never the value. ``dbr.mail.imap.mailbox_argument`` quotes
+    it for SELECT and EXAMINE."""
+    text = (value or "").strip()
+    if not text:
+        return DEFAULT_FOLDER
+    if len(text) > MAX_FOLDER:
+        raise ValueError(f"{name} must be at most {MAX_FOLDER} characters")
+    if not all(" " <= c <= "~" for c in text):
+        raise ValueError(f"{name} must be plain ASCII letters, digits and punctuation")
+    return text
+
+
 def _vault_uri(value: str | None) -> str | None:
     """The mail Key Vault's address: https and a host name only. Not a secret."""
     text = (value or "").strip()
@@ -98,6 +121,16 @@ class Settings:
     # Authentication-Results header. Only that server's verdicts are trusted; without it
     # every broker mail is unverified and no confirmation link is opened.
     imap_authserv_id: str | None = None
+    # The folder the inbox reads (DBR_IMAP_FOLDER, or the vault's IMAP document): an
+    # Outlook rule can move broker replies into a folder of their own. Read-only.
+    imap_folder: str = DEFAULT_FOLDER
+    # The From address and envelope sender, when it is not the household's reply
+    # address (an Outlook.com alias of the signed-in account). Set from the vault only.
+    smtp_from: str | None = None
+    # Microsoft sign-in (OAuth2) for an Outlook.com mailbox, read from the mail vault
+    # (``dbr.mail.vault``): the login is then XOAUTH2 with a token, never a password.
+    smtp_oauth: OAuthGrant | None = field(default=None, repr=False, compare=False)
+    imap_oauth: OAuthGrant | None = field(default=None, repr=False, compare=False)
     # The mail Key Vault the web UI saves the mailbox settings to and the jobs read them
     # from with their managed identity. Not a secret; None outside Azure.
     mail_vault_uri: str | None = None
@@ -130,6 +163,7 @@ class Settings:
             imap_username=e.get("DBR_IMAP_USERNAME") or smtp_username,
             imap_password=e.get("DBR_IMAP_PASSWORD") or smtp_password,
             imap_authserv_id=_authserv_id(e.get("DBR_IMAP_AUTHSERV_ID")),
+            imap_folder=mail_folder(e.get("DBR_IMAP_FOLDER"), "DBR_IMAP_FOLDER"),
             mail_vault_uri=_vault_uri(e.get("DBR_MAIL_VAULT_URI")),
             catalog_file=Path(catalog) if (catalog := e.get("DBR_CATALOG_FILE")) else None,
         )

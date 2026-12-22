@@ -1,6 +1,7 @@
 """Reading the household's alias mailbox. Strictly read-only.
 
-``ImapReader`` opens INBOX with ``select(readonly=True)`` and fetches with
+``ImapReader`` opens one folder (``INBOX`` unless configured: an Outlook rule may move
+broker replies into a folder of their own) with ``select(readonly=True)`` and fetches with
 ``BODY.PEEK[]``, so no message is ever marked seen, flagged, moved or deleted. It works
 by UID: each run asks only for messages after the last UID the Inbox agent saved, oldest
 first, at most ``MAX_PER_RUN`` of them, and stops at the first one whose FETCH fails so
@@ -9,6 +10,9 @@ is checked with ``UID SEARCH UID <set>`` in batches of ``SEARCH_BATCH``, and onl
 the server says do not exist are reported ``missing``. Every answer carries the
 mailbox's UIDVALIDITY from the SELECT response. ``DirectoryMailbox`` reads ``*.eml``
 files for tests and dry runs.
+
+The login is a password, or SASL XOAUTH2 with an access token for an Outlook.com
+mailbox (``dbr.mail.oauth``; the user is the signed-in account).
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import imaplib
+import re
 import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,7 +28,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from dbr.config import DEFAULT_FOLDER, mail_folder
 from dbr.mail import MailError
+from dbr.mail.oauth import TokenProvider, xoauth2
 
 if TYPE_CHECKING:
     from dbr.config import Settings
@@ -62,20 +69,65 @@ class MailboxReader(Protocol):
         ...
 
 
+_ATOM = re.compile(r"[A-Za-z0-9_./&-]+")
+
+
+def mailbox_argument(name: str) -> str:
+    """``name`` as the mailbox argument of SELECT or EXAMINE: checked with
+    ``dbr.config.mail_folder`` (printable ASCII, no line break, length cap), ``&``
+    written as ``&-`` (modified UTF-7, RFC 3501 5.1.3), and quoted, with backslashes
+    and double quotes escaped, unless it is a plain atom such as ``INBOX``. Raises
+    ValueError, naming no value."""
+    checked = mail_folder(name, "folder").replace("&", "&-")
+    if _ATOM.fullmatch(checked):
+        return checked
+    escaped = checked.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _login(conn: Any, username: str, password: str | None, tokens: TokenProvider | None) -> None:
+    """Log in with the password, or with XOAUTH2 (the user is the signed-in account)."""
+    if tokens is None:
+        if password is None:
+            raise ValueError("the login needs a password")
+        conn.login(username, password)
+        return
+    token = tokens.access_token()
+    calls = 0
+
+    def respond(_challenge: bytes) -> bytes:
+        # The first continuation asks for the credentials; a second one carries the
+        # server's error, answered with an empty line, after which it refuses (NO).
+        nonlocal calls
+        calls += 1
+        return xoauth2(username, token).encode() if calls == 1 else b""
+
+    conn.authenticate("XOAUTH2", respond)
+
+
 @contextmanager
 def opened_read_only(
-    host: str, port: int, username: str, password: str, mailbox: str, timeout_s: float
+    host: str,
+    port: int,
+    username: str,
+    password: str | None,
+    mailbox: str,
+    timeout_s: float,
+    *,
+    tokens: TokenProvider | None = None,
 ) -> Iterator[Any]:
-    """An IMAP session over implicit TLS with a certificate-verifying context, logged in,
-    with ``mailbox`` selected read-only; LOGOUT when the block ends.
+    """An IMAP session over implicit TLS with a certificate-verifying context, logged in
+    (a password, or XOAUTH2 with ``tokens``), with ``mailbox`` selected read-only; LOGOUT
+    when the block ends.
 
     Shared by the reader and the web UI's connection check (``dbr.mail.check``), so
     both follow the same TLS and read-only rules."""
+    argument = mailbox_argument(mailbox)  # checked before anything is opened
     context = ssl.create_default_context()
     conn = imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=timeout_s)
     try:
-        conn.login(username, password)
-        typ, _ = conn.select(mailbox, readonly=True)
+        _login(conn, username, password, tokens)
+        typ, _ = conn.select(argument, readonly=True)
         if typ != "OK":
             raise MailError("could not open the mailbox read-only")
         yield conn
@@ -111,19 +163,24 @@ class DirectoryMailbox:
 
 
 class ImapReader:
-    """IMAP over implicit TLS with a certificate-verifying context. Read-only."""
+    """IMAP over implicit TLS with a certificate-verifying context. Read-only. With
+    ``tokens`` the login is XOAUTH2 as ``username`` and ``password`` is not used."""
 
     def __init__(
         self,
         host: str,
         port: int,
         username: str,
-        password: str,
+        password: str | None,
         *,
-        mailbox: str = "INBOX",
+        mailbox: str = DEFAULT_FOLDER,
         limit: int = MAX_PER_RUN,
         timeout_s: float = 30.0,
+        tokens: TokenProvider | None = None,
     ) -> None:
+        if tokens is None and not password:
+            raise ValueError("a password or a token provider is needed")
+        mailbox_argument(mailbox)  # refuse a folder name that is not valid now
         self.host = host
         self.port = port
         self.username = username
@@ -131,17 +188,35 @@ class ImapReader:
         self.mailbox = mailbox
         self.limit = limit
         self.timeout_s = timeout_s
+        self._tokens = tokens
 
     def __repr__(self) -> str:
         return f"ImapReader(host={self.host!r}, port={self.port})"
 
     @classmethod
     def from_settings(cls, settings: Settings) -> ImapReader | None:
-        """The alias mailbox's reader, or None until host and login are all set."""
+        """The alias mailbox's reader, or None until host and login are all set. It
+        reads ``settings.imap_folder``; with a Microsoft sign-in
+        (``settings.imap_oauth``) it logs in with XOAUTH2."""
+        if settings.imap_oauth is not None:
+            if not (settings.imap_host and settings.imap_username):
+                return None
+            return cls(
+                settings.imap_host,
+                settings.imap_port,
+                settings.imap_username,
+                None,
+                mailbox=settings.imap_folder,
+                tokens=TokenProvider(settings.imap_oauth),
+            )
         if not (settings.imap_host and settings.imap_username and settings.imap_password):
             return None
         return cls(
-            settings.imap_host, settings.imap_port, settings.imap_username, settings.imap_password
+            settings.imap_host,
+            settings.imap_port,
+            settings.imap_username,
+            settings.imap_password,
+            mailbox=settings.imap_folder,
         )
 
     async def fetch_new(self, since_uid: int) -> FetchBatch:
@@ -201,7 +276,13 @@ class ImapReader:
 
     def _read(self, read: Any, arg: Any) -> FetchBatch:
         with opened_read_only(
-            self.host, self.port, self.username, self._password, self.mailbox, self.timeout_s
+            self.host,
+            self.port,
+            self.username,
+            self._password,
+            self.mailbox,
+            self.timeout_s,
+            tokens=self._tokens,
         ) as conn:
             validity = self._uidvalidity(conn)
             batch: FetchBatch = read(conn, arg)
