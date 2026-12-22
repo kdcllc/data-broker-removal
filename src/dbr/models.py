@@ -251,6 +251,7 @@ class SearchStatus(StrEnum):
     BLOCKED = "blocked"  # a bot check or block page: not solved, not retried
     NO_FLOW = "no_flow"  # no verified search flow for this broker yet
     ERROR = "error"  # anything else went wrong; details stay out of records
+    NOT_DUE = "not_due"  # not searched this cycle: its re-scan gap has not passed
 
 
 class SearchOutcome(_Record):

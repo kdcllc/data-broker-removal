@@ -23,6 +23,8 @@ profiles/
 data/
 evidence/
 checkpoints/
+captures/
+flows.draft.yaml
 *.jsonl
 *.pem
 *.key

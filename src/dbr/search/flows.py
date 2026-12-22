@@ -14,6 +14,8 @@ outcome), so a bad flow can never send the browser anywhere else.
 from __future__ import annotations
 
 import re
+from datetime import date
+from enum import StrEnum
 from importlib import resources
 from pathlib import Path
 from string import Formatter
@@ -116,6 +118,32 @@ class SearchFlow(BaseModel):
         return self.url_template.format_map({k: quote(v, safe="") for k, v in values.items()})
 
 
+class SkipReason(StrEnum):
+    CAPTCHA = "captcha"
+    LOGIN = "login"
+    BLOCKED = "blocked"
+    PAYWALL = "paywall"
+    NO_SEARCH = "no_search"
+
+
+class SkippedBroker(BaseModel):
+    """A broker whose search page could not be captured: recorded, never searched."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    broker_id: Slug
+    reason: SkipReason
+    checked: date
+    note: str = Field(default="", max_length=200)
+
+    @field_validator("note")
+    @classmethod
+    def _single_line(cls, v: str) -> str:
+        if "\n" in v or "\r" in v:
+            raise ValueError("note must be a single line")
+        return v
+
+
 def host_allowed(url: str, domain: str) -> bool:
     """True when ``url`` is https on ``domain`` or one of its subdomains."""
     if _unsafe_chars(url):
@@ -146,10 +174,7 @@ def resolve_link(link: str | None, page_url: str, domain: str) -> str:
     return page_url
 
 
-def load_flows(
-    path: Path | None = None, brokers: list[Broker] | None = None
-) -> dict[str, SearchFlow]:
-    """Read flows (bundled by default). With ``brokers``, check each against the catalog."""
+def _read_raw(path: Path | None) -> dict:
     if path is None:
         text = resources.files("dbr.catalog").joinpath("search_flows.yaml").read_text("utf-8")
     else:
@@ -160,12 +185,46 @@ def load_flows(
         raise ValueError("search flows file is not valid YAML") from exc
     if not isinstance(raw, dict):
         raise ValueError("search flows file must be a mapping with a 'flows' list")
+    return raw
+
+
+def _skipped_from(raw: dict) -> dict[str, SkippedBroker]:
+    skipped: dict[str, SkippedBroker] = {}
+    for item in raw.get("skipped") or []:
+        entry = SkippedBroker.model_validate(item)
+        if entry.broker_id in skipped:
+            raise ValueError(f"duplicate skipped broker {entry.broker_id}")
+        skipped[entry.broker_id] = entry
+    return skipped
+
+
+def load_skipped(
+    path: Path | None = None, brokers: list[Broker] | None = None
+) -> dict[str, SkippedBroker]:
+    """Read the ``skipped:`` list (bundled file by default). With ``brokers``, check ids."""
+    skipped = _skipped_from(_read_raw(path))
+    if brokers is not None:
+        known = {b.id for b in brokers}
+        for broker_id in skipped:
+            if broker_id not in known:
+                raise ValueError(f"skipped broker {broker_id}: not in the catalog")
+    return skipped
+
+
+def load_flows(
+    path: Path | None = None, brokers: list[Broker] | None = None
+) -> dict[str, SearchFlow]:
+    """Read flows (bundled by default). With ``brokers``, check each against the catalog."""
+    raw = _read_raw(path)
     flows: dict[str, SearchFlow] = {}
     for item in raw.get("flows") or []:
         flow = SearchFlow.model_validate(item)
         if flow.broker_id in flows:
             raise ValueError(f"duplicate search flow for {flow.broker_id}")
         flows[flow.broker_id] = flow
+    both = sorted(set(flows) & set(_skipped_from(raw)))
+    if both:
+        raise ValueError(f"broker {both[0]} is in both flows and skipped")
     if brokers is not None:
         catalog = {b.id: b for b in brokers}
         for flow in flows.values():

@@ -18,6 +18,7 @@ Public interface (``L`` is a ``Ledger``; every change is one locked read-change-
             listing_url: str | None, now) -> QueueResult
     L.settle_queue(person_id, broker_id, outcome: SearchStatus,
                    filed_keys: Collection[str]) -> list[str]     dropped keys
+    L.keep_queued(person_id, broker_id, now) -> int  refresh last_seen_at of queued threads
     L.drop_stale(now) -> list[str]                 queued threads unseen for 45 days
     L.reserve(action: RemovalAction, now, *, response_days: int = 30)
         -> Reservation | Refusal                   Refusal.reason: RefusalReason
@@ -653,6 +654,23 @@ class Ledger:
             for key in gone:
                 _delete(st, key)
             return gone
+
+        return self._change(go)
+
+    def keep_queued(self, person_id: str, broker_id: str, now: datetime) -> int:
+        now = _utc(now)
+
+        def go(st: _State) -> int:
+            n = 0
+            for t in st.threads.values():
+                if (
+                    t.person_id == person_id
+                    and t.broker_id == broker_id
+                    and t.state is ThreadState.QUEUED
+                ):
+                    t.last_seen_at = now
+                    n += 1
+            return n
 
         return self._change(go)
 

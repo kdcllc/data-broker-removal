@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -27,6 +28,7 @@ FIELD_CAP = 200  # characters per text field
 LINK_CAP = 500  # a longer link is dropped (truncating would break it), not cut
 LIST_CAP = 10  # items per list field (locations, phones, relatives)
 TEXT_CAP = 12_000  # characters of page text sent to the model
+BLOCK_STATUSES = frozenset({403, 429})
 
 EXTRACT_INSTRUCTIONS = """\
 You read the visible text of one people-search results page and list the people shown.
@@ -147,6 +149,34 @@ def visible_text(html: str, cap: int = TEXT_CAP) -> str:
     for el in soup(["script", "style", "noscript", "template", "head"]):
         el.decompose()
     return " ".join(soup.get_text(" ").split())[:cap]
+
+
+def markup_marker(html: str, markers: Sequence[str]) -> str | None:
+    """The first configured marker anywhere in the raw (lowercased) HTML, else ``None``."""
+    lowered = html.lower()
+    return next((m for m in markers if m and m in lowered), None)
+
+
+def block_reason(status: int, html: str, markers: Sequence[str], cards: int | None) -> str | None:
+    """Why a page counts as blocked, or ``None``. Reasons hold only a status or a configured marker.
+
+    Order: a blocking status; a marker in the visible text or the ``<title>``; a marker only
+    in markup (scripts, attributes) when the page has no cards (``cards == 0``). ``cards`` of
+    ``None`` is unknown and never blocks on markup alone.
+    """
+    if status in BLOCK_STATUSES:
+        return f"http {status}"
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ").lower() if soup.title else ""
+    visible = visible_text(html, cap=len(html)).lower()
+    for m in markers:
+        if m and (m in visible or m in title):
+            return f'marker "{m}"'
+    if cards == 0:
+        m = markup_marker(html, markers)
+        if m is not None:
+            return f'marker "{m}" (markup)'
+    return None
 
 
 def model_payload(html: str) -> str:

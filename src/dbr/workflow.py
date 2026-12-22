@@ -94,6 +94,8 @@ class ScoutExecutor(Executor):
             )
         result = await self.scout.scan(request)
         for outcome in result.search_outcomes:
+            if outcome.status is SearchStatus.NOT_DUE:
+                continue  # not searched this cycle: no search line
             # Ids, a status and a count: never listing text, names, URLs or page content.
             self.evidence.write(
                 "search",
@@ -102,6 +104,14 @@ class ScoutExecutor(Executor):
                 broker_id=outcome.broker_id,
                 status=str(outcome.status),
                 count=outcome.count,
+            )
+        if result.search_outcomes:
+            not_due = sum(1 for o in result.search_outcomes if o.status is SearchStatus.NOT_DUE)
+            self.evidence.write(
+                "rescan",
+                cycle_id=request.cycle_id,
+                searched=len(result.search_outcomes) - not_due,
+                not_due=not_due,
             )
         for listing in result.listings:
             self.evidence.write(
@@ -237,6 +247,8 @@ class OutboxExecutor(Executor):
         for o in batch.search_outcomes:
             pair = (o.person_id, o.broker_id)
             broker = brokers.get(o.broker_id)
+            if o.status is SearchStatus.NOT_DUE:
+                continue
             if broker is None or pair in found or o.status is SearchStatus.FOUND:
                 continue
             try:
@@ -275,6 +287,9 @@ class OutboxExecutor(Executor):
             ledger.settle_queue(
                 o.person_id, o.broker_id, o.status, filed.get((o.person_id, o.broker_id), set())
             )
+            if o.status is SearchStatus.NOT_DUE:
+                # Waiting out its re-scan gap: a queued letter must not go stale meanwhile.
+                ledger.keep_queued(o.person_id, o.broker_id, now)
 
         def queueable(a: RemovalAction) -> bool:
             return a.status is ActionStatus.HELD and a.channel is Channel.EMAIL

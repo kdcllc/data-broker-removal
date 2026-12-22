@@ -1,0 +1,40 @@
+<!doctype html>
+<!-- Fictional results page for capture tests. John Smith lives at 100 Oak Rd, Raleigh. -->
+<html>
+<head>
+  <title>Records for John Smith</title>
+  <style>.result-card { color: red } /* John Smith 555-0142 */</style>
+  <script>var user = "John Smith"; var phone = "555-0142";</script>
+</head>
+<body data-user="john.smith" data-testid="page-body">
+  <div id="list">
+    <div class="result-card" data-person-id="98765" data-testid="person-row" itemscope itemtype="https://schema.example.test/Person">
+      <!-- internal note: John Smith, 100 Oak Rd -->
+      <h2 class="name" itemprop="name">John Smith</h2>
+      <span class="age">44</span>
+      <ul>
+        <li class="location">Raleigh, NC</li>
+        <li class="phone">(555) 010-0142</li>
+        <li class="relative">Mary Smith</li>
+        <li class="relative">Li Wen</li>
+      </ul>
+      <p class="address">100 Oak Rd, Raleigh</p>
+      <a class="profile johnsmith-profile" id="p12345" href="/profile/john-smith-98765?src=search" title="John Smith">View profile</a>
+      <noscript>John Smith needs scripts</noscript>
+    </div>
+    <div class="result-card" data-testid="person-row">
+      <h2 class="name">Jane Smyth</h2>
+      <span class="age">37</span>
+      <ul>
+        <li class="location">Durham, NC</li>
+        <li class="phone">555-0177</li>
+      </ul>
+      <a class="profile" href="/profile/jane-smyth-1">View profile</a>
+    </div>
+    <div class="result-card" data-testid="person-row">
+      <span class="age">29</span>
+      <ul><li class="location">Cary, NC</li></ul>
+    </div>
+  </div>
+</body>
+</html>

@@ -59,9 +59,12 @@ from dbr.models import (
     LetterMode,
     ReplyKind,
     inbox_counts,
+    utcnow,
 )
 from dbr.outbox import Outbox
 from dbr.profiles import ProfileError, load_household
+from dbr.search.capture import CaptureStatus, VerifyReport, capture, latest_capture, verify
+from dbr.search.rescan import RescanPolicy
 from dbr.workflow import build_workflow, clear_checkpoints, run_cycle
 
 
@@ -116,6 +119,39 @@ def _parser() -> argparse.ArgumentParser:
     letters.add_argument(
         "--data-dir", type=Path, help="evidence and request ledger (default $DBR_DATA_DIR)"
     )
+    flow = sub.add_parser(
+        "flow",
+        help="capture and check a broker's search flow (interactive; saves outside the repo)",
+    )
+    flow_sub = flow.add_subparsers(dest="flow_command", required=True)
+    for name, text in (
+        (
+            "capture",
+            "load ONE live search page for one person after a typed 'yes' "
+            "(interactive; saved in the data directory, outside the repo)",
+        ),
+        ("verify", "check a flow's selectors against the saved capture (offline, names masked)"),
+    ):
+        fp = flow_sub.add_parser(name, help=text, description=text)
+        fp.add_argument("broker", help="broker id from the catalog")
+        fp.add_argument("--person", required=True, metavar="ID", help="person id in the household")
+        fp.add_argument(
+            "--household", type=Path, help="household YAML (default $DBR_HOUSEHOLD_FILE)"
+        )
+        fp.add_argument(
+            "--catalog",
+            type=Path,
+            help="broker catalog YAML (default $DBR_CATALOG_FILE, else bundled)",
+        )
+        fp.add_argument("--data-dir", type=Path, help="captures and drafts (default $DBR_DATA_DIR)")
+        fp.add_argument(
+            "--flows",
+            type=Path,
+            help="search flows YAML (default: <data dir>/flows.draft.yaml if present, "
+            "else bundled)",
+        )
+        if name == "verify":
+            fp.add_argument("--file", type=Path, help="a saved raw .html page, not the latest")
     web = sub.add_parser(
         "web", help="the owner's web UI (needs the web extra: uv sync --extra web)"
     )
@@ -347,6 +383,27 @@ def _agents(settings: Settings) -> tuple[Any | None, Any | None]:
         return None, None
 
 
+async def _start_fetcher(stack: AsyncExitStack) -> Any | None:
+    """Headless Chromium through ``PlaywrightFetcher``; one-line hint on failure."""
+    from dbr.search import PlaywrightFetcher
+    from dbr.search.fetch import PLAYWRIGHT_HINT, import_playwright
+
+    try:
+        import_playwright()
+    except ImportError:
+        print(f"dbr: {PLAYWRIGHT_HINT}", file=sys.stderr)
+        return None
+    try:
+        return await stack.enter_async_context(PlaywrightFetcher())
+    except Exception as exc:  # noqa: BLE001 - e.g. Chromium not installed
+        print(
+            f"dbr: could not start Chromium ({type(exc).__name__}); "
+            "run: uv run playwright install chromium",
+            file=sys.stderr,
+        )
+        return None
+
+
 async def _searcher(
     args: argparse.Namespace,
     brokers: list[Broker],
@@ -359,8 +416,7 @@ async def _searcher(
             return None
         return FixtureSearcher(args.fixtures)
 
-    from dbr.search import BrowserSearcher, PlaywrightFetcher, SavedPageFetcher, load_flows
-    from dbr.search.fetch import PLAYWRIGHT_HINT, import_playwright
+    from dbr.search import BrowserSearcher, SavedPageFetcher, load_flows
 
     try:
         flows = load_flows(args.flows, brokers)
@@ -373,19 +429,8 @@ async def _searcher(
             print("dbr: --searcher saved needs --pages DIR", file=sys.stderr)
             return None
         return BrowserSearcher(SavedPageFetcher(args.pages), flows, extract_agent)
-    try:
-        import_playwright()
-    except ImportError:
-        print(f"dbr: {PLAYWRIGHT_HINT}", file=sys.stderr)
-        return None
-    try:
-        fetcher = await stack.enter_async_context(PlaywrightFetcher())
-    except Exception as exc:  # noqa: BLE001 - e.g. Chromium not installed
-        print(
-            f"dbr: could not start Chromium ({type(exc).__name__}); "
-            "run: uv run playwright install chromium",
-            file=sys.stderr,
-        )
+    fetcher = await _start_fetcher(stack)
+    if fetcher is None:
         return None
     return BrowserSearcher(fetcher, flows, extract_agent)
 
@@ -425,6 +470,12 @@ async def _run_locked(args: argparse.Namespace, settings: Settings, household: H
     elif settings.mail_vault_uri and not settings.smtp_host:
         print("dbr: sending is off: mail settings not read, no email transport", file=sys.stderr)
     evidence = EvidenceLog(data_dir, household.id)
+    cycle_now = utcnow()
+    try:
+        rescan = RescanPolicy.from_evidence(evidence.read(), household.id, cycle_now)
+    except (ValueError, OSError):  # a torn or garbled evidence line
+        print("dbr: evidence log unreadable; re-scan gap not applied")
+        rescan = RescanPolicy(household.id, {}, cycle_now)
     match_agent, extract_agent = _agents(settings)
     ledger = Ledger(data_dir, household.id)
     try:
@@ -453,7 +504,7 @@ async def _run_locked(args: argparse.Namespace, settings: Settings, household: H
             ledger=ledger,
         )
         workflow = build_workflow(
-            scout=ScoutAgent(searcher),
+            scout=ScoutAgent(searcher, rescan),
             matcher=MatchAgent(match_agent),
             requester=RequestAgent(stored.wording if stored else None),
             outbox=outbox,
@@ -875,6 +926,113 @@ async def _scheduled_cycle(
     return code, run_args.cycle_started
 
 
+def _flow_target(args: argparse.Namespace, settings: Settings):
+    """Resolve what ``flow capture`` / ``flow verify`` act on, or print one line and give
+    the exit code 2. Output names ids only."""
+    from dbr.search import load_flows
+
+    household = _load(args, settings)
+    if household is None:
+        return 2
+    try:
+        brokers = load_catalog(args.catalog or settings.catalog_file)
+    except (OSError, ValueError) as exc:
+        print(f"dbr: catalog: {type(exc).__name__}", file=sys.stderr)
+        return 2
+    data_dir = args.data_dir or settings.data_dir
+    flows_path = args.flows
+    if flows_path is None and (data_dir / "flows.draft.yaml").is_file():
+        flows_path = data_dir / "flows.draft.yaml"
+    try:
+        flows = load_flows(flows_path, brokers)
+    except (OSError, ValueError) as exc:
+        print(f"dbr: search flows: {exc}".splitlines()[0], file=sys.stderr)
+        return 2
+    broker = next((b for b in brokers if b.id == args.broker), None)
+    if broker is None:
+        print(f"dbr: broker {args.broker}: not in the catalog", file=sys.stderr)
+        return 2
+    person = next((m for m in household.members if m.id == args.person), None)
+    if person is None:
+        print(f"dbr: person {args.person}: not in the household", file=sys.stderr)
+        return 2
+    if not person.may_act:
+        print(f"dbr: person {person.id}: no consent recorded; nothing done", file=sys.stderr)
+        return 2
+    flow = flows.get(broker.id)
+    if flow is None:
+        print(f"dbr: broker {broker.id}: no flow in the chosen flows file", file=sys.stderr)
+        return 2
+    return household, broker, person, flow, data_dir
+
+
+async def _flow_capture(args: argparse.Namespace, settings: Settings) -> int:
+    target = _flow_target(args, settings)
+    if isinstance(target, int):
+        return target
+    household, broker, person, flow, data_dir = target
+    if not sys.stdin.isatty():
+        print("dbr: flow capture needs an interactive terminal", file=sys.stderr)
+        return 2
+    print(f"broker {broker.id} ({broker.domain}) · person {person.id} · one page load")
+    print("type yes to load it: ", end="", flush=True)
+    if sys.stdin.readline().strip().lower() != "yes":
+        print("nothing loaded")
+        return 1
+    async with AsyncExitStack() as stack:
+        fetcher = await _start_fetcher(stack)
+        if fetcher is None:
+            return 2
+        result = await capture(fetcher, flow, broker, person, household.id, data_dir, utcnow())
+    shown = f" ({result.reason})" if result.reason else ""
+    print(f"capture: {result.status}{shown}")
+    if result.status is CaptureStatus.SAVED:
+        print(f"page: {result.page_path}")
+        print(f"skeleton: {result.skeleton_path}")
+        return 0
+    if result.status is CaptureStatus.BLOCKED:
+        print(f"blocked: consider a skipped: entry for {broker.id} in the flows file")
+        return 3
+    return 1
+
+
+def _flow_verify(args: argparse.Namespace, settings: Settings) -> int:
+    target = _flow_target(args, settings)
+    if isinstance(target, int):
+        return target
+    household, broker, person, flow, data_dir = target
+    path = args.file or latest_capture(data_dir, household.id, broker.id)
+    if path is None:
+        print(f"verify: no capture saved for {broker.id}")
+        return 1
+    try:
+        html = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"verify: could not read the page ({type(exc).__name__})")
+        return 1
+    report: VerifyReport = verify(html, flow, person)
+    print(f"verify: {broker.id} · person {person.id} · cards {report.cards}")
+    if not report.has_selectors:
+        print("verify: the flow has no selectors")
+        return 1
+    print("fields: " + " ".join(f"{k} {v}" for k, v in report.fields.items()))
+    for row in report.rows:
+        phones = ",".join(row.phones) or "-"
+        relatives = ",".join(row.relatives) or "-"
+        print(
+            f"  {row.name} · {row.age} · {row.location} · {phones} · {relatives} · "
+            f"{row.link} · {'match' if row.matches else 'no match'}"
+        )
+    if report.blocked:
+        named = f' (marker "{report.block_marker}")' if report.block_marker else ""
+        print(f"verify: the page looks like a block page{named}")
+        return 1
+    if report.cards < 1:
+        print("verify: zero cards")
+        return 1
+    return 0
+
+
 def _web(args: argparse.Namespace, settings: Settings) -> int:
     """Serve the web UI. It never sends, searches or opens links; of the send gate it
     sets only the household's key (its Sending page), never the Azure switch."""
@@ -932,6 +1090,10 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_inbox(args, settings))
     if args.command == "web":
         return _web(args, settings)
+    if args.command == "flow":
+        if args.flow_command == "verify":
+            return _flow_verify(args, settings)
+        return asyncio.run(_flow_capture(args, settings))
     if args.command == "letters":
         return asyncio.run(_letters(args, settings))
     if args.command == "scheduled":

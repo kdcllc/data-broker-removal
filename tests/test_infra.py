@@ -74,7 +74,7 @@ def test_a_scheduled_cycle_visits_no_broker_site_until_flows_are_added():
     # The 15-minute check runs `dbr run`'s cycle with the bundled flows, which stay empty
     # until each broker's flow is verified on its live site, with the owner's yes.
     flows = yaml.safe_load((ROOT / "src" / "dbr" / "catalog" / "search_flows.yaml").read_text())
-    assert flows == {"flows": []}
+    assert flows == {"flows": [], "skipped": []}
     deploy = (ROOT / "docs" / "DEPLOY.md").read_text()
     assert "visits no broker site" in deploy
 

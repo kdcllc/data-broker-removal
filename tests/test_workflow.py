@@ -90,8 +90,18 @@ async def test_search_outcomes_survive_a_checkpointed_run(tmp_path, household):
         checkpoint_dir=tmp_path / "checkpoints",
     )
     report = await run_cycle(wf, CycleRequest(household=household, brokers=brokers))
-    assert report.searches == {"found": 2, "none": 2, "blocked": 2, "no_flow": 2, "error": 0}
-    assert "searches found 2 · none 2 · blocked 2 · no_flow 2 · error 0" in report.summary_lines()
+    assert report.searches == {
+        "found": 2,
+        "none": 2,
+        "blocked": 2,
+        "no_flow": 2,
+        "error": 0,
+        "not_due": 0,
+    }
+    assert (
+        "searches found 2 · none 2 · blocked 2 · no_flow 2 · error 0 · not_due 0"
+        in report.summary_lines()
+    )
 
     # Every checkpoint loads back through the allow-list, outcomes included.
     assert "dbr.models:SearchOutcome" in CHECKPOINT_TYPES

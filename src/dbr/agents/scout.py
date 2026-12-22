@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from dbr.models import (
     Broker,
@@ -23,6 +23,9 @@ from dbr.models import (
     SearchReport,
     SearchStatus,
 )
+
+if TYPE_CHECKING:
+    from dbr.search.rescan import RescanPolicy
 
 
 class SiteSearcher(Protocol):
@@ -84,8 +87,9 @@ class FixtureSearcher:
 
 
 class ScoutAgent:
-    def __init__(self, searcher: SiteSearcher) -> None:
+    def __init__(self, searcher: SiteSearcher, rescan: RescanPolicy | None = None) -> None:
         self.searcher = searcher
+        self.rescan = rescan
 
     async def scan(self, request: CycleRequest) -> ScoutResult:
         household = request.household
@@ -96,6 +100,17 @@ class ScoutAgent:
             if not person.may_act:
                 continue
             for broker in request.brokers:
+                if self.rescan is not None and not self.rescan.due(person.id, broker.id):
+                    outcomes.append(
+                        SearchOutcome(
+                            household_id=household.id,
+                            person_id=person.id,
+                            broker_id=broker.id,
+                            status=SearchStatus.NOT_DUE,
+                            count=0,
+                        )
+                    )
+                    continue
                 report = await self.searcher.search(household.id, broker, person)
                 listings.extend(report.listings)
                 outcomes.append(report.outcome)

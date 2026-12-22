@@ -21,11 +21,15 @@ from pydantic import ValidationError
 
 from dbr.agents.scout import make_report, normalize_name, person_names
 from dbr.models import Broker, Listing, PersonProfile, SearchReport, SearchStatus
-from dbr.search.extract import ExtractedRow, extract_with_model, extract_with_selectors
+from dbr.search.extract import (
+    BLOCK_STATUSES,
+    ExtractedRow,
+    block_reason,
+    extract_with_model,
+    extract_with_selectors,
+)
 from dbr.search.fetch import PageFetcher
 from dbr.search.flows import SearchFlow, host_allowed, resolve_link
-
-BLOCK_STATUSES = frozenset({403, 429})
 
 
 class BrowserSearcher:
@@ -60,11 +64,12 @@ class BrowserSearcher:
             return report(SearchStatus.ERROR)
 
         html = page.html or ""
-        lowered = html.lower()
-        if page.status in BLOCK_STATUSES or any(m in lowered for m in flow.block_markers):
+        if page.status in BLOCK_STATUSES:
             return report(SearchStatus.BLOCKED)
         if not 200 <= page.status < 300 or not host_allowed(page.url, broker.domain):
             return report(SearchStatus.ERROR)
+        if block_reason(page.status, html, flow.block_markers, None) is not None:
+            return report(SearchStatus.BLOCKED)
 
         try:
             if flow.selectors is not None:
@@ -74,6 +79,8 @@ class BrowserSearcher:
         except Exception:  # noqa: BLE001 - parser or model failure: record, move on
             return report(SearchStatus.ERROR)
 
+        if block_reason(page.status, html, flow.block_markers, len(rows)) is not None:
+            return report(SearchStatus.BLOCKED)
         listings = self._listings(household_id, broker, person, rows, page.url)
         return make_report(household_id, broker, person, listings)
 
