@@ -8,18 +8,13 @@ login, so nothing is ever sent in plaintext. Blocking smtplib runs in a worker t
 The Message-ID header carries the alias domain (receivers expect the sender's domain
 there), but ``send`` returns only an opaque id, ``sha256(Message-ID)[:16]``, so the
 alias address or domain never reaches the Outbox's status or the evidence log.
-
-A provider's sending limit (a temporary 4xx refusal, or one whose text speaks of a
-limit) is raised as ``dbr.mail.SendingLimit``, so the Outbox stops the rest of the batch
-for the day instead of recording a failure per letter. The detection is ported from
-f-ck_data_brokers' ``outbound.py`` (MIT; see ``THIRD_PARTY_NOTICES.md``).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
-import re
 import smtplib
 import ssl
 from collections.abc import Iterator
@@ -28,7 +23,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from typing import TYPE_CHECKING
 
-from dbr.mail import MailError, SendingLimit, has_line_break
+from dbr.mail import MailboxUnavailable, MailError, NotSent, has_line_break
 
 if TYPE_CHECKING:
     from dbr.config import Settings
@@ -37,36 +32,7 @@ if TYPE_CHECKING:
 IMPLICIT_TLS_PORT = 465
 
 
-# Ported from f-ck_data_brokers (outbound.py, LIMIT_WORDS and sending_limit, commit
-# 77505d6b267a53fdd7393f5c21238133a2e777f6): a provider refusing to send more is not a
-# dead broker address. Posteo, for one, answers a new account's 51st mail in an hour
-# with a 5xx that speaks of a limit, at the step where a server says an address does not
-# exist; a temporary refusal (4xx) or one that speaks of a limit stops the run.
-LIMIT_WORDS = r"limit|begrenzt|quota|\brate\b|too many|exceed|try again later|temporar|throttl"
-
-
-def sending_limit(answer: object) -> bool:
-    """Whether an SMTP answer ``(code, text)`` is the provider's sending limit."""
-    if isinstance(answer, tuple) and len(answer) == 2:
-        code, text = answer
-    else:
-        code, text = 0, b""
-    said = text.decode("utf-8", "replace") if isinstance(text, bytes) else str(text)
-    number = code if isinstance(code, int) else 0
-    return 400 <= number < 500 or bool(re.search(LIMIT_WORDS, said, re.IGNORECASE))
-
-
-def limited(problem: BaseException) -> bool:
-    """Whether an error from the mail server is the provider's sending limit."""
-    if isinstance(problem, smtplib.SMTPRecipientsRefused):
-        answers = list(problem.recipients.values())
-        return bool(answers) and all(sending_limit(a) for a in answers)
-    if isinstance(problem, smtplib.SMTPResponseException):
-        return sending_limit((problem.smtp_code, problem.smtp_error))
-    return False
-
-
-class StartTlsMissing(MailError):
+class StartTlsMissing(MailboxUnavailable):
     """The server offers no STARTTLS on a non-465 port: nothing is sent or logged in."""
 
 
@@ -123,26 +89,49 @@ class SmtpTransport:
         return opaque_id(str(msg["Message-ID"]))
 
     def _send_blocking(self, msg: EmailMessage) -> None:
-        failure: str | None = None
-        limit = False
-        try:
-            self._deliver(msg)
-        except MailError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - server text can echo credentials
-            failure = type(exc).__name__
-            limit = limited(exc)
-        if limit:
-            # A fixed message: the server's text is not kept.
-            raise SendingLimit("smtp provider sending limit")
-        if failure is not None:
-            # Raised outside the handler, so the server's error (and its text) is not
+        cls, text = self._attempt(msg)
+        if cls is not None:
+            # Raised outside any handler, so the server's error (and its text) is not
             # even kept as this error's context.
-            raise MailError(f"smtp send failed ({failure})")
+            raise cls(text)
 
-    def _deliver(self, msg: EmailMessage) -> None:
-        with logged_in(self.host, self.port, self.username, self._password, self.timeout_s) as smtp:
+    def _attempt(self, msg: EmailMessage) -> tuple[type[MailError] | None, str]:
+        """One try, no retry. Returns how it ended, never an exception object:
+        MailboxUnavailable (nothing reached the server), NotSent (the server refused
+        sender, recipient or data), MailError (anything once DATA began: uncertain), or
+        None (the server accepted the message; a failing QUIT after that is success)."""
+        session = logged_in(self.host, self.port, self.username, self._password, self.timeout_s)
+        try:
+            smtp = session.__enter__()
+        except StartTlsMissing as exc:
+            return StartTlsMissing, str(exc)
+        except Exception as exc:  # noqa: BLE001 - server text can echo credentials
+            return MailboxUnavailable, f"smtp mailbox unavailable ({type(exc).__name__})"
+        result: tuple[type[MailError] | None, str] = (None, "")
+        failed: BaseException | None = None
+        try:
             smtp.send_message(msg)
+        except (
+            smtplib.SMTPRecipientsRefused,
+            smtplib.SMTPSenderRefused,
+            smtplib.SMTPDataError,
+        ) as exc:
+            failed = exc
+            if isinstance(exc, smtplib.SMTPDataError) and not 400 <= exc.smtp_code <= 599:
+                # Not a refusal (another 2xx, an unreadable answer): it may have gone.
+                result = (MailError, f"smtp send failed ({type(exc).__name__})")
+            else:
+                result = (NotSent, f"smtp server refused the message ({type(exc).__name__})")
+        except Exception as exc:  # noqa: BLE001 - timeout or drop: it may have gone
+            failed = exc
+            result = (MailError, f"smtp send failed ({type(exc).__name__})")
+        # QUIT after the server's answer changes nothing.
+        with contextlib.suppress(Exception):
+            if failed is None:
+                session.__exit__(None, None, None)
+            else:
+                session.__exit__(type(failed), failed, failed.__traceback__)
+        return result
 
 
 @contextmanager

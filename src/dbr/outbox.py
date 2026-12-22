@@ -16,95 +16,41 @@ the settings file again (at most a few seconds old), so the owner turning their 
 off holds the rest of a running cycle. Even with the gate on an action goes out only
 through a configured transport for its channel.
 
-Registry letters mean hundreds of emails, so with the gate on an email is also checked,
-in this order, against the household's own evidence log (read once per run, then kept up
-to date as the run sends):
-
-- **No repeats.** While a request to a broker for a person was sent less than
-  ``RESEND_DAYS`` (45) days ago, no request to that broker for that person is sent
-  (``skipped``, "already sent within 45 days"), whatever its listing: brokers have 45
-  days to answer, and a cycle that runs daily to work off a backlog never writes to a
-  broker twice. A second listing of the same person at the same broker waits for the
-  first cycle after that.
-- **The daily limit.** At most ``daily_limit`` emails (``DBR_DAILY_SEND_LIMIT``, default
-  100) go per household per UTC day, counted from the log's ``sent`` lines. The rest are
-  ``deferred``: held back, recorded in the log as their own status (ids only), and sent by
-  a later day's cycle (``dbr scheduled`` runs one while a backlog remains).
-- **The provider's limit.** A refusal the transport reports as the mail provider's
-  sending limit (``dbr.mail.SendingLimit``: an SMTP 4xx, or a refusal that speaks of a
-  limit; ported from f-ck_data_brokers) stops the batch for the rest of the UTC day: that
-  email and every one after it are ``deferred``, and a later run on the same day defers
-  too. After ``MAX_FAILURES_IN_A_ROW`` other transport failures in a row the rest of the
-  batch is deferred as well, so a broken mail server is not tried hundreds of times.
+An email goes out only after the request ledger (``dbr.ledger``) has reserved it, in this
+order: gate, channel and transport checks, ``ledger.reserve``, a second look at the gate,
+the ``outbox_reserved`` evidence line, the transport, ``ledger.finish``, the ``outbox``
+line. The reservation is written before the transport is called, so a crash leaves a
+message that is never sent again. Server error text never reaches a reason or a line.
 """
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from datetime import datetime
+from typing import Protocol
 
 from dbr.evidence import EvidenceLog
 from dbr.gate import FixedGate, Gate
-from dbr.mail import SendingLimit
+from dbr.ledger import (
+    DEFAULT_RESPONSE_DAYS,
+    Ledger,
+    LedgerError,
+    RefusalReason,
+    Reservation,
+    SendOutcome,
+)
+from dbr.locks import LockHeld
+from dbr.mail import MailboxUnavailable, NotSent
 from dbr.models import ActionStatus, Channel, RemovalAction, utcnow
-
-# A request sent to a broker for a person is not sent again for this many days.
-RESEND_DAYS = 45
-DEFAULT_DAILY_SEND_LIMIT = 100
-MAX_FAILURES_IN_A_ROW = 3
-ALREADY_SENT = f"already sent within {RESEND_DAYS} days"
-DAILY_LIMIT = "held back: the daily send limit is reached; a later day sends it"
-PROVIDER_LIMIT = "held back: the mail provider's sending limit; a later day sends it"
-FAILING = "held back: sending kept failing; a later day sends it"
-
-
-def _at(line: dict[str, Any]) -> datetime | None:
-    try:
-        at = datetime.fromisoformat(str(line.get("at") or ""))
-    except ValueError:
-        return None
-    return at if at.tzinfo is not None else None
-
-
-class SendHistory:
-    """What the household's evidence log says about earlier sends: the latest send per
-    (broker, person), the emails sent per UTC day, and the days the provider's limit was
-    hit. Ids, times and statuses only."""
-
-    def __init__(self, lines: list[dict[str, Any]]) -> None:
-        self.last_sent: dict[tuple[str, str], datetime] = {}
-        self.sent_on: dict[str, int] = {}
-        self.provider_limit_on: set[str] = set()
-        for line in lines:
-            if line.get("step") != "outbox":
-                continue
-            at = _at(line)
-            if at is None:
-                continue
-            if line.get("status") == str(ActionStatus.SENT):
-                self.record_sent(str(line.get("broker_id")), str(line.get("person_id")), at)
-            elif line.get("status_reason") == PROVIDER_LIMIT:
-                self.provider_limit_on.add(_day(at))
-
-    def record_sent(self, broker_id: str, person_id: str, at: datetime) -> None:
-        key = (broker_id, person_id)
-        if key not in self.last_sent or at > self.last_sent[key]:
-            self.last_sent[key] = at
-        self.sent_on[_day(at)] = self.sent_on.get(_day(at), 0) + 1
-
-    def sent_recently(self, broker_id: str, person_id: str, now: datetime) -> bool:
-        at = self.last_sent.get((broker_id, person_id))
-        return at is not None and now - at < timedelta(days=RESEND_DAYS)
-
-
-def _day(at: datetime) -> str:
-    return at.astimezone(UTC).date().isoformat()
 
 
 class EmailTransport(Protocol):
     async def send(self, *, to: str, subject: str, body: str, reply_to: str | None) -> str:
-        """Send one message; return an opaque id for it (never an address or domain)."""
+        """Send one message; return an opaque id for it (never an address or domain).
+
+        Raise ``dbr.mail.NotSent`` when the server refused it, ``MailboxUnavailable``
+        when it could not be reached, anything else when it may have gone."""
         ...
 
 
@@ -131,27 +77,25 @@ class Outbox:
         sending_enabled: bool | None = None,
         email: EmailTransport | None = None,
         reply_to: str | None = None,
-        daily_limit: int = DEFAULT_DAILY_SEND_LIMIT,
+        ledger: Ledger | None = None,
         clock: Callable[[], datetime] = utcnow,
     ) -> None:
         if (gate is None) == (sending_enabled is None):
             raise ValueError("give the outbox a gate or sending_enabled, not both")
-        if daily_limit < 0:
-            raise ValueError("daily_limit must be zero or more")
         self.gate: Gate = gate if gate is not None else FixedGate(bool(sending_enabled))
         self.evidence = evidence
         self.email = email
         self.reply_to = reply_to
-        self.daily_limit = daily_limit
-        self._clock = clock
-        self._history: SendHistory | None = None
-        self._failures_in_a_row = 0
-        self._stopped: str | None = None  # why the rest of this batch is held back
-        # Emails held back by a limit in this run: a backlog for a later day.
-        self.deferred = 0
+        self.ledger = ledger
+        self.clock = clock
         # Whether the gate was on at the last action the outbox looked at (or now, when
         # there was none): what the cycle report says.
         self.last_on: bool | None = None
+        # True once the mailbox could not be reached: the pass should end.
+        self.unavailable = False
+        # True once an evidence line could not be written (a full disk): the pass should
+        # end and exit non-zero. dispatch never raises for it.
+        self.evidence_failed = False
 
     @property
     def sending_enabled(self) -> bool:
@@ -159,64 +103,106 @@ class Outbox:
             return self.gate.on()
         return self.last_on
 
-    def history(self) -> SendHistory:
-        """The household's earlier sends, read from the evidence log once per run."""
-        if self._history is None:
-            self._history = SendHistory(self.evidence.read())
-        return self._history
-
-    async def dispatch(self, action: RemovalAction) -> RemovalAction:
-        result = await self._dispatch(action)
-        if result.status is ActionStatus.DEFERRED:
-            self.deferred += 1
-        self.evidence.write(
+    async def dispatch(
+        self, action: RemovalAction, *, response_days: int = DEFAULT_RESPONSE_DAYS
+    ) -> RemovalAction:
+        result, extra = await self._dispatch(action, response_days)
+        if extra.pop("duplicate", False):
+            self._write("outbox_duplicate", **self._ids(result))
+            return result
+        if extra.pop("silent", False):
+            return result
+        self._write(
             "outbox",
-            person_id=result.person_id,
-            broker_id=result.broker_id,
-            listing_key=result.listing_key,
-            channel=str(result.channel),
-            legal_basis=str(result.legal_basis),
+            **self._ids(result),
             status=str(result.status),
             status_reason=result.status_reason,
+            **extra,
         )
         return result
 
-    async def _dispatch(self, action: RemovalAction) -> RemovalAction:
+    def _write(self, step: str, **fields: object) -> None:
+        """Evidence is best effort here: the action's true status is never hidden by a
+        line that cannot be written."""
+        try:
+            self.evidence.write(step, **fields)
+        except OSError:
+            self.evidence_failed = True
+
+    @staticmethod
+    def _ids(a: RemovalAction) -> dict[str, str | None]:
+        return {
+            "person_id": a.person_id,
+            "broker_id": a.broker_id,
+            "listing_key": a.listing_key,
+            "channel": str(a.channel),
+            "letter": str(a.letter),
+            "legal_basis": str(a.legal_basis),
+            "law_state": str(a.law_state) if a.law_state else None,
+        }
+
+    async def _dispatch(
+        self, action: RemovalAction, response_days: int
+    ) -> tuple[RemovalAction, dict]:
         if action.status is not ActionStatus.HELD:
-            return action
+            return action, {}
         # Read again before each action, so a switch turned off mid-cycle holds the rest.
         self.last_on = self.gate.on()
         if not self.last_on:
-            return action.model_copy(update={"status_reason": "sending is off"})
+            return action.model_copy(update={"status_reason": "sending is off"}), {}
         if action.channel is Channel.EMAIL:
             if self.email is None or not action.to:
-                return action.model_copy(update={"status_reason": "no email transport"})
-            return await self._send_email(action)
+                return action.model_copy(update={"status_reason": "no email transport"}), {}
+            if self.ledger is None:
+                return action.model_copy(update={"status_reason": "no request ledger"}), {}
+            return await self._send_email(action, response_days)
         if action.channel is Channel.WEB_FORM:
-            return action.model_copy(update={"status_reason": "browser worker not built yet"})
+            return action.model_copy(update={"status_reason": "browser worker not built yet"}), {}
         return action.model_copy(
             update={"status": ActionStatus.SKIPPED, "status_reason": "no channel"}
-        )
+        ), {}
 
-    def _defer(self, action: RemovalAction, reason: str) -> RemovalAction:
-        return action.model_copy(update={"status": ActionStatus.DEFERRED, "status_reason": reason})
+    def _held(self, action: RemovalAction, reason: str) -> RemovalAction:
+        return action.model_copy(update={"status_reason": reason})
 
-    async def _send_email(self, action: RemovalAction) -> RemovalAction:
-        """One email, after the repeat check and the limits (see the module docstring)."""
-        assert self.email is not None and action.to
-        now = self._clock()
-        history = self.history()
-        if history.sent_recently(action.broker_id, action.person_id, now):
-            return action.model_copy(
-                update={"status": ActionStatus.SKIPPED, "status_reason": ALREADY_SENT}
+    async def _send_email(
+        self, action: RemovalAction, response_days: int
+    ) -> tuple[RemovalAction, dict]:
+        assert self.ledger is not None and self.email is not None and action.to  # noqa: S101
+        ledger = self.ledger
+        try:
+            reserved = ledger.reserve(action, self.clock(), response_days=response_days)
+        except LedgerError:
+            return self._held(action, "request ledger unreadable"), {}
+        except LockHeld:
+            return self._held(action, "request ledger busy"), {}
+        except OSError:
+            return self._held(action, "request ledger unavailable"), {}
+        if not isinstance(reserved, Reservation):
+            if reserved.reason is RefusalReason.DAILY_LIMIT:
+                return self._held(action, "daily limit reached"), {"silent": True}
+            return (
+                action.model_copy(
+                    update={"status": ActionStatus.SKIPPED, "status_reason": "already requested"}
+                ),
+                {"duplicate": True},
             )
-        if self._stopped is not None:
-            return self._defer(action, self._stopped)
-        if _day(now) in history.provider_limit_on:
-            self._stopped = PROVIDER_LIMIT
-            return self._defer(action, PROVIDER_LIMIT)
-        if history.sent_on.get(_day(now), 0) >= self.daily_limit:
-            return self._defer(action, DAILY_LIMIT)
+        # Asked once more: the owner may have turned sending off while the ledger was busy.
+        # Before the reserved line is written, so a released try leaves no trace to rebuild.
+        self.last_on = self.gate.on()
+        if not self.last_on:
+            self._release(ledger, reserved)
+            return self._held(action, "sending is off"), {}
+        try:
+            self.evidence.write(
+                "outbox_reserved",
+                **self._ids(action),
+                response_days=response_days,
+            )
+        except Exception:  # noqa: BLE001 - no line, no send
+            self.evidence_failed = True
+            self._release(ledger, reserved)
+            return self._held(action, "evidence line not written"), {}
         try:
             msg_id = await self.email.send(
                 to=action.to,
@@ -224,20 +210,41 @@ class Outbox:
                 body=action.body,
                 reply_to=self.reply_to,
             )
-        except SendingLimit:
-            # The provider will take no more today: this one and the rest wait.
-            self._stopped = PROVIDER_LIMIT
-            history.provider_limit_on.add(_day(now))
-            return self._defer(action, PROVIDER_LIMIT)
-        except Exception as exc:  # noqa: BLE001 - transport errors are recorded, not raised
-            self._failures_in_a_row += 1
-            if self._failures_in_a_row >= MAX_FAILURES_IN_A_ROW:
-                self._stopped = FAILING
-            return action.model_copy(
-                update={"status": ActionStatus.FAILED, "status_reason": type(exc).__name__}
+        except MailboxUnavailable:
+            self.unavailable = True
+            outcome = "released" if self._release(ledger, reserved) else "uncertain"
+            return self._held(action, "mailbox unavailable"), {"outcome": outcome}
+        except NotSent:
+            self._finish(ledger, reserved, SendOutcome.NOT_SENT)
+            failed = action.model_copy(
+                update={"status": ActionStatus.FAILED, "status_reason": "refused by the server"}
             )
-        self._failures_in_a_row = 0
-        history.record_sent(action.broker_id, action.person_id, self._clock())
-        return action.model_copy(
+            return failed, {"outcome": "not_sent"}
+        except Exception:  # noqa: BLE001 - it may have gone; never sent again
+            self._finish(ledger, reserved, SendOutcome.UNCERTAIN)
+            failed = action.model_copy(
+                update={
+                    "status": ActionStatus.FAILED,
+                    "status_reason": "uncertain: not sent again",
+                }
+            )
+            return failed, {"outcome": "uncertain"}
+        # It went. A failed finish leaves the message `sending`, which recovery turns
+        # `uncertain`: never reported as not sent.
+        self._finish(ledger, reserved, SendOutcome.SENT)
+        sent = action.model_copy(
             update={"status": ActionStatus.SENT, "status_reason": f"message {msg_id}"}
         )
+        return sent, {"outcome": "sent"}
+
+    def _release(self, ledger: Ledger, reserved: Reservation) -> bool:
+        try:
+            ledger.release(reserved)
+        except Exception:  # noqa: BLE001 - left `sending`: recovery makes it uncertain
+            return False
+        return True
+
+    def _finish(self, ledger: Ledger, reserved: Reservation, outcome: SendOutcome) -> None:
+        # A failure leaves the message `sending`: recovery makes it uncertain.
+        with contextlib.suppress(Exception):
+            ledger.finish(reserved, outcome, self.clock())

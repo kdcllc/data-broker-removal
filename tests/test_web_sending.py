@@ -82,8 +82,17 @@ def _errors(html: str) -> str:
     return found.group(0) if found else ""
 
 
-def _letters(html: str) -> list[str]:
+def _articles(html: str) -> list[str]:
     return re.findall(r'<article class="letter">.*?</article>', html, re.S)
+
+
+def _letters(html: str, heading: str = "Listing letters") -> list[str]:
+    """The letters under one heading of the Sending page (the listing letters by default);
+    every letter of a page that has no such heading."""
+    if f"<h3>{heading}</h3>" not in html:
+        return _articles(html)
+    found = re.search(rf"<h3>{heading}</h3>(.*?)(?=<h[23]>|\Z)", html, re.S)
+    return _articles(found.group(1)) if found else []
 
 
 def _turn_on(c, **extra):
@@ -262,7 +271,9 @@ def test_turning_a_broker_off_saves_the_off_list_and_skips_it_in_the_preview(dat
     )
     page = c.get("/sending").text
     assert "Spokeo: turned off for this household" in page and "No letter would go yet" in page
-    assert "(turned off)" in c.get("/brokers").text
+    # Off and with no status: the Brokers page counts it instead of listing it.
+    assert "(turned off)" not in c.get("/brokers").text
+    assert "1 more broker in the catalog is off" in c.get("/brokers").text
 
 
 def test_an_unknown_broker_is_refused_and_not_echoed(data_dir):
@@ -309,6 +320,163 @@ def test_changing_the_brokers_turns_the_household_switch_off(data_dir):
     assert r.headers["location"] == "/settings/brokers?saved=off"
     assert not load_settings(data_dir, HID).sending_requested
     assert "your sending switch was turned off" in c.get("/settings/brokers?saved=off").text
+
+
+def _brokers_form(c) -> dict[str, str]:
+    return _fields(c.get("/settings/brokers").text, "/settings/brokers")
+
+
+ALL_ON = {"broker_spokeo": "on", "broker_whitepages": "on", "broker_radaris": "on"}
+
+
+def test_the_brokers_page_offers_the_letter_mode_and_groups_the_brokers(data_dir):
+    page = _client(data_dir).get("/settings/brokers").text
+    assert "Who gets letters" in page
+    assert re.search(r'name="letter_mode" value="matched" checked', page)
+    assert re.search(r'name="letter_mode" value="direct" >', page)
+    assert "Matched listings only" in page and "Also people-search and largest brokers" in page
+    assert "no street," in page and "phone, email, birth year or relative" in page
+    assert "People-search sites (3)" in page
+    assert "<script" not in page
+
+
+def test_saving_the_letter_mode_writes_it_and_turns_the_switch_off(data_dir):
+    household_switch_on(data_dir, catalog=CATALOG)
+    c = _client(data_dir)
+    data = {**_brokers_form(c), **ALL_ON, "letter_mode": "direct"}
+    r = c.post("/settings/brokers", data=data, follow_redirects=False)
+    assert r.headers["location"] == "/settings/brokers?saved=off"
+    saved = load_settings(data_dir, HID)
+    assert str(saved.letter_mode) == "direct" and not saved.sending_requested
+    assert re.search(r'name="letter_mode" value="direct" checked', c.get("/settings/brokers").text)
+
+
+def test_saving_the_same_mode_keeps_the_switch_on(data_dir):
+    household_switch_on(data_dir, catalog=CATALOG)
+    c = _client(data_dir)
+    data = {**_brokers_form(c), **ALL_ON, "letter_mode": "matched"}
+    r = c.post("/settings/brokers", data=data, follow_redirects=False)
+    assert r.headers["location"] == "/settings/brokers?saved=1"
+    assert load_settings(data_dir, HID).sending_requested
+
+
+def test_an_unknown_letter_mode_is_refused_and_not_echoed(data_dir):
+    c = _client(data_dir)
+    data = {**_brokers_form(c), **ALL_ON, "letter_mode": "evil-mode"}
+    r = c.post("/settings/brokers", data=data)
+    assert r.status_code == 400 and "letter_mode" in _errors(r.text)
+    assert "evil" not in r.text
+    assert str(load_settings(data_dir, HID).letter_mode) == "matched"
+
+
+def test_a_stale_form_does_not_save_the_mode(data_dir):
+    c = _client(data_dir)
+    fields = _brokers_form(c)
+    update_settings(data_dir, HID, lambda s: s.model_copy(update={"disabled_brokers": ["radaris"]}))
+    r = c.post("/settings/brokers", data={**fields, **ALL_ON, "letter_mode": "direct"})
+    assert r.status_code == 409
+    assert str(load_settings(data_dir, HID).letter_mode) == "matched"
+
+
+def test_the_sending_page_shows_each_letter_kind_in_mode_direct(data_dir):
+    c = _client(data_dir)
+    c.post("/settings/brokers", data={**_brokers_form(c), **ALL_ON, "letter_mode": "direct"})
+    page = c.get("/sending").text
+    assert "<h3>Listing letters</h3>" in page and "<h3>Direct letters</h3>" in page
+    assert "<h3>Follow-up samples</h3>" in page
+    direct = _letters(page, "Direct letters")
+    assert len(direct) == 2 and "Avery Example at Spokeo" in direct[0]
+    assert "direct" in direct[0].split("<p><strong>")[0]
+    assert len(_letters(page)) == 2
+    followups = _letters(page, "Follow-up samples")
+    assert followups and any("reminder" in x.split("<p><strong>")[0] for x in followups)
+
+
+def test_the_sending_page_shows_no_direct_letter_in_mode_matched(data_dir):
+    page = _client(data_dir).get("/sending").text
+    assert "<h3>Direct letters</h3>" not in page
+    assert "<h3>Follow-up samples</h3>" in page
+    assert not any("direct" in x.split("<p><strong>")[0] for x in _articles(page))
+
+
+def test_a_changed_mode_makes_the_sending_form_stale(data_dir):
+    c = _client(data_dir)
+    fields = _fields(c.get("/sending").text, "/sending/on")
+    update_settings(data_dir, HID, lambda s: s.model_copy(update={"letter_mode": "direct"}))
+    r = c.post("/sending/on", data={**fields, "read_previews": "yes"})
+    assert r.status_code == 409 and "letters changed" in _errors(r.text)
+    assert not load_settings(data_dir, HID).sending_requested
+
+
+def test_brokers_that_are_off_by_default_are_one_count_on_the_sending_page(data_dir):
+    catalog = data_dir / "catalog.yaml"
+    catalog.write_text(
+        CATALOG.read_text()
+        + "  - {id: obscure, name: Obscure, domain: obscure.test, kind: registered_broker,"
+        " privacy_email: privacy@obscure.test, default_off: true}\n"
+    )
+    c = _client(data_dir, catalog=catalog)
+    page = c.get("/sending").text
+    assert "1 more broker is off by default" in page and "Obscure" not in page
+    # The turn-on works with a default-off broker: the page and the gate read the same letters.
+    assert _turn_on(c, **{}).status_code in (200, 303)
+    assert load_settings(data_dir, HID).sending_requested
+
+
+def test_opting_in_to_a_default_off_broker_is_saved_as_enabled(data_dir):
+    catalog = data_dir / "catalog.yaml"
+    catalog.write_text(
+        CATALOG.read_text()
+        + "  - {id: obscure, name: Obscure, domain: obscure.test, kind: registered_broker,"
+        " privacy_email: privacy@obscure.test, default_off: true}\n"
+    )
+    c = _client(data_dir, catalog=catalog)
+    page = c.get("/settings/brokers").text
+    assert not re.search(r'name="broker_obscure" value="on" checked', page)
+    r = c.post(
+        "/settings/brokers",
+        data={**_brokers_form(c), **ALL_ON, "broker_obscure": "on"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    saved = load_settings(data_dir, HID)
+    assert saved.enabled_brokers == ["obscure"] and saved.disabled_brokers == []
+    assert "Obscure: turned off" not in c.get("/sending").text
+
+
+def test_the_whole_bundled_catalog_works_in_the_brokers_form(data_dir):
+    c = _client(data_dir, catalog=None)
+    page = c.get("/settings/brokers").text
+    assert "<details>" in page and "<details open" not in page
+    assert "Other brokers (666)" in page
+    fields = _brokers_form(c)
+    ids = re.findall(r'name="broker_([\w-]+)" value="on"', page)
+    assert len(ids) == 694
+    # Everything on, the way a browser posts the whole form.
+    r = c.post(
+        "/settings/brokers",
+        data={**fields, **{f"broker_{i}": "on" for i in ids}, "letter_mode": "direct"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303, r.text[:300]
+    saved = load_settings(data_dir, HID)
+    assert len(saved.enabled_brokers) == 666 and saved.disabled_brokers == []
+    # And with only the shown-by-default brokers ticked, nothing else is opted in.
+    r = c.post(
+        "/settings/brokers",
+        data={**_brokers_form(c), "letter_mode": "matched"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    saved = load_settings(data_dir, HID)
+    assert saved.enabled_brokers == [] and len(saved.disabled_brokers) == 28
+    assert c.get("/sending").status_code == 200 and c.get("/brokers").status_code == 200
+
+
+def test_turning_sending_on_works_with_the_bundled_catalog(data_dir):
+    c = _client(data_dir, catalog=None)
+    r = _turn_on(c)
+    assert r.status_code in (200, 303) and load_settings(data_dir, HID).sending_requested
 
 
 # --- letters ----------------------------------------------------------------------------
@@ -581,45 +749,3 @@ def test_web_and_jobs_read_the_same_catalog_setting(data_dir, monkeypatch):
     assert "No letter would go yet" in c.get("/sending").text  # the setting's catalog
     monkeypatch.setenv("DBR_CATALOG_FILE", str(FIXTURES / "catalog.yaml"))
     assert Settings.from_env().catalog_file == FIXTURES / "catalog.yaml"
-
-
-# --- registry letters: summarised, every one in the fingerprint ---------------------------
-
-REGISTRY = FIXTURES / "registry_catalog.yaml"
-
-
-def test_registry_letters_are_summarised_per_person_without_javascript(data_dir):
-    page = _client(data_dir, catalog=REGISTRY).get("/sending").text
-    assert "Registered data brokers" in page
-    assert "4 letters in all" in page
-    assert "<h4>Avery Example: 2 letter(s)</h4>" in page
-    assert "<h4>Jordan Example: 2 letter(s)</h4>" in page
-    # One sample per person (and the people-search site's letters), not every letter.
-    letters = _letters(page)
-    assert len(letters) == 2 + 2  # spokeo x 2 people, one registry sample x 2 people
-    assert sum("The details to find the records are:" in x for x in letters) == 2
-    # The broker names sit inside a <details> element; the page has no script.
-    details = re.findall(r"<details>.*?</details>", page, re.S)
-    assert any("Alpha Registered" in d and "Beta Registered" in d for d in details)
-    assert "<script" not in page.lower()
-    # Registered brokers with no letter, grouped by why.
-    assert "1 registered broker(s): holds data only on other states" in page
-    assert "1 registered broker(s): only a web form" in page
-
-
-def test_the_turn_on_version_covers_every_registry_letter(data_dir):
-    from dbr.catalog import load_catalog
-    from dbr.letters import LetterWording
-    from dbr.preview import build_preview
-    from dbr.profiles import load_household
-
-    c = _client(data_dir, catalog=REGISTRY)
-    version = _fields(c.get("/sending").text, "/sending/on")["version"]
-    household = load_household(data_dir / "household.yaml")
-    full = build_preview(household, load_catalog(REGISTRY), set(), LetterWording())
-    assert version == full.version and len(full.registry_letters) == 4
-    # Changing one registry letter's broker (turning it off) changes the version.
-    off = build_preview(household, load_catalog(REGISTRY), {"ca-2002"}, LetterWording())
-    assert off.version != version
-    assert "Your switch is on." in _turn_on(c).text
-    assert load_settings(data_dir, HID).sending_fingerprint == version

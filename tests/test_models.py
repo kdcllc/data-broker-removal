@@ -3,8 +3,10 @@ from pathlib import Path
 import pytest
 
 from dbr.catalog import load_catalog
-from dbr.models import Consent, Listing
+from dbr.models import Consent, InboxResult, Listing, RemovalAction
 from dbr.profiles import ProfileError, load_household
+
+from .test_catalog import role_rank
 
 
 def test_example_household_loads_one_profile_per_member(household):
@@ -43,64 +45,62 @@ def test_listing_key_is_stable_and_hides_text():
     assert a.key == b.key and len(a.key) == 16 and "N M" not in a.key
 
 
-def test_bundled_catalog_loads_without_guessed_contacts():
-    from importlib import resources
-
-    from dbr.catalog import parse_catalog
-
-    # The hand-written seeds hold no contacts: every address comes from the import.
-    seed_text = resources.files("dbr.catalog").joinpath("brokers.yaml").read_text("utf-8")
-    seeds = parse_catalog(seed_text)
-    assert len(seeds) >= 10
-    assert all(b.privacy_email is None and b.opt_out_url is None for b in seeds)
-    registry_text = resources.files("dbr.catalog").joinpath("registry.yaml").read_text("utf-8")
-    registry = {b.domain: b for b in parse_catalog(registry_text)}
+def test_every_catalog_email_is_a_role_mailbox():
     brokers = load_catalog()
-    assert len(brokers) > 500
-    for b in brokers:
-        if b.privacy_email is not None:
-            assert registry[b.domain].privacy_email == b.privacy_email
+    assert len(brokers) >= 10
+    emails = [b.privacy_email for b in brokers if b.privacy_email]
+    assert emails
+    assert all(role_rank(e.split("@")[0]) is not None for e in emails)
 
 
-def test_a_long_cycle_summary_lists_the_first_requests_and_counts_the_rest():
-    from dbr.models import (
-        SUMMARY_ACTIONS,
-        ActionStatus,
-        Channel,
-        CycleReport,
-        LegalBasis,
-        RemovalAction,
-    )
+def _broker(**kw):
+    from dbr.models import Broker
 
-    def act(n: int, status: ActionStatus, reason: str = "") -> RemovalAction:
-        return RemovalAction(
-            household_id="h",
-            person_id="p",
-            broker_id=f"b{n}",
-            listing_key=f"{n:016x}",
-            channel=Channel.EMAIL,
-            legal_basis=LegalBasis.VOLUNTARY,
-            subject="s",
-            body="b",
-            status=status,
-            status_reason=reason,
-        )
+    base = {"id": "b", "name": "B", "domain": "b.test", "kind": "people_search"}
+    return Broker(**(base | kw))
 
-    actions = [act(n, ActionStatus.SENT, f"message m{n}") for n in range(SUMMARY_ACTIONS)]
-    actions += [act(100 + n, ActionStatus.SENT, f"message x{n}") for n in range(3)]
-    actions += [act(200 + n, ActionStatus.DEFERRED, "held back") for n in range(5)]
-    report = CycleReport(
-        household_id="h",
-        cycle_id="c",
-        listings_found=0,
-        filed=0,
-        skipped=0,
-        rechecks=0,
-        actions=actions,
-        skipped_people=[],
-        sending_enabled=True,
-    )
-    lines = report.summary_lines()
-    assert "held back for a later day 5" in lines[2]
-    assert sum(line.startswith("  p @ ") for line in lines) == SUMMARY_ACTIONS
-    assert lines[-1] == "  ... and 8 more: deferred (held back) 5 · sent 3"
+
+def test_broker_defaults_and_tier_derivation():
+    from dbr.models import BrokerTier
+
+    b = _broker()
+    assert b.tier is BrokerTier.PEOPLE_SEARCH
+    assert b.default_off is False and b.mail_domain is None
+    assert _broker(kind="registered_broker").tier is BrokerTier.OTHER
+    assert _broker(kind="registered_broker", tier="largest").tier is BrokerTier.LARGEST
+
+
+@pytest.mark.parametrize("bad", ["Mail.Test", "mail", "a b.test", "https://x.test", "", "m.test\n"])
+def test_mail_domain_must_be_lowercase_host(bad):
+    with pytest.raises(ValueError):
+        _broker(mail_domain=bad)
+    assert _broker(mail_domain="mail.example.test").mail_domain == "mail.example.test"
+
+
+def test_direct_key_is_stable_and_distinct():
+    from dbr.models import direct_key
+
+    k = direct_key("h", "p", "b")
+    assert k == direct_key("h", "p", "b") and len(k) == 16
+    assert k == "d8f92e7cc67f98ac"
+    assert k != direct_key("h", "q", "b")
+    assert k != direct_key("x", "p", "b") and k != direct_key("h", "p", "x")
+
+
+def test_listing_key_differs_per_person():
+    kw = {"household_id": "h", "broker_id": "b", "url": "https://b.test/r", "name": "N M"}
+    a = Listing(person_id="p1", **kw)
+    b = Listing(person_id="p2", **kw)
+    assert a.key != b.key
+
+
+def test_new_record_defaults():
+    from dbr.models import FIRST_LETTERS, CycleReport, LetterKind, LetterMode
+
+    assert {LetterKind.LISTING, LetterKind.DIRECT} == FIRST_LETTERS
+    assert LetterMode("matched") and LetterMode("direct")
+    assert CycleReport.model_fields["waiting"].default == 0
+    action, result = RemovalAction.model_fields, InboxResult.model_fields
+    assert action["letter"].default is LetterKind.LISTING
+    assert action["listing_url"].default is None and action["law_state"].default is None
+    assert result["detail"].default is None and result["verified"].default is False

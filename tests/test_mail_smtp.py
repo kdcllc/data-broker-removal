@@ -8,7 +8,7 @@ import traceback
 import pytest
 
 from dbr.config import Settings
-from dbr.mail import MailError
+from dbr.mail import MailboxUnavailable, MailError, NotSent
 from dbr.mail.smtp import SmtpTransport, from_settings
 
 PASSWORD = "s3cret-test-password"
@@ -17,6 +17,8 @@ PASSWORD = "s3cret-test-password"
 class FakeSMTP:
     offer_starttls = True
     login_error: Exception | None = None
+    send_error: Exception | None = None
+    quit_error: Exception | None = None
     instances: list["FakeSMTP"] = []
 
     def __init__(self, host, port, timeout=None, context=None):
@@ -31,6 +33,8 @@ class FakeSMTP:
 
     def __exit__(self, *exc):
         self.calls.append("quit")
+        if self.quit_error is not None and exc[0] is None:
+            raise self.quit_error
         return False
 
     def ehlo(self, name=""):
@@ -50,6 +54,8 @@ class FakeSMTP:
 
     def send_message(self, msg):
         self.calls.append("send")
+        if self.send_error is not None:
+            raise self.send_error
         self.sent = msg
 
 
@@ -62,6 +68,8 @@ def fake_smtp(monkeypatch):
     FakeSMTP.instances = []
     FakeSMTP.offer_starttls = True
     FakeSMTP.login_error = None
+    FakeSMTP.send_error = None
+    FakeSMTP.quit_error = None
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
     monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSMTPSSL)
 
@@ -194,6 +202,7 @@ def test_from_settings_needs_host_login_and_alias(household):
 
 async def test_outbox_with_smtp_and_gate_off_sends_nothing(tmp_path):
     from dbr.evidence import EvidenceLog
+    from dbr.ledger import Ledger
     from dbr.models import ActionStatus, Channel, LegalBasis, RemovalAction
     from dbr.outbox import Outbox
 
@@ -208,10 +217,21 @@ async def test_outbox_with_smtp_and_gate_off_sends_nothing(tmp_path):
         subject="s",
         body="b",
     )
-    off = Outbox(sending_enabled=False, evidence=EvidenceLog(tmp_path, "h"), email=transport())
+    ledger = Ledger(tmp_path, "h")
+    off = Outbox(
+        sending_enabled=False,
+        evidence=EvidenceLog(tmp_path, "h"),
+        email=transport(),
+        ledger=ledger,
+    )
     assert (await off.dispatch(action)).status is ActionStatus.HELD
     assert FakeSMTP.instances == []
-    on = Outbox(sending_enabled=True, evidence=EvidenceLog(tmp_path, "h"), email=transport())
+    on = Outbox(
+        sending_enabled=True,
+        evidence=EvidenceLog(tmp_path, "h"),
+        email=transport(),
+        ledger=ledger,
+    )
     res = await on.dispatch(action)
     assert res.status is ActionStatus.SENT and len(FakeSMTP.instances) == 1
     # the recorded reason (and so the evidence log) never shows the alias address
@@ -235,60 +255,114 @@ async def test_gmail_settings_send_over_starttls_on_587(household):
     assert smtp.starttls_context.verify_mode is ssl.CERT_REQUIRED
 
 
-# --- the provider's sending limit (ported from f-ck_data_brokers' outbound.py) ------------
+# What the transport tells the outbox: certain failure, uncertain failure, success.
+
+
+async def test_refused_login_is_mailbox_unavailable_without_text():
+    FakeSMTP.login_error = smtplib.SMTPAuthenticationError(535, PASSWORD.encode())
+    with pytest.raises(MailboxUnavailable) as info:
+        await send(transport())
+    assert PASSWORD not in str(info.value) + "".join(traceback.format_exception(info.value))
+    assert "send" not in FakeSMTP.instances[0].calls
+
+
+async def test_no_connection_is_mailbox_unavailable(monkeypatch):
+    def refuse(*a, **kw):
+        raise TimeoutError(PASSWORD)
+
+    monkeypatch.setattr(smtplib, "SMTP", refuse)
+    with pytest.raises(MailboxUnavailable):
+        await send(transport())
+
+
+async def test_missing_starttls_is_mailbox_unavailable():
+    FakeSMTP.offer_starttls = False
+    with pytest.raises(MailboxUnavailable, match="STARTTLS"):
+        await send(transport())
 
 
 @pytest.mark.parametrize(
-    ("answer", "limited"),
+    "error",
     [
-        ((451, b"4.7.1 Try again later"), True),
-        ((421, b"Service not available"), True),
-        ((550, b"5.7.1 Daily sending quota exceeded"), True),
-        ((521, "Spamschutz: Der Versand ist auf 50 E-Mails pro Stunde begrenzt"), True),
-        ((550, b"5.1.1 The email account that you tried to reach does not exist"), False),
-        ((553, b"5.1.3 Invalid address"), False),
-        ("not a tuple", False),
+        smtplib.SMTPRecipientsRefused({"a@b.test": (550, b"no such user")}),
+        smtplib.SMTPSenderRefused(553, b"sender " + PASSWORD.encode(), "a@b.test"),
+        smtplib.SMTPDataError(554, b"rejected " + PASSWORD.encode()),
     ],
 )
-def test_sending_limit_reads_the_server_answer(answer, limited):
-    from dbr.mail.smtp import sending_limit
-
-    assert sending_limit(answer) is limited
-
-
-def test_limited_reads_smtp_errors():
-    from dbr.mail.smtp import limited
-
-    refused = smtplib.SMTPRecipientsRefused({"p@x.test": (450, b"4.2.1 rate limited")})
-    assert limited(refused)
-    gone = smtplib.SMTPRecipientsRefused({"p@x.test": (550, b"5.1.1 user unknown")})
-    assert not limited(gone)
-    assert limited(smtplib.SMTPDataError(452, b"Too many emails sent today"))
-    assert limited(smtplib.SMTPSenderRefused(451, b"Throttled", "from@x.test"))
-    assert not limited(smtplib.SMTPDataError(554, b"Message rejected"))
-    assert not limited(ConnectionError("down"))
-
-
-async def test_a_provider_limit_is_raised_as_sending_limit_without_the_server_text(monkeypatch):
-    from dbr.mail import SendingLimit
-
-    def refuse(self, msg):
-        raise smtplib.SMTPDataError(452, f"quota exceeded for {PASSWORD}".encode())
-
-    monkeypatch.setattr(FakeSMTP, "send_message", refuse)
-    with pytest.raises(SendingLimit) as caught:
+async def test_server_refusal_is_not_sent_but_not_unavailable(error):
+    FakeSMTP.send_error = error
+    with pytest.raises(NotSent) as info:
         await send(transport())
-    assert PASSWORD not in str(caught.value) and "quota" not in str(caught.value)
-    assert caught.value.__context__ is None and caught.value.__cause__ is None
+    assert not isinstance(info.value, MailboxUnavailable)
+    text = str(info.value) + "".join(traceback.format_exception(info.value))
+    assert PASSWORD not in text and "no such user" not in text
 
 
-async def test_an_unknown_recipient_is_an_ordinary_failure(monkeypatch):
-    from dbr.mail import SendingLimit
-
-    def refuse(self, msg):
-        raise smtplib.SMTPRecipientsRefused({"x@broker.test": (550, b"5.1.1 user unknown")})
-
-    monkeypatch.setattr(FakeSMTP, "send_message", refuse)
-    with pytest.raises(MailError) as caught:
+@pytest.mark.parametrize(
+    "error",
+    [
+        smtplib.SMTPServerDisconnected(PASSWORD),
+        TimeoutError(PASSWORD),
+        OSError(PASSWORD),
+        smtplib.SMTPDataError(-1, b"OK " + PASSWORD.encode()),
+        smtplib.SMTPDataError(200, b"accepted"),
+    ],
+)
+async def test_drop_after_data_is_a_plain_mail_error(error):
+    FakeSMTP.send_error = error
+    with pytest.raises(MailError) as info:
         await send(transport())
-    assert not isinstance(caught.value, SendingLimit)
+    assert not isinstance(info.value, NotSent)
+    assert PASSWORD not in str(info.value) + "".join(traceback.format_exception(info.value))
+
+
+async def test_failing_quit_after_acceptance_is_success():
+    FakeSMTP.quit_error = smtplib.SMTPServerDisconnected(PASSWORD)
+    msg_id = await send(transport())
+    smtp = FakeSMTP.instances[0]
+    assert smtp.sent is not None and "quit" in smtp.calls and len(msg_id) == 16
+
+
+async def test_transport_does_not_retry():
+    FakeSMTP.send_error = smtplib.SMTPDataError(451, b"try later")
+    with pytest.raises(NotSent):
+        await send(transport())
+    assert len(FakeSMTP.instances) == 1
+
+
+async def test_outbox_maps_each_smtp_outcome(tmp_path):
+    from dbr.evidence import EvidenceLog
+    from dbr.ledger import Ledger
+    from dbr.models import ActionStatus, Channel, LegalBasis, RemovalAction
+    from dbr.outbox import Outbox
+
+    cases = [
+        ("login", smtplib.SMTPAuthenticationError(535, b"x"), "mailbox unavailable"),
+        ("send", smtplib.SMTPRecipientsRefused({}), "refused by the server"),
+        ("send", smtplib.SMTPServerDisconnected("x"), "uncertain: not sent again"),
+    ]
+    for i, (where, error, reason) in enumerate(cases):
+        FakeSMTP.login_error = error if where == "login" else None
+        FakeSMTP.send_error = error if where == "send" else None
+        out = Outbox(
+            sending_enabled=True,
+            evidence=EvidenceLog(tmp_path / str(i), "h"),
+            email=transport(),
+            ledger=Ledger(tmp_path / str(i), "h"),
+        )
+        res = await out.dispatch(
+            RemovalAction(
+                household_id="h",
+                person_id="p",
+                broker_id="b",
+                listing_key="k",
+                channel=Channel.EMAIL,
+                legal_basis=LegalBasis.VOLUNTARY,
+                to="privacy@peoplefinder.example.test",
+                subject="s",
+                body="b",
+            )
+        )
+        assert res.status_reason == reason
+        assert res.status is (ActionStatus.HELD if i == 0 else ActionStatus.FAILED)
+        assert "example.test" not in res.status_reason

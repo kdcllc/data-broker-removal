@@ -1,16 +1,21 @@
 # Seed catalog: the people-search sites that most smaller sites copy from (per the
-# IntelTechniques workbook and the Big-Ass Data Broker Opt-Out List). Public facts only.
-# privacy_email / opt_out_url are filled by the import step from each broker's own
-# privacy page; until then the request agent records "no channel" and moves on.
+# IntelTechniques workbook and the Big-Ass Data Broker Opt-Out List), plus two of the largest
+# registered brokers. Id, name, domain and hurdles are ours. privacy_email / opt_out_url were
+# found by scripts/import_brokers.py in the upstream registry data (gary23w/f-ck_data_brokers,
+# MIT, commit 26930d3a5a6e4f106cdb40789b8dee218d26d287; California, Oregon and Texas data
+# broker registries) and written here by hand: role mailboxes and https pages on the broker's
+# own domain only. Radaris has no upstream entry and keeps no channel: the request agent
+# records "no channel" and moves on, never a guess. The imported US brokers are in
+# us_registry.yaml.
 brokers:
-  - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search, hurdles: [email_link]}
-  - {id: whitepages, name: Whitepages, domain: whitepages.com, kind: people_search, hurdles: [phone]}
+  - {id: spokeo, name: Spokeo, domain: spokeo.com, kind: people_search, privacy_email: privacy@spokeo.com, opt_out_url: "https://www.spokeo.com/privacy-policy", hurdles: [email_link]}
+  - {id: whitepages, name: Whitepages, domain: whitepages.com, kind: people_search, privacy_email: legal@whitepages.com, opt_out_url: "https://www.whitepages.com/privacy", hurdles: [phone]}
   - {id: radaris, name: Radaris, domain: radaris.com, kind: people_search, hurdles: [phone, account]}
-  - {id: intelius, name: Intelius, domain: intelius.com, kind: people_search, hurdles: [email_link]}
-  - {id: beenverified, name: BeenVerified, domain: beenverified.com, kind: people_search, hurdles: [email_link]}
-  - {id: truepeoplesearch, name: TruePeopleSearch, domain: truepeoplesearch.com, kind: people_search, hurdles: [captcha]}
-  - {id: fastpeoplesearch, name: FastPeopleSearch, domain: fastpeoplesearch.com, kind: people_search, hurdles: [captcha]}
-  - {id: infotracer, name: InfoTracer, domain: infotracer.com, kind: people_search, hurdles: []}
-  - {id: mylife, name: MyLife, domain: mylife.com, kind: people_search, hurdles: [phone, id_upload]}
-  - {id: acxiom, name: Acxiom, domain: acxiom.com, kind: registered_broker, hurdles: []}
-  - {id: lexisnexis, name: LexisNexis, domain: lexisnexis.com, kind: registered_broker, hurdles: []}
+  - {id: intelius, name: Intelius, domain: intelius.com, kind: people_search, privacy_email: legal@intelius.com, opt_out_url: "https://www.intelius.com/privacy-center", hurdles: [email_link]}
+  - {id: beenverified, name: BeenVerified, domain: beenverified.com, kind: people_search, privacy_email: privacy@beenverified.com, opt_out_url: "https://www.beenverified.com/svc/optout/search/comprehensive_optouts", hurdles: [email_link]}
+  - {id: truepeoplesearch, name: TruePeopleSearch, domain: truepeoplesearch.com, kind: people_search, privacy_email: privacy@truepeoplesearch.com, opt_out_url: "https://www.truepeoplesearch.com/privacy", hurdles: [captcha]}
+  - {id: fastpeoplesearch, name: FastPeopleSearch, domain: fastpeoplesearch.com, kind: people_search, privacy_email: privacy@mtalley.zendesk.com, mail_domain: mtalley.zendesk.com, opt_out_url: "https://www.fastpeoplesearch.com/do-not-sell", hurdles: [captcha]}
+  - {id: infotracer, name: InfoTracer, domain: infotracer.com, kind: people_search, privacy_email: compliance@infopay.com, mail_domain: infopay.com, hurdles: []}
+  - {id: mylife, name: MyLife, domain: mylife.com, kind: people_search, privacy_email: membersupport@mylife.com, opt_out_url: "https://www.mylife.com", hurdles: [phone, id_upload]}
+  - {id: acxiom, name: Acxiom, domain: acxiom.com, kind: registered_broker, tier: largest, privacy_email: askprivacy@acxiom.com, opt_out_url: "https://www.acxiom.com/privacy/us/consumer-instructions/", hurdles: []}
+  - {id: lexisnexis, name: LexisNexis, domain: lexisnexis.com, kind: registered_broker, tier: largest, privacy_email: privacy.inquiries@lexisnexis.com, opt_out_url: "https://www.lexisnexis.com/global/privacy/en/privacy-center-us.page", hurdles: []}

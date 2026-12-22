@@ -1,79 +1,399 @@
-import json
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from dbr.evidence import EvidenceLog
-from dbr.mail import SendingLimit
-from dbr.models import ActionStatus, Channel, LegalBasis, RemovalAction
-from dbr.outbox import (
-    ALREADY_SENT,
-    DAILY_LIMIT,
-    FAILING,
-    PROVIDER_LIMIT,
-    RESEND_DAYS,
-    Outbox,
-    RecordingTransport,
-)
+from dbr.ledger import DAILY_LIMIT, Ledger, LedgerError, MessageStatus, ThreadState
+from dbr.locks import LockHeld
+from dbr.mail import MailboxUnavailable, MailError, NotSent
+from dbr.models import ActionStatus, Channel, LegalBasis, LetterKind, RemovalAction
+from dbr.outbox import Outbox, RecordingTransport
+
+NOW = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
+SECRET = "server said: bad login hunter2 for alias@example.test"
 
 
-def action(channel=Channel.EMAIL, to="privacy@broker.example.test") -> RemovalAction:
+def action(
+    channel=Channel.EMAIL,
+    to="privacy@broker.example.test",
+    key="k",
+    letter=LetterKind.LISTING,
+    broker="b",
+) -> RemovalAction:
     return RemovalAction(
         household_id="h",
         person_id="p",
-        broker_id="b",
-        listing_key="k",
+        broker_id=broker,
+        listing_key=key,
         channel=channel,
         legal_basis=LegalBasis.VOLUNTARY,
         to=to,
         subject="s",
         body="b",
+        letter=letter,
     )
+
+
+class Failing:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+        self.calls = 0
+
+    async def send(self, **_):
+        self.calls += 1
+        raise self.exc
+
+
+class Hanging:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    async def send(self, **_):
+        self.started.set()
+        await asyncio.Event().wait()
+
+
+class Flip:
+    """A gate that answers from a list, then keeps the last answer."""
+
+    def __init__(self, *answers: bool) -> None:
+        self.answers = list(answers)
+
+    def on(self) -> bool:
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+def make(tmp_path, transport=None, *, gate=None, ledger=True, enabled=True, clock=None):
+    led = Ledger(tmp_path, "h") if ledger else None
+    kw = {"gate": gate} if gate is not None else {"sending_enabled": enabled}
+    out = Outbox(
+        evidence=EvidenceLog(tmp_path, "h"),
+        email=transport,
+        reply_to="removals@example.test",
+        ledger=led,
+        clock=clock or (lambda: NOW),
+        **kw,
+    )
+    return out, led
+
+
+def steps(tmp_path):
+    return [x["step"] for x in EvidenceLog(tmp_path, "h").read()]
 
 
 async def test_gate_off_holds_and_never_calls_transport(tmp_path):
     t = RecordingTransport()
-    out = Outbox(sending_enabled=False, evidence=EvidenceLog(tmp_path, "h"), email=t)
+    out, led = make(tmp_path, t, enabled=False)
     res = await out.dispatch(action())
     assert res.status is ActionStatus.HELD and res.status_reason == "sending is off"
     assert t.sent == []
+    assert not led.path.exists() and not led.path.parent.exists()  # nothing created
+    assert steps(tmp_path) == ["outbox"]
 
 
 async def test_gate_on_sends_email_through_transport(tmp_path):
     t = RecordingTransport()
-    out = Outbox(
-        sending_enabled=True,
-        evidence=EvidenceLog(tmp_path, "h"),
-        email=t,
-        reply_to="removals@example.test",
-    )
+    out, led = make(tmp_path, t)
     res = await out.dispatch(action())
     assert res.status is ActionStatus.SENT
     assert t.sent[0]["to"] == "privacy@broker.example.test"
     assert t.sent[0]["reply_to"] == "removals@example.test"
+    thread = led.thread("k")
+    assert thread.state is ThreadState.SENT and thread.sent_at == NOW
+    assert thread.messages[0].status is MessageStatus.SENT
+
+
+async def test_order_gate_reserve_reserved_line_transport_finish_line(tmp_path):
+    seen = {}
+
+    class Spy:
+        async def send(self, **_):
+            seen["state"] = led.thread("k").state
+            seen["steps"] = steps(tmp_path)
+            return "id1"
+
+    out, led = make(tmp_path, Spy())
+    await out.dispatch(action(), response_days=45)
+    assert seen["state"] is ThreadState.SENDING  # reserved before the transport
+    assert seen["steps"] == ["outbox_reserved"]  # and its line written before it
+    assert steps(tmp_path) == ["outbox_reserved", "outbox"]
+    assert led.thread("k").response_days == 45
+    reserved, final = EvidenceLog(tmp_path, "h").read()
+    for field in ("person_id", "broker_id", "listing_key", "letter", "legal_basis"):
+        assert field in reserved
+    assert reserved["response_days"] == 45 and "law_state" in reserved
+    assert final["status"] == "sent" and final["letter"] == "listing"
 
 
 async def test_gate_on_without_transport_still_holds(tmp_path):
-    out = Outbox(sending_enabled=True, evidence=EvidenceLog(tmp_path, "h"))
+    out, led = make(tmp_path, None)
     assert (await out.dispatch(action())).status is ActionStatus.HELD
+    assert not led.path.exists()
+
+
+async def test_no_ledger_holds_and_sends_nothing(tmp_path):
+    t = RecordingTransport()
+    out, _ = make(tmp_path, t, ledger=False)
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.HELD and res.status_reason == "no request ledger"
+    assert t.sent == [] and steps(tmp_path) == ["outbox"]
 
 
 async def test_web_form_waits_for_browser_worker(tmp_path):
-    out = Outbox(
-        sending_enabled=True, evidence=EvidenceLog(tmp_path, "h"), email=RecordingTransport()
-    )
+    out, led = make(tmp_path, RecordingTransport())
     res = await out.dispatch(action(channel=Channel.WEB_FORM, to="https://x.test/form"))
     assert res.status is ActionStatus.HELD and "browser" in res.status_reason
+    assert not led.path.exists()
 
 
-async def test_transport_error_is_recorded_as_failed(tmp_path):
-    class Broken:
-        async def send(self, **_):
-            raise ConnectionError("smtp down")
+async def test_reserve_errors_hold_and_send_nothing(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+    for exc, reason in ((LedgerError("x"), "unreadable"), (LockHeld("x"), "busy")):
 
-    out = Outbox(sending_enabled=True, evidence=EvidenceLog(tmp_path, "h"), email=Broken())
+        def boom(*a, _exc=exc, **k):
+            raise _exc
+
+        monkeypatch.setattr(led, "reserve", boom)
+        res = await out.dispatch(action())
+        assert res.status is ActionStatus.HELD and reason in res.status_reason
+    assert t.sent == [] and "outbox_reserved" not in steps(tmp_path)
+
+
+async def test_full_disk_at_reserve_holds_and_sends_nothing(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(led, "reserve", full)
+    for _ in range(2):  # the disk stays full
+        res = await out.dispatch(action())
+        assert res.status is ActionStatus.HELD
+        assert res.status_reason == "request ledger unavailable"
+    assert t.sent == []
+
+
+async def test_full_disk_for_evidence_never_raises_and_keeps_true_status(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+
+    def full(step, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(out.evidence, "write", full)
+    # the reserved line cannot be written: nothing is sent, the reservation is undone
     res = await out.dispatch(action())
-    assert res.status is ActionStatus.FAILED and res.status_reason == "ConnectionError"
+    assert res.status is ActionStatus.HELD and t.sent == [] and led.thread("k") is None
+    assert out.evidence_failed is True
+    # gate off: the held action is returned, not an exception
+    off, _ = make(tmp_path / "off", t, enabled=False)
+    monkeypatch.setattr(off.evidence, "write", full)
+    assert (await off.dispatch(action())).status is ActionStatus.HELD
+    assert off.evidence_failed is True
+
+
+async def test_evidence_failure_after_send_keeps_sent_status(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+    real = out.evidence.write
+
+    def full_after_reserved(step, **kw):
+        if step == "outbox_reserved":
+            return real(step, **kw)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(out.evidence, "write", full_after_reserved)
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.SENT and len(t.sent) == 1
+    assert out.evidence_failed is True
+    assert led.thread("k").state is ThreadState.SENT
+    dup = await out.dispatch(action())  # the duplicate line fails too: still no raise
+    assert dup.status is ActionStatus.SKIPPED and len(t.sent) == 1
+
+
+async def test_unreadable_ledger_file_sends_nothing(tmp_path):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+    led.path.parent.mkdir(parents=True)
+    led.path.write_text("{not json")
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.HELD and t.sent == []
+
+
+async def test_gate_off_after_reserve_releases_and_writes_no_reserved_line(tmp_path):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t, gate=Flip(True, False))
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.HELD and res.status_reason == "sending is off"
+    assert t.sent == [] and led.thread("k") is None and led.sent_today(NOW) == 0
+    assert steps(tmp_path) == ["outbox"]
+    assert "outcome" not in EvidenceLog(tmp_path, "h").read()[0]
+
+
+async def test_reserved_line_failure_releases_and_sends_nothing(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+
+    def no_write(step, **kw):
+        if step == "outbox_reserved":
+            raise OSError("disk full")
+
+    monkeypatch.setattr(out.evidence, "write", no_write)
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.HELD and t.sent == []
+    assert led.thread("k") is None and led.sent_today(NOW) == 0
+
+
+async def test_duplicate_is_skipped_with_its_own_step(tmp_path):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+    await out.dispatch(action())
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.SKIPPED and res.status_reason == "already requested"
+    assert len(t.sent) == 1
+    assert steps(tmp_path) == ["outbox_reserved", "outbox", "outbox_duplicate"]
+    assert led.thread("k").state is ThreadState.SENT  # state untouched
+    # a follow-up with nothing open is a duplicate-style refusal too
+    res = await out.dispatch(action(key="zz", letter=LetterKind.REMINDER))
+    assert res.status is ActionStatus.SKIPPED and len(t.sent) == 1
+
+
+async def test_daily_limit_holds_without_evidence_line(tmp_path):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+    for i in range(DAILY_LIMIT):
+        assert (await out.dispatch(action(key=f"k{i}", broker=f"b{i}"))).status is (
+            ActionStatus.SENT
+        )
+    before = steps(tmp_path)
+    res = await out.dispatch(action(key="extra", broker="bx"))
+    assert res.status is ActionStatus.HELD and res.status_reason == "daily limit reached"
+    assert steps(tmp_path) == before and len(t.sent) == DAILY_LIMIT
+
+
+async def test_mailbox_unavailable_releases_and_ends_the_pass(tmp_path):
+    out, led = make(tmp_path, Failing(MailboxUnavailable(SECRET)))
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.HELD and res.status_reason == "mailbox unavailable"
+    assert out.unavailable is True
+    assert led.thread("k") is None and led.sent_today(NOW) == 0  # no try counted
+    final = EvidenceLog(tmp_path, "h").read()[-1]
+    assert final["status"] == "held" and final["outcome"] == "released"
+
+
+async def test_not_sent_is_a_counted_try(tmp_path):
+    out, led = make(tmp_path, Failing(NotSent(SECRET)))
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.FAILED and out.unavailable is False
+    th = led.thread("k")
+    assert th.state is ThreadState.QUEUED and th.messages[0].status is MessageStatus.FAILED
+    assert EvidenceLog(tmp_path, "h").read()[-1]["outcome"] == "not_sent"
+
+
+async def test_other_error_is_uncertain_and_never_sent_again(tmp_path):
+    t = Failing(MailError(SECRET))
+    out, led = make(tmp_path, t)
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.FAILED
+    assert res.status_reason == "uncertain: not sent again"
+    assert led.thread("k").state is ThreadState.UNCERTAIN
+    assert EvidenceLog(tmp_path, "h").read()[-1]["outcome"] == "uncertain"
+    again = await out.dispatch(action())
+    assert again.status is ActionStatus.SKIPPED and t.calls == 1
+    # a plain exception is uncertain too
+    out2, led2 = make(tmp_path / "2", Failing(ConnectionError(SECRET)))
+    res = await out2.dispatch(action())
+    assert res.status_reason == "uncertain: not sent again"
+
+
+async def test_no_server_text_in_reasons_or_evidence(tmp_path):
+    for i, exc in enumerate((MailboxUnavailable(SECRET), NotSent(SECRET), MailError(SECRET))):
+        out, _ = make(tmp_path / str(i), Failing(exc))
+        res = await out.dispatch(action())
+        assert "hunter2" not in res.status_reason and "@" not in res.status_reason
+        text = (tmp_path / str(i) / "evidence" / "h.jsonl").read_text()
+        assert "hunter2" not in text and "alias@" not in text
+
+
+async def test_failed_finish_after_send_is_not_reported_as_not_sent(tmp_path, monkeypatch):
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+
+    def boom(*a, **k):
+        raise LockHeld("x")
+
+    monkeypatch.setattr(led, "finish", boom)
+    res = await out.dispatch(action())
+    assert res.status is ActionStatus.SENT and len(t.sent) == 1
+    assert led.thread("k").state is ThreadState.SENDING
+    assert led.recover(NOW) == ["k"] and led.thread("k").state is ThreadState.UNCERTAIN
+
+
+async def test_cancellation_leaves_the_reservation_sending(tmp_path):
+    t = Hanging()
+    out, led = make(tmp_path, t)
+    task = asyncio.create_task(out.dispatch(action()))
+    await asyncio.wait_for(t.started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    th = led.thread("k")
+    assert th.state is ThreadState.SENDING and th.messages[0].status is MessageStatus.SENDING
+    assert steps(tmp_path) == ["outbox_reserved"]
+
+
+async def test_response_days_reach_reserve_and_default_is_30(tmp_path):
+    out, led = make(tmp_path, RecordingTransport())
+    await out.dispatch(action(key="a", broker="ba"))
+    await out.dispatch(action(key="b2", broker="bb"), response_days=45)
+    assert led.thread("a").due_at == NOW + timedelta(days=30)
+    assert led.thread("b2").due_at == NOW + timedelta(days=45)
+
+
+async def test_released_try_leaves_no_line_to_free_a_crashed_reminder(tmp_path):
+    """A crashed reminder, then a try that is released, then a lost ledger: the rebuilt
+    ledger still holds the reminder as used."""
+    t = RecordingTransport()
+    out, led = make(tmp_path, t)
+    await out.dispatch(action())
+    hang = Hanging()
+    crashed, _ = make(tmp_path, hang)
+    task = asyncio.create_task(crashed.dispatch(action(letter=LetterKind.REMINDER)))
+    await asyncio.wait_for(hang.started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    led.recover(NOW)  # the next process
+    # a later try is released because the gate turns off right after reserve
+    flip, _ = make(tmp_path, t, gate=Flip(True, False))
+    res = await flip.dispatch(action(letter=LetterKind.ANSWER_ID))
+    assert res.status is ActionStatus.HELD and res.status_reason == "sending is off"
+    lines = EvidenceLog(tmp_path, "h").read()
+    assert not any(x.get("outcome") == "released" for x in lines)
+    led.path.unlink()  # the ledger is lost
+    fresh, led2 = make(tmp_path, t)
+    again = await fresh.dispatch(action(letter=LetterKind.REMINDER))
+    assert again.status is ActionStatus.SKIPPED and len(t.sent) == 1
+    assert led2.thread("k").used(LetterKind.REMINDER)
+
+
+async def test_released_mailbox_line_replays_as_released(tmp_path):
+    out, led = make(tmp_path, Failing(MailboxUnavailable("x")))
+    await out.dispatch(action())
+    led.path.unlink(missing_ok=True)
+    assert Ledger(tmp_path, "h").thread("k") is None  # rebuilt: nothing was ever reserved
+
+
+async def test_gate_off_never_touches_an_existing_ledger(tmp_path):
+    out, led = make(tmp_path, RecordingTransport())
+    await out.dispatch(action())
+    data = led.path.read_bytes()
+    off, _ = make(tmp_path, RecordingTransport(), enabled=False)
+    await off.dispatch(action(key="other", broker="bo"))
+    assert led.path.read_bytes() == data
 
 
 def test_evidence_log_refuses_personal_fields(tmp_path):
@@ -82,198 +402,3 @@ def test_evidence_log_refuses_personal_fields(tmp_path):
         log.write("x", full_name="A B")
     log.write("x", person_id="p")
     assert log.read()[0]["household_id"] == "h"
-
-
-# --- send safety: no repeats within 45 days, the daily limit, the provider's limit --------
-NOW = datetime(2026, 12, 21, 15, 0, tzinfo=UTC)
-
-
-def letter(person="p", broker="b", key="k") -> RemovalAction:
-    return action().model_copy(
-        update={"person_id": person, "broker_id": broker, "listing_key": key}
-    )
-
-
-def _log_sent(tmp_path, at, person="p", broker="b", status="sent", reason="message x"):
-    """An earlier outbox line, as an earlier run wrote it."""
-    path = tmp_path / "evidence" / "h.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = {
-        "at": at.isoformat(),
-        "household_id": "h",
-        "step": "outbox",
-        "person_id": person,
-        "broker_id": broker,
-        "listing_key": "k",
-        "status": status,
-        "status_reason": reason,
-    }
-    with path.open("a") as fh:
-        fh.write(json.dumps(line) + "\n")
-
-
-def _outbox(tmp_path, transport, **kw):
-    return Outbox(
-        sending_enabled=True,
-        evidence=EvidenceLog(tmp_path, "h"),
-        email=transport,
-        clock=lambda: NOW,
-        **kw,
-    )
-
-
-async def test_a_request_sent_within_45_days_is_not_sent_again(tmp_path):
-    _log_sent(tmp_path, NOW - timedelta(days=RESEND_DAYS - 1))
-    t = RecordingTransport()
-    res = await _outbox(tmp_path, t).dispatch(letter())
-    assert res.status is ActionStatus.SKIPPED and res.status_reason == ALREADY_SENT
-    assert t.sent == []
-    # Another person at the same broker, or the same person elsewhere, still goes.
-    out = _outbox(tmp_path, t)
-    assert (await out.dispatch(letter(person="q"))).status is ActionStatus.SENT
-    assert (await out.dispatch(letter(broker="c"))).status is ActionStatus.SENT
-
-
-async def test_a_request_sent_45_days_ago_or_more_goes_again(tmp_path):
-    _log_sent(tmp_path, NOW - timedelta(days=RESEND_DAYS))
-    t = RecordingTransport()
-    assert (await _outbox(tmp_path, t).dispatch(letter())).status is ActionStatus.SENT
-
-
-async def test_held_or_failed_requests_do_not_count_as_sent(tmp_path):
-    _log_sent(tmp_path, NOW - timedelta(days=1), status="held", reason="sending is off")
-    _log_sent(tmp_path, NOW - timedelta(days=1), status="failed", reason="ConnectionError")
-    t = RecordingTransport()
-    assert (await _outbox(tmp_path, t).dispatch(letter())).status is ActionStatus.SENT
-
-
-async def test_one_run_never_sends_the_same_broker_and_person_twice(tmp_path):
-    t = RecordingTransport()
-    out = _outbox(tmp_path, t)
-    assert (await out.dispatch(letter(key="k1"))).status is ActionStatus.SENT
-    second = await out.dispatch(letter(key="k2"))  # a second listing at the same broker
-    assert second.status is ActionStatus.SKIPPED and len(t.sent) == 1
-    # A new run reads the log the first one wrote.
-    again = await _outbox(tmp_path, t).dispatch(letter(key="k1"))
-    assert again.status is ActionStatus.SKIPPED and len(t.sent) == 1
-
-
-async def test_the_daily_limit_holds_the_rest_back_for_a_later_day(tmp_path):
-    t = RecordingTransport()
-    out = _outbox(tmp_path, t, daily_limit=2)
-    results = [await out.dispatch(letter(broker=f"b{n}")) for n in range(4)]
-    assert [r.status for r in results] == [
-        ActionStatus.SENT,
-        ActionStatus.SENT,
-        ActionStatus.DEFERRED,
-        ActionStatus.DEFERRED,
-    ]
-    assert results[2].status_reason == DAILY_LIMIT and out.deferred == 2
-    assert len(t.sent) == 2
-    # Held-back letters are their own status in the log, ids only.
-    lines = [x for x in EvidenceLog(tmp_path, "h").read() if x["status"] == "deferred"]
-    assert [x["broker_id"] for x in lines] == ["b2", "b3"]
-    assert all("to" not in x and "body" not in x for x in lines)
-
-
-async def test_the_daily_limit_counts_today_only_from_the_log(tmp_path):
-    _log_sent(tmp_path, NOW - timedelta(hours=2), broker="earlier-today")
-    _log_sent(tmp_path, NOW - timedelta(days=1), broker="yesterday-1")
-    _log_sent(tmp_path, NOW - timedelta(days=1), broker="yesterday-2")
-    t = RecordingTransport()
-    out = _outbox(tmp_path, t, daily_limit=2)
-    assert (await out.dispatch(letter(broker="x"))).status is ActionStatus.SENT
-    assert (await out.dispatch(letter(broker="y"))).status is ActionStatus.DEFERRED
-    # The next UTC day starts again.
-    later = Outbox(
-        sending_enabled=True,
-        evidence=EvidenceLog(tmp_path, "h"),
-        email=t,
-        daily_limit=2,
-        clock=lambda: NOW + timedelta(days=1),
-    )
-    assert (await later.dispatch(letter(broker="y"))).status is ActionStatus.SENT
-
-
-async def test_a_zero_limit_sends_nothing(tmp_path):
-    t = RecordingTransport()
-    res = await _outbox(tmp_path, t, daily_limit=0).dispatch(letter())
-    assert res.status is ActionStatus.DEFERRED and t.sent == []
-
-
-async def test_the_limit_applies_only_while_the_gate_is_on(tmp_path):
-    out = Outbox(
-        sending_enabled=False,
-        evidence=EvidenceLog(tmp_path, "h"),
-        email=RecordingTransport(),
-        daily_limit=0,
-    )
-    res = await out.dispatch(letter())
-    assert res.status is ActionStatus.HELD and res.status_reason == "sending is off"
-    assert out.deferred == 0
-
-
-class Limited:
-    """A transport whose provider takes ``room`` emails, then reports its limit."""
-
-    def __init__(self, room: int) -> None:
-        self.room = room
-        self.sent: list[str] = []
-
-    async def send(self, *, to, subject, body, reply_to):
-        if len(self.sent) >= self.room:
-            raise SendingLimit("smtp provider sending limit")
-        self.sent.append(to)
-        return f"m{len(self.sent)}"
-
-
-async def test_a_provider_limit_stops_the_rest_of_the_batch_for_the_day(tmp_path):
-    t = Limited(room=1)
-    out = _outbox(tmp_path, t)
-    results = [await out.dispatch(letter(broker=f"b{n}")) for n in range(4)]
-    assert [r.status for r in results] == [
-        ActionStatus.SENT,
-        ActionStatus.DEFERRED,
-        ActionStatus.DEFERRED,
-        ActionStatus.DEFERRED,
-    ]
-    assert all(r.status_reason == PROVIDER_LIMIT for r in results[1:])
-    assert len(t.sent) == 1 and out.deferred == 3
-    # Only one attempt hit the provider: the rest were not tried.
-    t.room = 100
-    same_day = _outbox(tmp_path, t)
-    assert (await same_day.dispatch(letter(broker="b9"))).status is ActionStatus.DEFERRED
-    assert len(t.sent) == 1
-    next_day = Outbox(
-        sending_enabled=True,
-        evidence=EvidenceLog(tmp_path, "h"),
-        email=t,
-        clock=lambda: NOW + timedelta(days=1),
-    )
-    assert (await next_day.dispatch(letter(broker="b9"))).status is ActionStatus.SENT
-
-
-async def test_repeated_failures_hold_the_rest_back(tmp_path):
-    class Down:
-        calls = 0
-
-        async def send(self, **_):
-            Down.calls += 1
-            raise ConnectionError("down")
-
-    out = _outbox(tmp_path, Down())
-    results = [await out.dispatch(letter(broker=f"b{n}")) for n in range(5)]
-    assert [r.status for r in results[:3]] == [ActionStatus.FAILED] * 3
-    assert [r.status for r in results[3:]] == [ActionStatus.DEFERRED] * 2
-    assert results[3].status_reason == FAILING and Down.calls == 3
-
-
-def test_daily_send_limit_setting():
-    from dbr.config import Settings
-
-    assert Settings.from_env({}).daily_send_limit == 100
-    assert Settings.from_env({"DBR_DAILY_SEND_LIMIT": " 25 "}).daily_send_limit == 25
-    assert Settings.from_env({"DBR_DAILY_SEND_LIMIT": "0"}).daily_send_limit == 0
-    for bad in ("-1", "ten", "1e3", "１０", "1000000"):
-        with pytest.raises(ValueError, match="DBR_DAILY_SEND_LIMIT"):
-            Settings.from_env({"DBR_DAILY_SEND_LIMIT": bad})

@@ -5,13 +5,14 @@
 <p>The latest status for each family member at each broker, from the evidence log and
 broker replies. A request's state outranks a later re-scan of the same broker. Turn
 brokers on or off for this household in <a href="/settings/brokers">Settings, Brokers</a>.</p>
+{% if ledger_problem %}<p class="notice">{{ ledger_problem }}</p>{% endif %}
 {% if ctx.household and ctx.brokers %}
 <div class="scroll">
 <table>
   <thead><tr><th scope="col">Broker</th><th scope="col">Search flow</th>
   {% for m in ctx.household.members %}<th scope="col">{{ m.full_name }}</th>{% endfor %}</tr></thead>
   <tbody>
-  {% for b in ctx.brokers %}
+  {% for b in shown %}
   <tr>
     <th scope="row">{{ b.name }}{% if b.id in disabled %} <span class="muted">(turned off)</span>{% endif %}</th>
     <td>{% if b.id in ctx.flows %}yes{% else %}<span class="muted">no flow</span>{% endif %}</td>
@@ -23,8 +24,14 @@ brokers on or off for this household in <a href="/settings/brokers">Settings, Br
   </tbody>
 </table>
 </div>
+{% if hidden_count %}<p class="small">{{ hidden_count }} more broker{{ "s" if hidden_count != 1 else "" }} in the catalog {{ "are" if hidden_count != 1 else "is" }} off and
+{{ "have" if hidden_count != 1 else "has" }} no status; turn them on in <a href="/settings/brokers">Settings, Brokers</a>.</p>{% endif %}
 <p class="small">found · none · blocked (a bot check, left alone) · no flow (no verified
 search flow yet) · requested (written, no channel yet) · held (waiting for the send gate)
-· held back (over the day's send limit: it goes on a later day) · sent · confirmed · unverified confirmed (sender not proven) · needs info · rejected.</p>
+· sent · confirmed · unverified confirmed (sender not proven) · needs info · rejected.
+Once a letter is queued, the request's own state from the request ledger is shown instead:
+queued · waiting for reply · reminder sent · final notice sent · confirmed · no record ·
+no answer · refused · unresolved · not certain it was sent (never sent again, and a reply
+that carries its reference proves it went).</p>
 {% endif %}
 {% endblock %}

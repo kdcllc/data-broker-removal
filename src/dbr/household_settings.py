@@ -20,9 +20,12 @@ inbox state (on Azure, the data share the jobs and the web UI both mount):
     sending_requested_at: ...        # when the owner turned it on, after the previews
     sending_requested_by: owner      # "owner" (local) or a hash of the signed-in id
     sending_fingerprint: 0123abcd...   # the letters' fingerprint when it was turned on
-    send_backlog_at: ...             # when a cycle last held letters back for a later
-                                     # day (the daily or the provider's send limit)
     disabled_brokers: [radaris]      # catalog brokers turned off for this household
+    enabled_brokers: [acme]          # opt-ins for catalog brokers that are off by default
+    letter_mode: matched             # matched | direct (letters that name no listing)
+    last_letters_started_at: ...     # the daily letters pass, as for a cycle
+    last_letters_finished_at: ...
+    last_letters_exit: 0
     letter_intro: ...                # the owner's own words in each letter (dbr.letters)
     letter_closing: ...
 
@@ -76,14 +79,6 @@ count, not a calendar month, so a cycle started on the 31st does not slip or bun
 While the schedule is ``weekly`` or ``monthly`` the inbox is also read once a UTC day.
 ``off`` runs nothing by itself. A cycle started on request counts as the last cycle, so
 the clock starts again.
-
-Backlog: a cycle whose outbox held letters back for a later day (the daily send limit, or
-the mail provider's limit; ``dbr.outbox``) records when in ``send_backlog_at``
-(``record_backlog``, under the settings lock), and a cycle that held none back clears it.
-While it is set, the first check on a later UTC day than both that time and the last
-cycle's start runs a cycle (``backlog``), whatever the schedule (``off`` included: those
-letters are the rest of a cycle that already ran). That cycle sends nothing twice: the
-outbox skips a request sent to the same broker for the same person within 45 days.
 """
 
 from __future__ import annotations
@@ -110,7 +105,7 @@ from pydantic import (
 
 from dbr.letters import LetterWording, check_text
 from dbr.locks import LockHeld, exclusive
-from dbr.models import Slug
+from dbr.models import Broker, LetterMode, Slug
 from dbr.profiles import write_with_backup
 
 
@@ -147,7 +142,7 @@ SENDING_FIELDS = (
     "sending_requested_by",
     "sending_fingerprint",
 )
-BROKER_FIELDS = ("disabled_brokers",)
+BROKER_FIELDS = ("disabled_brokers", "enabled_brokers", "letter_mode")
 LETTER_FIELDS = ("letter_intro", "letter_closing")
 # Who turned sending on: "owner" (loopback, no sign-in) or 12 hex characters of a hash
 # of the signed-in principal id (never the id itself).
@@ -156,17 +151,24 @@ RequestedBy = Annotated[str, StringConstraints(pattern=r"^(?:owner|[0-9a-f]{12})
 Fingerprint = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{16}$")]
 BACKUP_PREFIX = "settings-"
 # The request field and the start-time field of each kind of work.
-Work = Literal["cycle", "inbox"]
+Work = Literal["cycle", "inbox", "letters"]
+# The letters pass has no request button, so no request field.
 REQUEST_FIELD: dict[str, str] = {"cycle": "run_requested_at", "inbox": "inbox_requested_at"}
 STARTED_FIELD: dict[str, str] = {
     "cycle": "last_cycle_started_at",
     "inbox": "last_inbox_started_at",
+    "letters": "last_letters_started_at",
 }
 FINISHED_FIELD: dict[str, str] = {
     "cycle": "last_cycle_finished_at",
     "inbox": "last_inbox_finished_at",
+    "letters": "last_letters_finished_at",
 }
-EXIT_FIELD: dict[str, str] = {"cycle": "last_cycle_exit", "inbox": "last_inbox_exit"}
+EXIT_FIELD: dict[str, str] = {
+    "cycle": "last_cycle_exit",
+    "inbox": "last_inbox_exit",
+    "letters": "last_letters_exit",
+}
 RequestState = Literal["pending", "stale", "invalid"]
 RunState = Literal["never", "running", "finished", "did_not_finish", "invalid"]
 
@@ -212,16 +214,18 @@ class HouseholdSettings(BaseModel):
     last_inbox_started_at: AwareDatetime | None = None
     last_inbox_finished_at: AwareDatetime | None = None
     last_inbox_exit: int | None = None
+    last_letters_started_at: AwareDatetime | None = None
+    last_letters_finished_at: AwareDatetime | None = None
+    last_letters_exit: int | None = None
     sending_requested: bool = False
     sending_requested_at: AwareDatetime | None = None
     sending_requested_by: RequestedBy | None = None
     sending_fingerprint: Fingerprint | None = None
     disabled_brokers: list[Slug] = Field(default_factory=list)
+    enabled_brokers: list[Slug] = Field(default_factory=list)
+    letter_mode: LetterMode = LetterMode.MATCHED
     letter_intro: str | None = None
     letter_closing: str | None = None
-    # Written by a cycle that held letters back for a later day; cleared by one that did
-    # not (see the module docstring).
-    send_backlog_at: AwareDatetime | None = None
     # Which lenient fields were not valid in the file and were read as their default
     # (field names and rules only). Not written back.
     _notes: list[str] = PrivateAttr(default_factory=list)
@@ -241,7 +245,8 @@ class HouseholdSettings(BaseModel):
         return hashlib.sha256(json.dumps(owned, sort_keys=True).encode()).hexdigest()[:16]
 
     def requested_at(self, work: Work) -> datetime | None:
-        return getattr(self, REQUEST_FIELD[work])
+        field = REQUEST_FIELD.get(work)
+        return getattr(self, field) if field else None
 
     def started_at(self, work: Work) -> datetime | None:
         return getattr(self, STARTED_FIELD[work])
@@ -276,23 +281,10 @@ class HouseholdSettings(BaseModel):
             return "finished"
         return "did_not_finish" if now - started > JOB_TIMEOUT else "running"
 
-    def backlog_due(self, now: datetime) -> bool:
-        """Whether letters held back for a later day wait, and neither the cycle that held
-        them back nor any other cycle started on this UTC day."""
-        today = now.astimezone(UTC).date()
-        held = valid(self.send_backlog_at, now)
-        if held is None or held.astimezone(UTC).date() >= today:
-            return False
-        started = valid(self.last_cycle_started_at, now)
-        return started is None or started.astimezone(UTC).date() < today
-
     def cycle_reason(self, now: datetime) -> str | None:
-        """Why a check should run a cycle now (``requested``, ``backlog`` or ``due``), or
-        None."""
+        """Why a check should run a cycle now (``requested`` or ``due``), or None."""
         if self.request("cycle", now) == "pending":
             return "requested"
-        if self.backlog_due(now):
-            return "backlog"
         if self.schedule is Schedule.OFF:
             return None
         next_on = self.next_cycle_on(now)
@@ -312,6 +304,24 @@ class HouseholdSettings(BaseModel):
             return "daily"
         return None
 
+    def letters_reason(self, now: datetime) -> str | None:
+        """Why a check should run the letters pass now (``daily``), or None: due once a
+        UTC day, only while the schedule is not off."""
+        if self.schedule is Schedule.OFF:
+            return None
+        last = valid(self.last_letters_started_at, now)
+        if last is None or last.astimezone(UTC).date() < now.astimezone(UTC).date():
+            return "daily"
+        return None
+
+    def brokers_off(self, brokers: Collection[Broker]) -> set[str]:
+        """The brokers that are off: ``disabled_brokers``, and each ``default_off`` broker
+        the owner has not opted into (``enabled_brokers``)."""
+        opted_in = set(self.enabled_brokers)
+        return set(self.disabled_brokers) | {
+            i for i in default_off_ids(brokers) if i not in opted_in
+        }
+
     def next_cycle_on(self, now: datetime) -> date | None:
         """The UTC date from which the schedule runs the next cycle; None when it is off
         or no cycle has run yet, or the last start is not valid (the next check then
@@ -320,6 +330,12 @@ class HouseholdSettings(BaseModel):
         if self.schedule is Schedule.OFF or started is None:
             return None
         return started.astimezone(UTC).date() + timedelta(days=INTERVAL_DAYS[self.schedule])
+
+
+def default_off_ids(brokers: Collection[Broker]) -> set[str]:
+    """Ids of the brokers that are off until the owner opts in; what is off with no
+    settings file at all."""
+    return {b.id for b in brokers if b.default_off}
 
 
 def settings_path(data_dir: Path, household_id: str) -> Path:
@@ -332,6 +348,8 @@ _LENIENT: dict[str, TypeAdapter[Any]] = {
     "sending_requested_by": TypeAdapter(RequestedBy | None),
     "sending_fingerprint": TypeAdapter(Fingerprint | None),
     "disabled_brokers": TypeAdapter(list[Slug]),
+    "enabled_brokers": TypeAdapter(list[Slug]),
+    "letter_mode": TypeAdapter(LetterMode),
     "letter_intro": TypeAdapter(str | None),
     "letter_closing": TypeAdapter(str | None),
 }
@@ -528,13 +546,3 @@ def recent(at: datetime | None, now: datetime) -> bool:
     slightly ahead of this clock counts as recent; one more than ``FUTURE_SKEW`` ahead
     is not valid and does not count."""
     return at is not None and not in_future(at, now) and now - at < START_INTERVAL
-
-
-def record_backlog(data_dir: Path, household_id: str, deferred: int, *, now: datetime) -> None:
-    """After a cycle: set ``send_backlog_at`` to ``now`` when it held ``deferred`` letters
-    back for a later day, clear it when it held none back."""
-
-    def change(current: HouseholdSettings) -> HouseholdSettings:
-        return current.model_copy(update={"send_backlog_at": now if deferred > 0 else None})
-
-    update_settings(data_dir, household_id, change, now=now)

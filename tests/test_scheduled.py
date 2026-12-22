@@ -9,13 +9,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from dbr import cli
-from dbr.evidence import EvidenceLog
 from dbr.household_settings import (
     HouseholdSettings,
     Schedule,
     dump_settings,
     load_settings,
     settings_path,
+    update_settings,
 )
 from dbr.mail.vault import IMAP_SECRET, MemorySecretStore
 
@@ -57,10 +57,13 @@ class Steps:
     def __init__(self, data_dir) -> None:
         self.data_dir = data_dir
         self.calls: list[tuple[str, object, HouseholdSettings]] = []
-        self.codes = {"inbox": 0, "cycle": 0}
+        self.codes = {"inbox": 0, "cycle": 0, "letters": 0}
+        self.cycle_starts = True
 
     def step(self, name):
         async def run(args, settings):
+            if name == "cycle":
+                args.cycle_started = self.cycle_starts  # what the real `_run` reports
             self.calls.append((name, args, load_settings(self.data_dir, HID)))
             return self.codes[name]
 
@@ -76,6 +79,7 @@ def steps(tmp_path, monkeypatch):
     s = Steps(tmp_path)
     monkeypatch.setattr(cli, "_inbox", s.step("inbox"))
     monkeypatch.setattr(cli, "_run", s.step("cycle"))
+    monkeypatch.setattr(cli, "_letters", s.step("letters"))
     return s
 
 
@@ -124,7 +128,12 @@ def test_off_never_runs_however_long_ago_the_last_cycle(tmp_path, steps, capsys)
 def test_weekly_and_monthly_due_and_not_due(tmp_path, steps, capsys, schedule, days_ago, due):
     # Started 30 seconds later in the day than this check: dates count, not hours.
     last = None if days_ago is None else NOW - timedelta(days=days_ago, seconds=-30)
-    _write(tmp_path, schedule=schedule, last_cycle_started_at=last)
+    _write(
+        tmp_path,
+        schedule=schedule,
+        last_cycle_started_at=last,
+        last_letters_started_at=NOW - timedelta(hours=1),
+    )
     assert _scheduled(tmp_path, *MAILBOX) == 0
     out = capsys.readouterr().out
     stored = load_settings(tmp_path, HID)
@@ -165,7 +174,12 @@ def test_the_inbox_is_skipped_without_a_mailbox(tmp_path, steps, capsys):
 def test_a_configured_mailbox_means_the_inbox_is_read(tmp_path, steps, monkeypatch, variable):
     value = "https://kv-example.vault.azure.net/" if "VAULT" in variable else "imap.example.test"
     monkeypatch.setenv(variable, value)
-    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(1))
+    _write(
+        tmp_path,
+        schedule=Schedule.WEEKLY,
+        last_cycle_started_at=NOW - timedelta(1),
+        last_letters_started_at=NOW - timedelta(hours=1),
+    )
     assert _scheduled(tmp_path) == 0
     assert steps.names == ["inbox"]
 
@@ -207,6 +221,7 @@ def test_an_inbox_request_reads_the_inbox_only_and_is_cleared(tmp_path, steps, c
         inbox_requested_at=NOW - timedelta(minutes=5),
         last_cycle_started_at=NOW - timedelta(days=1),
         last_inbox_started_at=NOW - timedelta(hours=2),
+        last_letters_started_at=NOW - timedelta(hours=1),
     )
     assert _scheduled(tmp_path, *MAILBOX) == 0
     assert steps.names == ["inbox"]
@@ -234,6 +249,7 @@ def test_the_daily_inbox_read_runs_once_per_utc_day(tmp_path, steps, monkeypatch
         schedule=Schedule.WEEKLY,
         last_cycle_started_at=NOW - timedelta(days=1),
         last_inbox_started_at=datetime(2026, 12, 14, 23, 59, tzinfo=UTC),
+        last_letters_started_at=NOW - timedelta(hours=1),
     )
     assert _scheduled(tmp_path, *MAILBOX) == 0
     assert steps.names == ["inbox"]
@@ -248,7 +264,7 @@ def test_the_daily_inbox_read_runs_once_per_utc_day(tmp_path, steps, monkeypatch
     # The first check of the next UTC day reads it again.
     monkeypatch.setattr(cli, "_now", lambda: datetime(2026, 12, 16, 0, 0, 1, tzinfo=UTC))
     assert _scheduled(tmp_path, *MAILBOX) == 0
-    assert steps.names == ["inbox", "inbox"]
+    assert steps.names == ["inbox", "inbox", "letters"]  # the new day: inbox and letters again
 
 
 @pytest.mark.parametrize(
@@ -338,7 +354,7 @@ def test_each_step_records_its_end_and_exit_code(tmp_path, steps, monkeypatch):
     _write(tmp_path, schedule=Schedule.WEEKLY)
     steps.codes["cycle"] = 3
     end = NOW + timedelta(minutes=7)
-    clock = iter([NOW, end, end])
+    clock = iter([NOW, end, end, end])
     monkeypatch.setattr(cli, "_now", lambda: next(clock))
     assert _scheduled(tmp_path, *MAILBOX) == 3
     stored = load_settings(tmp_path, HID)
@@ -508,116 +524,156 @@ def test_the_inbox_step_reads_only_the_imap_document(tmp_path, monkeypatch, caps
     assert "the mailbox is not set up yet" in out and "cycle: starting" in out
 
 
-# --- a backlog of letters held back by a send limit ---------------------------------------
+def test_the_daily_letters_pass_runs_after_the_inbox_when_no_cycle_is_due(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(days=1))
+    steps.codes["letters"] = 0
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "letters"]
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_letters_started_at == NOW and stored.last_letters_exit == 0
+    assert "letters: starting (daily)" in capsys.readouterr().out
+    # once per UTC day: the next check does not run it again
+    steps.calls.clear()
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == []
 
 
-def test_a_backlog_runs_a_cycle_on_a_later_utc_day_whatever_the_schedule(tmp_path, steps, capsys):
-    yesterday = NOW - timedelta(days=1)
-    _write(
-        tmp_path,
-        schedule=Schedule.OFF,
-        send_backlog_at=yesterday,
-        last_cycle_started_at=yesterday,
-    )
-    assert _scheduled(tmp_path) == 0
-    assert steps.names == ["cycle"]
-    assert "cycle: starting (backlog)" in capsys.readouterr().out
-    assert load_settings(tmp_path, HID).last_cycle_started_at == NOW
+def test_the_letters_pass_is_skipped_when_the_cycle_ran_in_this_check(tmp_path, steps, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == ["inbox", "cycle"]  # the cycle's own pass is the day's pass
+    stored = load_settings(tmp_path, HID)
+    assert stored.last_letters_started_at == NOW and stored.last_letters_finished_at is not None
+    assert "letters: done by the cycle" in capsys.readouterr().out
 
 
-def test_a_backlog_waits_for_the_next_utc_day(tmp_path, steps, capsys):
-    earlier_today = NOW - timedelta(hours=3)
-    _write(
-        tmp_path,
-        schedule=Schedule.OFF,
-        send_backlog_at=earlier_today,
-        last_cycle_started_at=earlier_today,
-    )
-    assert _scheduled(tmp_path) == 0
-    assert steps.calls == []
+def test_a_failed_inbox_step_does_not_stop_the_letters_pass(tmp_path, steps, monkeypatch):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(days=1))
+    steps.codes["inbox"] = 1
+    assert _scheduled(tmp_path, *MAILBOX) == 1
+    assert steps.names == ["inbox", "letters"]
 
 
-def test_a_backlog_runs_before_the_weekly_schedule_is_due(tmp_path, steps, capsys):
-    yesterday = NOW - timedelta(days=1)
-    _write(
-        tmp_path,
-        schedule=Schedule.WEEKLY,
-        send_backlog_at=yesterday,
-        last_cycle_started_at=yesterday,
-        last_inbox_started_at=NOW,
-    )
-    assert _scheduled(tmp_path) == 0
-    assert steps.names == ["cycle"] and "(backlog)" in capsys.readouterr().out
+def test_with_the_schedule_off_no_letters_pass_runs(tmp_path, steps):
+    _write(tmp_path, schedule=Schedule.OFF)
+    assert _scheduled(tmp_path, *MAILBOX) == 0
+    assert steps.names == []
 
 
-def test_no_backlog_no_extra_cycle(tmp_path, steps):
-    _write(
-        tmp_path,
-        schedule=Schedule.WEEKLY,
-        last_cycle_started_at=NOW - timedelta(days=1),
-        last_inbox_started_at=NOW,
-    )
-    assert _scheduled(tmp_path) == 0
-    assert steps.calls == []
+def _due_cycle(tmp_path):
+    _write(tmp_path, schedule=Schedule.WEEKLY)
 
 
-def test_held_back_letters_go_out_on_later_days_and_never_twice(tmp_path, monkeypatch, capsys):
-    """End to end on fixtures: both keys on, a daily limit of 3, five letters (four
-    registry letters and one found listing). Day one sends three and records a backlog;
-    the next day's check runs a cycle that sends the other two, skips the three already
-    sent, and clears the backlog."""
-    import dbr.evidence
+def test_a_cycle_that_fails_before_it_starts_still_gets_the_letters_pass(tmp_path, steps, capsys):
+    _due_cycle(tmp_path)
+    steps.codes["cycle"] = 2
+    steps.cycle_starts = False
+    assert _scheduled(tmp_path, *MAILBOX) == 2
+    assert steps.names == ["inbox", "cycle", "letters"]
+    out = capsys.readouterr().out
+    assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
+    assert load_settings(tmp_path, HID).last_letters_exit == 0
+
+
+@pytest.mark.parametrize("code", [1, 2])
+def test_a_cycle_that_started_and_failed_runs_no_second_pass(tmp_path, steps, capsys, code):
+    _due_cycle(tmp_path)
+    steps.codes["cycle"] = code
+    assert _scheduled(tmp_path, *MAILBOX) == code
+    assert steps.names == ["inbox", "cycle"]
+    out = capsys.readouterr().out
+    assert f"letters: not run (cycle ended with code {code})" in out
+    assert "done by the cycle" not in out
+
+
+def test_a_cycle_whose_run_cycle_raises_ledger_error_runs_no_second_pass(
+    tmp_path, monkeypatch, capsys
+):
+    from dbr.ledger import LedgerError
+
+    async def boom(workflow, request):
+        raise LedgerError("unreadable")
+
+    letters: list[int] = []
+
+    async def no_letters(args, settings):
+        letters.append(1)
+        return 0
+
+    monkeypatch.setattr(cli, "run_cycle", boom)
+    monkeypatch.setattr(cli, "_letters", no_letters)
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 2
+    captured = capsys.readouterr()
+    assert letters == []
+    assert "letters: not run (cycle ended with code 2)" in captured.out
+    assert "nothing was sent" not in captured.err and "may have been sent" in captured.err
+
+
+def test_a_real_setup_failure_runs_the_letters_pass_with_the_gate_off(
+    tmp_path, monkeypatch, capsys
+):
+    async def no_searcher(*a, **k):
+        return None
+
+    monkeypatch.setattr(cli, "_searcher", no_searcher)
+    _write(tmp_path, schedule=Schedule.WEEKLY)
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 2
+    out = capsys.readouterr().out
+    assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
+    assert "Sending: off" in out
+
+
+def test_a_setup_failure_with_the_gate_on_sends_a_due_reminder_once(tmp_path, monkeypatch, capsys):
+    from dbr.ledger import Ledger, SendOutcome
+    from dbr.models import Channel, LegalBasis, LetterKind, RemovalAction
     from dbr.outbox import RecordingTransport
 
     from .conftest import household_switch_on
 
-    catalog = FIXTURES / "registry_catalog.yaml"
-    clock = [NOW]
-    monkeypatch.setattr(cli, "_now", lambda: clock[0])
-    monkeypatch.setattr(dbr.evidence, "utcnow", lambda: clock[0])
+    async def no_searcher(*a, **k):
+        return None
+
+    monkeypatch.setattr(cli, "_searcher", no_searcher)
     monkeypatch.setenv("DBR_SENDING_ENABLED", "true")
-    monkeypatch.setenv("DBR_DAILY_SEND_LIMIT", "3")
-    transport = RecordingTransport()
-    monkeypatch.setattr(cli, "smtp_from_settings", lambda settings, household: transport)
-    household_switch_on(tmp_path, catalog=catalog)
-    cycle = (
-        "--catalog",
-        str(catalog),
-        "--searcher",
-        "fixtures",
-        "--fixtures",
-        str(FIXTURES / "search"),
+    household_switch_on(tmp_path, catalog=FIXTURES / "catalog.yaml")
+    update_settings(tmp_path, HID, lambda st: st.model_copy(update={"schedule": Schedule.WEEKLY}))
+    key, url = "abcdef0123456789", "https://spokeo.example.test/p/1"
+    long_ago = datetime.now(UTC) - timedelta(days=45)
+    ledger = Ledger(tmp_path, HID)
+    ledger.queue(LetterKind.LISTING, "parent-1", "spokeo", key, url, long_ago)
+    first = RemovalAction(
+        household_id=HID,
+        person_id="parent-1",
+        broker_id="spokeo",
+        listing_key=key,
+        channel=Channel.EMAIL,
+        legal_basis=LegalBasis.VOLUNTARY,
+        to="privacy@spokeo.example.test",
+        subject="s",
+        body="b",
+        letter=LetterKind.LISTING,
+        listing_url=url,
     )
-
-    run = ["run", "--household", str(EXAMPLE), "--data-dir", str(tmp_path), *cycle]
-    assert cli.main(run) == 0
+    ledger.finish(ledger.reserve(first, long_ago), SendOutcome.SENT, long_ago)
+    ledger.mark_inbox_read(datetime.now(UTC))
+    transport = RecordingTransport()
+    monkeypatch.setattr(cli, "smtp_from_settings", lambda s, h: transport)
+    assert (
+        _scheduled(
+            tmp_path,
+            "--catalog",
+            str(FIXTURES / "catalog.yaml"),
+            "--searcher",
+            "fixtures",
+            "--fixtures",
+            str(FIXTURES / "search"),
+        )
+        == 2
+    )
     out = capsys.readouterr().out
-    assert len(transport.sent) == 3
-    assert "held back for a later day: 2" in out and "Sending: on" in out
-    assert load_settings(tmp_path, HID).send_backlog_at == NOW
-
-    # Later the same UTC day the check runs nothing (the schedule is off).
-    clock[0] = NOW + timedelta(hours=2)
-    assert _scheduled(tmp_path, *cycle) == 0
-    assert len(transport.sent) == 3
-
-    # The next UTC day: a cycle for the backlog.
-    clock[0] = NOW + timedelta(days=1)
-    assert _scheduled(tmp_path, *cycle) == 0
-    out = capsys.readouterr().out
-    assert "cycle: starting (backlog)" in out
-    assert len(transport.sent) == 5
-    assert len({(m["to"], m["subject"]) for m in transport.sent}) == 5  # none twice
-    assert load_settings(tmp_path, HID).send_backlog_at is None
-    statuses = [x["status"] for x in EvidenceLog(tmp_path, HID).read() if x["step"] == "outbox"]
-    assert statuses.count("sent") == 5 and statuses.count("deferred") == 2
-    assert statuses.count("skipped") == 3  # the day-one letters, already sent
-    assert not any(n in out for n in NAMES)
-
-    # A day later nothing is due, and nothing is sent again.
-    clock[0] = NOW + timedelta(days=2)
-    assert _scheduled(tmp_path, *cycle) == 0
-    assert len(transport.sent) == 5
+    assert "letters: starting (cycle failed)" in out and "done by the cycle" not in out
+    assert "sent 1" in out and len(transport.sent) == 1
 
 
 def test_dbr_run_steps_aside_while_another_cycle_holds_the_lock(tmp_path, capsys):
@@ -635,3 +691,13 @@ def test_dbr_run_steps_aside_while_another_cycle_holds_the_lock(tmp_path, capsys
     lock.unlink()
     assert cli.main(args) == 0
     assert not lock.exists()
+
+
+def test_a_scheduled_cycle_steps_aside_while_dbr_run_holds_the_lock(tmp_path, capsys):
+    _write(tmp_path, schedule=Schedule.WEEKLY, last_cycle_started_at=NOW - timedelta(days=8))
+    lock = cli.cycle_lock_path(tmp_path, HID)
+    lock.parent.mkdir(parents=True)
+    lock.write_text("held by dbr run")
+    assert _scheduled(tmp_path, *FIXTURE_CYCLE) == 0
+    assert "another cycle is running" in capsys.readouterr().out
+    assert lock.read_text() == "held by dbr run"

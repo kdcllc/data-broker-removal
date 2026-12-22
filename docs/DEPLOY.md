@@ -7,7 +7,8 @@ off: the job's `DBR_SENDING_ENABLED` (the Azure switch of the two-key
 [send gate](#the-send-gate)) is fixed to `false`. The job runs `dbr scheduled`
 every 15 minutes: it honours the requests you make on the web UI's **Run** page and
 follows the schedule you pick there, which is off until you choose weekly or monthly
-(see [Schedule and run now](#schedule-and-run-now)).
+(see [Schedule and run now](#schedule-and-run-now)). On a schedule it also runs the
+daily letters pass, which sends nothing while sending is off.
 While the bundled search flows are empty, a scheduled cycle visits no broker site.
 
 Everything below runs in **your** Azure subscription and GitHub repository settings.
@@ -234,7 +235,9 @@ Each job run reads the settings from the vault with the job's managed identity
 (`DBR_MAIL_VAULT_URI` tells it where), so a saved mailbox is used by the next run: no
 Terraform apply and no GitHub variable is needed. The main job (`dbr run`) reads only
 `dbr-mail-smtp`, and only while sending is on: with sending off it does not open the
-mail vault at all, so a vault it cannot read does not stop the run. The inbox job
+mail vault at all, so a vault it cannot read does not stop the run. `dbr letters` and
+the letters pass of `dbr scheduled` likewise read only `dbr-mail-smtp`, and only while
+sending is on. The inbox job
 (`dbr inbox`) reads only `dbr-mail-imap`, never the SMTP document. Until a mailbox is
 saved, the job sends nothing and the inbox job reads nothing and exits cleanly. Sending
 still needs the send gate (both keys), which stays off.
@@ -335,8 +338,13 @@ neither the schedule nor a request needs a Terraform change. Each check, in this
 2. reads the inbox, when the Run page asked for it, or when the schedule is weekly or
    monthly and today's (UTC) read has not started yet; skipped, with a note, when no
    mailbox is configured;
-3. runs a cycle, when the Run page asked for one, when letters were held back for a
-   later day (a backlog, below), or when the schedule is due.
+3. runs a cycle, when the Run page asked for one, or when the schedule is due;
+4. runs the letters pass (`dbr letters`: the follow-ups that are due, then queued first
+   letters, within the daily limit), once a UTC day while the schedule is weekly or
+   monthly; never while it is off, and not on a request. When a cycle started in the same
+   check, the check runs no second pass (the cycle has its own letters step); when the
+   cycle stopped before it started, the daily pass runs. With sending off, the pass
+   does nothing and prints the sending line.
 
 The schedule:
 
@@ -347,13 +355,6 @@ The schedule:
 
 **A request is honoured even when the schedule is off**: you asked for it explicitly
 by pressing the button, so "off" means only that nothing runs by itself.
-
-**A backlog runs too.** With sending on, a cycle sends at most `DBR_DAILY_SEND_LIMIT`
-emails (see [The send gate](#the-send-gate)) and holds the rest back. It then records
-when in the settings file (`send_backlog_at`), and the first check on a later UTC day
-runs another cycle for them (`cycle: starting (backlog)`), whatever the schedule, until a
-cycle holds nothing back and clears it. Those cycles send nothing twice: a request sent
-to a broker for a person is not sent again within 45 days.
 
 The page's **Start a cycle** and **Read the inbox** only write a request time
 (`run_requested_at`, `inbox_requested_at`) into the settings file, at most once in 10
@@ -422,11 +423,12 @@ Either key alone does nothing.
 | Azure switch | `DBR_SENDING_ENABLED` of the main job (`resources/container-apps/main.tf`) and of the web app (`resources/web`, so its pages show the truth) | The owner, with a reviewed Terraform apply. It stays `"false"` in this repo, and tests fail if it changes. |
 | Your switch | `sending_requested` in the household's settings file (`<data dir>/settings/<household id>.yaml`) | The owner, on the web UI's **Sending** page: on only after ticking "I have read the letter previews above" (the page shows every letter the next cycle would send); off at any time. |
 
-Every run combines them in one place (`dbr.gate`): `dbr check`, `dbr run`, `dbr inbox`
-and `dbr scheduled` print `Sending: off (Azure switch off)`, `Sending: off (your switch
-off)` or `Sending: on`. Your switch also reads off while the settings file cannot be
-read or holds a choice that is not valid, and it is turned off again whenever you change
-the brokers or the letter wording, so the letters you approved are the ones that go.
+Every run combines them in one place (`dbr.gate`): `dbr check`, `dbr run`, `dbr inbox`,
+`dbr letters` and `dbr scheduled` print `Sending: off (Azure switch off)`, `Sending:
+off (your switch off)` or `Sending: on`. Your switch also reads off while the settings
+file cannot be read or holds a choice that is not valid, and it is turned off again
+whenever you change the brokers, the letter mode or the letter wording, so the letters
+you approved are the ones that go.
 
 Turning your switch on stores a fingerprint of the letters you read
 (`sending_fingerprint`: a hash of every letter, from the household file, the catalog,
@@ -446,25 +448,6 @@ The web app and the jobs read the broker catalog from the same setting,
 `DBR_CATALOG_FILE` (unset: the catalog bundled in the image), so the previews and the
 fingerprint are made from the catalog a cycle uses.
 
-**How much goes out, and when.** With both keys on, the outbox also:
-
-- sends at most **`DBR_DAILY_SEND_LIMIT`** emails per household per UTC day (default
-  `100`, set in the job's environment in `resources/container-apps/main.tf`; `0` sends
-  none), counted from the evidence log's `sent` lines. The rest are recorded as
-  `deferred` and go out on later days (see the backlog in
-  [Schedule and run now](#schedule-and-run-now)). A new mailbox is often held to a few
-  dozen emails an hour and a few hundred a day by its provider, so keep the limit low at
-  first;
-- never sends a request to the same broker for the same person again within 45 days of
-  an earlier one that was sent;
-- stops the rest of the batch for the UTC day when the mail provider answers that it
-  will not send more (a temporary 4xx refusal, or a refusal that speaks of a limit);
-  after three other send failures in a row it holds the rest back too.
-
-The Sending page shows the registry letters (one per family member per registered
-broker, often hundreds) as a count per person with one sample letter and the broker
-names; the fingerprint covers every one of them.
-
 **Turning the Azure switch on later** is the owner's decision, made once the letter
 previews, the catalog's contact channels and the verified search flows are what you
 want. It is a change to this repository's Terraform (`DBR_SENDING_ENABLED = "true"` in
@@ -479,32 +462,6 @@ every later run reads it too.
 The new sending settings start safe: your switch off, every broker on, no own words.
 Read the Sending page, choose brokers and wording under Settings, and leave your switch
 off until you want it on.
-
-## The broker catalog
-
-The image bundles two catalog files: `src/dbr/catalog/brokers.yaml` (the seed
-people-search sites, written by hand) and `src/dbr/catalog/registry.yaml` (about 700
-registered data brokers with their privacy addresses), generated from the broker lists
-of [f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers) (MIT; see
-`THIRD_PARTY_NOTICES.md`). The importer is offline: it reads files you downloaded and
-fetches nothing. To refresh the registry from a newer upstream commit, on your own
-computer:
-
-```bash
-git clone https://github.com/gary23w/f-ck_data_brokers /tmp/fdb
-git -C /tmp/fdb checkout <commit>
-uv run dbr catalog import \
-  --brokers /tmp/fdb/src/fuck_data_brokers/data/brokers.json \
-  --more /tmp/fdb/src/fuck_data_brokers/data/more_brokers.json \
-  --out src/dbr/catalog/registry.yaml --upstream-commit <commit>
-uv run pytest -q tests/test_catalog_import.py
-```
-
-Then update the commit in `THIRD_PARTY_NOTICES.md` and open a pull request; review the
-diff of `registry.yaml` (names, domains, addresses and pages only). A new catalog changes
-the letters' fingerprint, so after the image rolls out sending is held until you read
-the Sending page again and turn your switch on. The upstream files are data: nothing in
-them is run.
 
 ## Web UI
 

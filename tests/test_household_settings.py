@@ -364,6 +364,8 @@ def test_the_settings_file_holds_no_personal_data(tmp_path):
         "last_cycle_started_at",
         "sending_requested",
         "disabled_brokers",
+        "enabled_brokers",
+        "letter_mode",
     }
 
 
@@ -420,38 +422,74 @@ def test_a_bad_owner_choice_reads_as_its_default_with_a_note_and_no_value(tmp_pa
         assert word not in s.notes[0]
 
 
-# --- a backlog of letters held back by a send limit ---------------------------------------
+# --- letter mode, opt-in brokers, the letters pass -----------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("held", "started", "due"),
-    [
-        (None, None, False),
-        (_at(1), None, True),
-        (_at(1), _at(1), True),
-        (_at(1), _at(hours=1), False),  # a cycle already started today
-        (_at(hours=1), _at(1), False),  # held back today: tomorrow
-        (NOW + timedelta(hours=2), _at(1), False),  # ahead of this clock: not valid
-    ],
-)
-def test_backlog_due(held, started, due):
-    s = HouseholdSettings(household_id=HID, send_backlog_at=held, last_cycle_started_at=started)
-    assert s.backlog_due(NOW) is due
-    assert (s.cycle_reason(NOW) == "backlog") is due
+def _write_raw(tmp_path, text):
+    path = settings_path(tmp_path, HID)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
 
 
-def test_a_request_outranks_a_backlog():
-    s = HouseholdSettings(household_id=HID, send_backlog_at=_at(1), run_requested_at=_at(minutes=1))
-    assert s.cycle_reason(NOW) == "requested"
+def test_an_old_file_reads_with_the_new_defaults(tmp_path):
+    _write_raw(tmp_path, f"household_id: {HID}\nschedule: weekly\n")
+    s = load_settings(tmp_path, HID)
+    assert s.letter_mode.value == "matched" and s.enabled_brokers == [] and s.notes == []
 
 
-def test_record_backlog_sets_and_clears_under_the_lock(tmp_path):
-    from dbr.household_settings import record_backlog
+def test_an_invalid_letter_mode_reads_as_matched_with_a_note_and_the_gate_is_off(tmp_path):
+    from dbr.catalog import load_catalog
+    from dbr.gate import load_gate
+    from dbr.profiles import load_household
 
-    _ = update_settings(tmp_path, HID, lambda s: s.model_copy(update={"schedule": "weekly"}))
-    record_backlog(tmp_path, HID, 3, now=NOW)
-    stored = load_settings(tmp_path, HID)
-    assert stored.send_backlog_at == NOW and stored.schedule is Schedule.WEEKLY
-    record_backlog(tmp_path, HID, 0, now=NOW + timedelta(days=1))
-    assert load_settings(tmp_path, HID).send_backlog_at is None
-    assert not lock_path(tmp_path, HID).exists()
+    from .conftest import EXAMPLE, household_switch_on
+
+    household_switch_on(tmp_path)
+    path = settings_path(tmp_path, HID)
+    path.write_text(path.read_text() + "letter_mode: everything\n")
+    s = load_settings(tmp_path, HID)
+    assert s.letter_mode.value == "matched"
+    assert s.notes == ["letter_mode: not valid, read as the default"]
+    gate, _ = load_gate(True, tmp_path, load_household(EXAMPLE), load_catalog())
+    assert not gate.on
+
+
+def test_an_invalid_enabled_brokers_reads_as_empty_with_a_note(tmp_path):
+    _write_raw(tmp_path, f"household_id: {HID}\nenabled_brokers: [Not A Slug]\n")
+    s = load_settings(tmp_path, HID)
+    assert s.enabled_brokers == []
+    assert s.notes == ["enabled_brokers: not valid, read as the default"]
+
+
+def test_brokers_off_holds_disabled_and_default_off_without_an_opt_in():
+    from dbr.household_settings import default_off_ids
+    from dbr.models import Broker, BrokerKind
+
+    def b(i, **kw):
+        return Broker(id=i, name=i, domain=f"{i}.test", kind=BrokerKind.PEOPLE_SEARCH, **kw)
+
+    brokers = [b("a"), b("b", default_off=True), b("c", default_off=True)]
+    assert default_off_ids(brokers) == {"b", "c"}
+    s = HouseholdSettings(household_id=HID, disabled_brokers=["a"], enabled_brokers=["c"])
+    assert s.brokers_off(brokers) == {"a", "b"}
+    assert HouseholdSettings(household_id=HID).brokers_off(brokers) == {"b", "c"}
+
+
+def test_the_letters_pass_is_due_daily_while_the_schedule_is_not_off():
+    off = HouseholdSettings(household_id=HID)
+    assert off.letters_reason(NOW) is None
+    on = HouseholdSettings(household_id=HID, schedule=Schedule.WEEKLY)
+    assert on.letters_reason(NOW) == "daily"
+    same_day = on.model_copy(update={"last_letters_started_at": NOW - timedelta(hours=1)})
+    assert same_day.letters_reason(NOW) is None
+    yesterday = on.model_copy(update={"last_letters_started_at": NOW - timedelta(days=1)})
+    assert yesterday.letters_reason(NOW) == "daily"
+
+
+def test_the_letters_work_kind_is_claimed_and_finished_without_a_request(tmp_path):
+    seen = load_settings(tmp_path, HID)
+    assert seen.requested_at("letters") is None and seen.request("letters", NOW) is None
+    assert claim_work(tmp_path, HID, seen, {"letters"}, set(), now=NOW) == {"letters"}
+    assert record_finish(tmp_path, HID, "letters", NOW, 0, now=NOW)
+    s = load_settings(tmp_path, HID)
+    assert s.last_letters_exit == 0 and s.run_state("letters", NOW) == "finished"

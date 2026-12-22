@@ -11,10 +11,12 @@ from __future__ import annotations
 import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from dbr.models import LinkStatus, ReplyKind
+from dbr.ledger import Ledger, LedgerError, MessageStatus, Thread, ThreadState
+from dbr.models import FIRST_LETTERS, LetterKind, LinkStatus, ReplyKind
 
 CYCLE_STEPS = frozenset({"search", "scout", "match", "outbox", "consent"})
 INBOX_STEPS = frozenset({"inbox", "inbox_dropped", "inbox_reset", "inbox_skipped"})
@@ -51,6 +53,12 @@ HISTORY_FIELDS = (
     "pending",
     "failures",
     "broker_ids",
+    "letter",
+    "outcome",
+    "law_state",
+    "response_days",
+    "detail",
+    "verified",
 )
 PAGE_SIZE = 50
 
@@ -75,13 +83,65 @@ def read_evidence(path: Path, household_id: str) -> tuple[list[dict[str, Any]], 
     return lines, bad
 
 
+# Where a request stands, from the request ledger: the keys of ``STATUS_LABELS``.
+CLOSED_LABELS = {
+    ThreadState.CONFIRMED: "confirmed",
+    ThreadState.NO_RECORD: "no_record",
+    ThreadState.NO_ANSWER: "no_answer",
+    ThreadState.REFUSED: "refused",
+    ThreadState.UNRESOLVED: "unresolved",
+}
+LEDGER_PROBLEM = (
+    "The request ledger could not be read, so these pages show what the evidence log "
+    "records and nothing from the ledger. Nothing is sent while the ledger cannot be read."
+)
+
+
+def thread_label(t: Thread) -> str:
+    """The state of one request as the pages show it."""
+    if t.state in CLOSED_LABELS:
+        return CLOSED_LABELS[t.state]
+    if t.state is ThreadState.SENT:
+        for kind, label in (
+            (LetterKind.FINAL_NOTICE, "final_notice_sent"),
+            (LetterKind.REMINDER, "reminder_sent"),
+        ):
+            if any(
+                m.kind is kind and m.epoch == t.epoch and m.status is MessageStatus.SENT
+                for m in t.messages
+            ):
+                return label
+        return "waiting_reply"
+    return {
+        ThreadState.QUEUED: "queued",
+        ThreadState.SENDING: "sending",
+        ThreadState.UNCERTAIN: "uncertain",
+        ThreadState.FAILED: "failed",
+    }[t.state]
+
+
+def load_threads(data_dir: Path, household_id: str) -> tuple[list[Thread], str | None]:
+    """The ledger's threads, or none and a plain notice when it cannot be read. Reads
+    only: nothing is written, and the notice holds nothing from the file."""
+    try:
+        return Ledger(data_dir, household_id).threads(), None
+    except (LedgerError, OSError, ValueError):
+        return [], LEDGER_PROBLEM
+
+
+def _activity(t: Thread) -> datetime:
+    times = [x for x in (t.sent_at, t.closed_at, t.last_seen_at) if x is not None]
+    times += [m.reserved_at for m in t.messages]
+    return max(times, default=datetime.min.replace(tzinfo=UTC))
+
+
 def _outbox_state(status: str, reason: str) -> str:
     if status == "sent":
         return "sent"
     if status == "held":
         # Held by the send gate, or written and waiting for a channel to carry it.
         return "held" if reason == "sending is off" else "requested"
-    return status or "requested"  # skipped, failed, deferred (held back for a later day)
+    return status or "requested"  # skipped, failed
 
 
 @dataclass
@@ -114,9 +174,17 @@ class Status:
     last_cycle_at: str | None
     last_inbox_at: str | None
     unreadable_lines: int
+    ledger_problem: str | None = None
 
 
-def build_status(lines: list[dict[str, Any]], unreadable: int = 0) -> Status:
+def build_status(
+    lines: list[dict[str, Any]],
+    unreadable: int = 0,
+    threads: list[Thread] | None = None,
+    ledger_problem: str | None = None,
+) -> Status:
+    """``threads`` are the request ledger's: where it has a request, its state is the one
+    shown; the evidence log fills in the rest."""
     listings: dict[str, set[str]] = defaultdict(set)
     requests: dict[str, set[str]] = defaultdict(set)
     sent: dict[str, set[str]] = defaultdict(set)
@@ -144,14 +212,16 @@ def build_status(lines: list[dict[str, Any]], unreadable: int = 0) -> Status:
             listings[person].add(str(line["listing_key"]))
         elif step == "outbox" and person and broker and line.get("listing_key"):
             key = str(line["listing_key"])
+            if str(line.get("letter") or str(LetterKind.LISTING)) not in {
+                str(k) for k in FIRST_LETTERS
+            }:
+                continue  # a follow-up never changes the request's own state
+            if request_state.get(key, ("", ""))[1] == "sent":
+                continue  # a later held, failed or repeated line never undoes a sent request
             state = _outbox_state(str(line.get("status") or ""), str(line.get("status_reason")))
             requests[person].add(key)
             if state == "sent":
                 sent[person].add(key)
-            elif key in sent[person]:
-                # A request once sent stays sent: a later cycle's line for it (the
-                # outbox's "already sent within 45 days") does not undo that.
-                state = "sent"
             request_state[key] = (person, state)
             by_ref[(broker, key[:10].lower())] = (person, key)
             cell_request[(person, broker)] = state
@@ -166,6 +236,25 @@ def build_status(lines: list[dict[str, Any]], unreadable: int = 0) -> Status:
                 person_id, key = target
                 reply_state[key] = kind
                 cell_request[(person_id, broker)] = kind
+
+    ledger_cells: dict[tuple[str, str], Thread] = {}
+    for t in threads or []:
+        went = t.state in CLOSED_LABELS or t.state is ThreadState.SENT
+        requests[t.person_id].add(t.key)
+        (sent[t.person_id].add if went else sent[t.person_id].discard)(t.key)
+        request_state[t.key] = (
+            t.person_id,
+            "sent" if went else ("failed" if t.state is ThreadState.FAILED else "requested"),
+        )
+        if t.state is ThreadState.CONFIRMED:
+            reply_state[t.key] = str(ReplyKind.CONFIRMED)
+        elif t.state in CLOSED_LABELS:
+            reply_state[t.key] = str(ReplyKind.REJECTED)  # closed without a removal
+        else:
+            reply_state.pop(t.key, None)
+        pair = (t.person_id, t.broker_id)
+        if pair not in ledger_cells or _activity(t) >= _activity(ledger_cells[pair]):
+            ledger_cells[pair] = t
 
     people: dict[str, PersonCounts] = defaultdict(PersonCounts)
     for person, keys in listings.items():
@@ -186,6 +275,8 @@ def build_status(lines: list[dict[str, Any]], unreadable: int = 0) -> Status:
 
     cells: dict[tuple[str, str], str] = dict(last_search)
     cells.update(cell_request)  # a request's state outranks a later re-scan of the page
+    for pair, t in ledger_cells.items():
+        cells[pair] = thread_label(t)
 
     inbox: dict[str, InboxCounts] = defaultdict(InboxCounts)
     for line in inbox_latest.values():
@@ -201,6 +292,7 @@ def build_status(lines: list[dict[str, Any]], unreadable: int = 0) -> Status:
         last_cycle_at=last_cycle,
         last_inbox_at=last_inbox,
         unreadable_lines=unreadable,
+        ledger_problem=ledger_problem,
     )
 
 

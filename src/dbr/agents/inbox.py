@@ -34,26 +34,43 @@ replies, forwards, uploads or fills anything in. Per message it:
 4. **Reads the reference** ``[ref xxxxxxxxxx]`` from the subject (the first ten hex
    characters of the listing key the Request agent put there), so a reply ties back to
    its request without storing a name.
-5. **Classifies with rules** (``classify_rules``) on the plain and HTML parts together
-   (hidden HTML, scripts and comments removed), quoted text left out, in this order:
+5. **Classifies with rules** (``classify_rules``, ``classify_detail``) on the newest
+   message of the plain and HTML parts together: hidden HTML, scripts and comments, quoted
+   text, forwarded mail and ticket history are left out, wrapped lines joined, sentences cut
+   only where whitespace or the end follows the mark. A subject starting like an automatic or
+   out-of-office reply is ``auto_reply``; the subject is otherwise ours, sent back, and never
+   closes or answers anything.
 
-   - ``auto_reply``: the subject (after any run of ``Re:``/``Fw:``/``Fwd:``) starts
-     like an automatic or out-of-office reply.
-   - ``needs_info``: asks for an ID copy, a phone check or other details. Checked
-     before confirmation wording, so an ID upload link is never mistaken for a
-     confirmation link.
-   - ``rejected``: found nothing, or will not remove. Checked before
-     ``needs_confirmation`` and ``confirmed``: the less favourable reading wins, so
-     "we could not find you, click to verify" is not a confirmation request and a false
-     "done" never stops the follow-up.
-   - ``needs_confirmation``: asks for a click on a confirmation link.
-   - ``confirmed``: says the removal is done.
-   - ``auto_reply`` again: an acknowledgement ("we received your request"), or an
-     ``Auto-Submitted: auto-replied`` header when nothing above matched.
-   - ``unknown``: anything else. With a model configured it goes to an MAF agent with a
-     structured answer (the subject and up to ``MODEL_TEXT_CAP`` characters of the mail
-     text are sent to the owner's Azure OpenAI deployment); without one it stays
-     ``unknown`` and is rechecked next run.
+   **An effect needs a whole sentence.** One sentence, all of it, must be one of these, with
+   nothing but listed lead-ins ("Good news:", "We are writing to confirm that") and tails
+   ("from our website", "as of 3 March 2026", "per your request") around it:
+
+   - ``confirmed``: your/the listing, record, profile, data or information has been (or was)
+     removed, deleted, erased or suppressed; we have removed it; you have been removed from
+     our database; your opt-out, removal or deletion (request) is complete or processed.
+   - ``rejected``/``no_record``: we could not find you, your record, or any record or data
+     about you; we have, hold or found no such record; you do not appear in our database.
+   - ``rejected``/``refused``: we cannot, will not or need not remove it or honor the
+     request; we decline it; it is denied; you are not eligible.
+   - ``needs_info``/``id``, ``form``, ``details`` (in that order): send, provide, we need,
+     "we cannot process your request without" an ID document; use our form or submit the
+     request through it; phone number, birth date, proof of address, additional information.
+
+   **The whole mail must agree.** ``confirmed`` and ``no_record`` close a request, so they
+   also need every other sentence of the newest message to be harmless (``_HARMLESS``:
+   thanks, courtesy, search engine delays, footers). An ask, a refusal, a question,
+   something still open, anything about the matter or any finished sentence the rules do not
+   know holds it back. An answer is held back by a removal claimed elsewhere in the mail, by
+   a withdrawn ask, and a refusal also by anything still open. A clear ask or refusal beside
+   a clear completion does neither. A mail cut at ``TEXT_CAP`` has no effect.
+
+   What does not match is ``unknown`` (rechecked next run, and it holds letters back) or a
+   kind for display without a detail: ``needs_confirmation`` for a click on a confirmation
+   link, ``needs_info`` and ``rejected`` for wording close to the above, ``auto_reply`` for
+   an acknowledgement or an ``Auto-Submitted: auto-replied`` header. With a model configured
+   an ``unknown`` mail goes to an MAF agent with a structured answer (the subject and up to
+   ``MODEL_TEXT_CAP`` characters of the mail text are sent to the owner's Azure OpenAI
+   deployment); its verdict never carries a detail.
 
 6. **Confirmation links**: one whole-mail rule, fail-closed. Missing a real confirmation
    costs little (the request is sent again later); opening the wrong link could undo a
@@ -64,6 +81,9 @@ replies, forwards, uploads or fills anything in. Per message it:
    - the subject's ``[ref ...]`` is one this household sent to this broker (an
      ``outbox`` evidence line with status ``sent``, ``read_sent_refs``); else "no
      matching request".
+   - ``asks_to_confirm`` reads every part, forwarded mail and ticket history included: it
+     asks for a click or a confirmation and holds no word of ``NEEDS_INFO_WORDS`` or
+     ``REJECTED_WORDS``; else "ambiguous mail".
    - ``confirmation_link`` reads the whole mail, quoted text included: the subject,
      every plain part and every HTML part (comments, scripts, styles, head, title and
      hidden elements removed; text taken both spaced and joined), NFKC-normalised,
@@ -113,6 +133,7 @@ import re
 import tempfile
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from email.errors import InvalidHeaderDefect
 from email.message import EmailMessage
 from enum import StrEnum
@@ -125,7 +146,9 @@ from pydantic import BaseModel
 
 from dbr.evidence import EvidenceLog
 from dbr.gate import FixedGate, Gate
-from dbr.mail.imap import InboundMail, MailboxReader
+from dbr.ledger import Ledger, LedgerError
+from dbr.locks import LockHeld
+from dbr.mail.imap import MAX_PER_RUN, InboundMail, MailboxReader
 from dbr.mail.links import (
     ConfirmLinkClient,
     has_bad_words,
@@ -134,7 +157,7 @@ from dbr.mail.links import (
     url_has_bad_words,
     url_words,
 )
-from dbr.models import Broker, InboxResult, LinkStatus, ReplyKind
+from dbr.models import FIRST_LETTERS, Broker, InboxResult, LinkStatus, ReplyDetail, ReplyKind
 from dbr.search.flows import HOST_RE, host_allowed
 
 INBOX_INSTRUCTIONS = """\
@@ -172,7 +195,8 @@ _URL = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
 _QUOTE_HEADER = re.compile(r"^\s*on\b.{0,300}\bwrote:\s*$", re.IGNORECASE)
 _ORIGINAL = re.compile(r"^\s*-{2,}\s*original message\s*-{2,}\s*$", re.IGNORECASE)
 
-# Keyword sets, matched as lowercase substrings of the subject and the unquoted text.
+# Keyword sets, matched as lowercase substrings. They pick a kind for display and hold a
+# confirmation link back; none of them closes a request or triggers an answer.
 AUTO_REPLY_SUBJECTS = (
     "automatic reply",
     "auto reply",
@@ -221,6 +245,9 @@ REJECTED_WORDS = (
     "could not find",
     "couldn't find",
     "unable to find",
+    "unable to identify",
+    "could not identify",
+    "couldn't identify",
     "no record",
     "no matching",
     "not able to remove",
@@ -324,15 +351,36 @@ def sender_address(msg: EmailMessage) -> str | None:
     return addr.addr_spec
 
 
+def _on(domain: str, base: str | None) -> bool:
+    return bool(base) and host_allowed(f"https://{domain}/", base or "")
+
+
 def identify_broker(address: str, brokers: list[Broker]) -> Broker | None:
-    """The catalog broker whose domain the address's domain is, or is a subdomain of."""
+    """The catalog broker whose domain the address's domain is, or is a subdomain of. A
+    ``domain`` match always wins. Failing that, the broker whose ``mail_domain`` it is or
+    is below: when several brokers share that mail host equally, nobody (a shared host
+    says nothing about which broker wrote)."""
     if address.count("@") != 1:
         return None
     domain = address.rpartition("@")[2].strip().lower().rstrip(".")
     if not HOST_RE.match(domain):
         return None
-    hits = [b for b in brokers if host_allowed(f"https://{domain}/", b.domain)]
-    return max(hits, key=lambda b: len(b.domain)) if hits else None
+    hits = [b for b in brokers if _on(domain, b.domain)]
+    if hits:
+        return max(hits, key=lambda b: len(b.domain))
+    mail = [b for b in brokers if _on(domain, b.mail_domain)]
+    if not mail:
+        return None
+    longest = max(len(b.mail_domain or "") for b in mail)
+    best = [b for b in mail if len(b.mail_domain or "") == longest]
+    return best[0] if len({b.id for b in best}) == 1 else None
+
+
+def auth_domain(address: str, broker: Broker) -> str:
+    """The domain a sender's authentication is checked against: the broker's ``domain``
+    when the address is on it, else its ``mail_domain``."""
+    domain = address.rpartition("@")[2].strip().lower().rstrip(".")
+    return broker.domain if _on(domain, broker.domain) else (broker.mail_domain or broker.domain)
 
 
 class Auth(StrEnum):
@@ -589,8 +637,36 @@ def _clean_html(html: str) -> _Html:
     return _Html(soup, has_base, hidden_hrefs)
 
 
+_BLOCKS = [
+    *("p", "div", "li", "ul", "ol", "table", "tr", "td", "th", "hr", "section", "article"),
+    *("h1", "h2", "h3", "h4", "h5", "h6", "header", "footer", "pre", "blockquote"),
+]
+
+
 def visible_text(msg: EmailMessage) -> str:
-    """The text the rules classify: every plain and HTML part, quoted text left out."""
+    """The text the rules classify: the newest message of every plain and HTML part, with
+    the HTML's lines and paragraphs kept."""
+    texts = []
+    for ctype, text in _parts(msg)[0]:
+        if ctype == "text/html":
+            soup = _clean_html(text).soup
+            for node in soup.find_all(string=True):  # a line end in the source is a space
+                node.replace_with(" ".join(f"|{node}|".split())[1:-1])
+            for tag in soup.find_all("blockquote"):
+                tag.replace_with("\n\n>\n\n")
+            for tag in soup.find_all("br"):
+                tag.replace_with("\n")
+            for tag in soup.find_all(_BLOCKS):
+                tag.insert_before("\n\n")
+                tag.insert_after("\n\n")
+            text = soup.get_text("")
+        texts.append(newest_message(text))
+    return "\n\n".join(texts)
+
+
+def link_text(msg: EmailMessage) -> str:
+    """The text ``asks_to_confirm`` reads: every part, only plainly quoted text left out, so
+    a word in older mail the rules skip still keeps a link shut."""
     texts = []
     for ctype, text in _parts(msg)[0]:
         if ctype == "text/html":
@@ -610,28 +686,491 @@ def _has(text: str, words: tuple[str, ...]) -> bool:
     return any(w in text for w in words)
 
 
-def _rule_text(subject: str, text: str) -> tuple[str, str]:
-    """(normalised subject without reply prefixes, subject and unquoted text)."""
+# --- what a reply says: whole-sentence patterns ------------------------------------------
+#
+# A wrong "still open" costs one reminder; a wrong close ends the request for good. So a
+# reply closes a request or triggers an answer only when one sentence of the newest message,
+# as a whole, is one of the patterns below (``_is``: lead-ins, the pattern, harmless tails,
+# nothing else). To accept new wording, add it to a pattern here; never search for a phrase
+# inside a sentence. The searches further down (``_ASK`` ... ``_CLAIM``) can only hold an
+# effect back or pick a kind for display.
+
+_URL_OR_HERE = r"(?:here|https?://\S+|(?:the|this) (?:link|address) below)"
+_MONTH = (
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+)
+_DATE = (
+    rf"(?:today|\d{{1,2}} {_MONTH}(?:,? \d{{4}})?|{_MONTH} \d{{1,2}}(?:,? \d{{4}})?"
+    r"|\d{1,4}[/-]\d{1,2}[/-]\d{1,4})"
+)
+_REQ = (
+    r"(?:(?:data |information |listing |record |privacy )?(?:opt-out|removal|deletion|erasure)"
+    r"(?: request)?|request)"
+)
+_PLACE = (
+    r"(?:(?:our|all our|all of our) (?:(?:public|live|online|active|internal|people[- ]search) )*"
+    r"(?:site|websites?|databases?|systems?|records|files|servers|directory|search results"
+    r"|platform)(?: and (?:our )?(?:website|databases?|systems?|search results))?)"
+)
+# Polite or lead-in words that may stand before any pattern, up to four of them.
+_LEAD = (
+    r"(?:(?:(?:hi|hello|dear)"
+    r"(?:(?: (?!(?:if|once|when|after|before|until|not)\b)[\w.'-]+){0,3}(?=[,:]))?"
+    r"|thank you(?: for (?:contacting us|reaching out"
+    rf"|your (?:{_REQ}|message|e-?mail|patience)))?|thanks|good news|unfortunately|however|also"
+    rf"|as (?:you )?requested|(?:per|at|regarding|in response to|following) your {_REQ}"
+    r"|we are sorry(?:,? but)?|sorry(?:,? but)?"
+    r"|(?:after|following) (?:a|our) (?:(?:thorough|careful|full|complete) )?search"
+    rf"(?: of {_PLACE})?"
+    r"|(?:we|i) (?:are (?:pleased|happy|writing|sorry) to|regret to|would like to|wish to|can)"
+    r" (?:inform you|let you know|tell you|confirm)(?: that)?|(?:we|i) confirm(?: that)?"
+    r"|(?:this (?:e-?mail|message|letter) is|this is) to (?:confirm|inform you|let you know)"
+    r"(?: that)?|please (?:note|be advised|be informed)(?: that)?"
+    r"|we (?:have )?received your (?:note|message|e-?mail|request),? (?:but|and)"
+    rf"|we (?:have )?(?:(?:processed|completed|reviewed) your {_REQ}|searched {_PLACE}),?"
+    r" (?:but|and)"
+    r")[,:]? (?:- )?){0,4}"
+)
+_NO_ACTION = (
+    r"(?:no (?:further |additional |other )?(?:action|steps?|information)"
+    r" (?:is|are) (?:needed|required|necessary)(?: from you| on your (?:part|side|end))?)"
+)
+_TAIL = (
+    rf"(?:,? (?:from {_PLACE}|as of {_DATE}|on {_DATE}|today|(?:as|like) (?:you )?requested"
+    rf"|(?:per|at|following|in response to|in accordance with) your {_REQ}))"
+)
+
+_DONE_VERB = r"(?:removed|deleted|erased|suppressed)"
+_HOW = r"(?:(?:now|already|successfully|permanently|completely|fully) )*"
+_WHAT = r"(?:listings?|records?|profiles?|(?:personal )?(?:data|information|details))"
+_THING = (
+    rf"(?:(?:your|the|this|all(?: of)? your) {_WHAT}(?: and (?:your )?{_WHAT})?(?: you requested)?"
+    r"|(?:the|all(?: the)?) (?:data|information|records) (?:that )?we (?:held|had|hold)"
+    r" (?:about|on) you)"
+)
+_DONE = (
+    # "your listing has been removed", "your information was deleted"
+    rf"(?:{_THING} (?:has been|have been|was|were|has now been|have now been|is now|are now)"
+    rf" {_HOW}{_DONE_VERB}(?: and {_DONE_VERB})?(?: (?:successfully|permanently|completely))?"
+    # "we have removed your listing"
+    rf"|we (?:have )?{_HOW}{_DONE_VERB}(?: and {_DONE_VERB})? {_THING}"
+    # "you have been removed from our database": the place is needed
+    rf"|you have been {_HOW}{_DONE_VERB} from {_PLACE}"
+    # "your opt-out is complete", "your removal request has been processed"
+    r"|your (?:(?:data |information |listing |record )?(?:opt-out|removal|deletion|erasure))"
+    rf"(?: request)? (?:is (?:now )?complete"
+    rf"|(?:has been|was|is now) {_HOW}(?:completed|processed))"
+    # "we have completed your removal request"
+    rf"|we (?:have )?{_HOW}(?:completed|processed|honored) your"
+    r" (?:(?:data |information |listing |record )?(?:opt-out|removal|deletion|erasure))"
+    r"(?: request)?)"
+    rf"{_TAIL}*"
+    rf"(?:,? and (?:will no longer appear (?:on|in) {_PLACE}|{_NO_ACTION}))?"
+)
+
+_NOT_FOUND = (
+    r"(?:(?:we |our team )?(?:(?:are|were|have been) (?:currently )?unable to"
+    r"|(?:could|can|did|do) ?not|have not been able to) (?:find|locate))"
+)
+_REC = r"(?:records?|listings?|profiles?|entry|entries)"
+_INFO = r"(?:(?:personal )?(?:information|data|details))"
+_ABOUT = (
+    rf"(?:(?:for|of|about|on) (?:you|your (?:name|{_INFO}))"
+    rf"|(?:matching|that match(?:es)?) (?:you|it|your (?:name|{_INFO}|{_REQ})"
+    r"|the (?:information|details) (?:you |that you )?(?:have )?(?:provided|supplied|gave us)))"
+)
+_FOUND_WHAT = (
+    rf"(?:you|your (?:(?:personal )?(?:listing|record|profile|information|data))"
+    rf"|(?:a|any)(?: matching)? {_REC}(?: {_ABOUT})?|any(?: matching)? {_INFO} {_ABOUT})"
+)
+_NO_RECORD = (
+    rf"(?:(?:{_NOT_FOUND} {_FOUND_WHAT}"
+    # "we found no records for you", "we do not have any data about you", "we hold no ..."
+    rf"|(?:we )?(?:found|have|hold) no (?:matching )?(?:{_REC}|{_INFO})(?: on file)? {_ABOUT}"
+    rf"|(?:our|the|a) search (?:did not (?:return|find) any|returned no|found no)"
+    rf" (?:results?|matches|{_REC}) {_ABOUT}"
+    rf"|(?:you|your (?:name|{_INFO}|listing|profile)) (?:does|do) not appear (?:in|on) {_PLACE}"
+    r"|(?:we )?found no matching (?:records?|listings?)"
+    rf"|we do not (?:currently )?(?:have|hold) (?:any|a) (?:{_REC}|{_INFO}) {_ABOUT}"
+    rf"|there (?:is|are) no (?:matching )?(?:{_REC}|{_INFO}) {_ABOUT}"
+    rf"|no (?:matching )?(?:{_REC}|{_INFO})(?: {_ABOUT})? (?:(?:was|were) )?found(?: {_ABOUT})?"
+    r"|no records? remains?)"
+    rf"(?: (?:in|on|within) {_PLACE})?(?: {_ABOUT})?"
+    rf"(?: at (?:this|the present) time| as of {_DATE})?)"
+    r"(?:,? (?:so|and)(?: therefore)? (?:there is nothing(?: for us)? to (?:remove|delete)"
+    rf"|{_NO_ACTION}))?"
+)
+
+_IT = rf"(?:it|{_THING}|your {_REQ}|this request)"
+_WHY = (
+    r"(?:,? (?:because|as|since) (?:it|this|the information) is"
+    r" (?:(?:a )?(?:matter of )?public records?|publicly available|public information))"
+)
+_REFUSED = (
+    r"(?:(?:we (?:could not find|have|see) (?:a|no) legal basis(?: for (?:your request|this))?"
+    r",? (?:(?:so|and) )?)?"
+    rf"(?:(?:we )?(?:are unable to|cannot|will not|do not) (?:remove|delete|erase|honor|grant"
+    rf"|comply with) {_IT}|we (?:will not be|are not) (?:removing|deleting) {_IT}"
+    rf"|we are not (?:required|obliged) to (?:remove|delete|erase|honor) {_IT}"
+    rf"|we (?:must |have to |have )?(?:decline|deny|reject|refuse)d? your {_REQ}"
+    rf"|(?:your |the )?{_REQ} (?:(?:is|was|has been) )?(?:denied|declined|rejected|refused)"
+    r"|you (?:are not eligible|do not qualify)(?: for (?:removal|deletion|an? opt-out))?"
+    rf"|your {_REQ} (?:does not qualify|is not eligible)(?: for (?:removal|deletion))?)"
+    rf"(?: from {_PLACE})?(?: at this time)?{_WHY}?)"
+)
+
+# Asks. A purpose or a condition the broker sets itself may stand before or after.
+_PURPOSE = (
+    r"(?:(?:in order )?to (?:proceed|continue|opt-out|(?:verify|confirm) your identity"
+    rf"|(?:process|complete|submit|proceed with|continue with) (?:your|this|a|an) {_REQ}"
+    r"|(?:remove|delete|locate|find) your (?:listing|record|profile|information|data)))"
+)
+_ASK_LEAD = (
+    rf"(?:(?:{_PURPOSE}|before we can (?:process|complete|proceed with) (?:your|this) {_REQ}"
+    rf"|if you (?:would like|want|wish) {_PURPOSE}),? )?"
+)
+_ASK_TAIL = (
+    r"(?:,? (?:(?:at|by) (?:replying to )?this e-?mail|by reply|to your reply|for verification"
+    rf"|within \d+ days|{_PURPOSE}"
+    rf"|(?:so(?: that)? we can|before we can) (?:(?:verify|confirm) (?:you|your identity)"
+    rf"|(?:process|complete) (?:your|this) {_REQ}"
+    r"|(?:locate|find|remove|delete) your (?:listing|record|profile|information|data))))*"
+)
+_ID_ITEM = (
+    r"(?:(?:(?:a|an|your|the|valid|clear|legible|current|photo|scanned|official|copy of|scan of"
+    r"|photo of|picture of|image of|government(?:[- ]issued)?|state[- ]issued|driver's) )*"
+    r"(?:id|identification|identity document|licen[sc]e|passport)|proof of (?:your )?identity)"
+)
+_DETAIL_ITEM = (
+    r"(?:(?:your |a |some )?(?:phone number|date of birth)|(?:some )?additional information"
+    r"|(?:a )?proof of (?:your )?(?:address|residency))"
+)
+_PLAIN_ITEM = r"(?:your )?(?:full )?(?:name|address|e-?mail address|city|state|age)"
+_SEP = r"(?:, and |, or |, | and | or )"
+_GIVE = (
+    r"(?:(?:(?:please|kindly|you (?:must|need to|will need to)|we (?:need|require) you to"
+    r"|(?:can|could|would) you(?: please)?) )?"
+    r"(?:(?:send|provide|upload|submit|supply|attach)(?: us)?(?: with)?"
+    r"|(?:reply|respond)(?: to this e-?mail)? with)"
+    r"|we (?:(?:still|also|will|do) )?(?:need|require))"
+)
+_FORM_NAME = (
+    r"(?:(?:our|the|this) (?:(?:online|web|secure|privacy|opt-out|removal|deletion|request) )*"
+    r"(?:form|webform)(?: on our (?:site|website))?)"
+)
+_SUBMIT = rf"submit (?:your|the|a|an) {_REQ} (?:through|via|using|on|with) {_FORM_NAME}"
+_USE_FORM = (
+    rf"(?:(?:please |kindly |you (?:must|need to|should|will need to) )?"
+    r"(?:(?:visit|go to) our website (?:and|to) )?"
+    rf"(?:(?:use|complete|fill in|fill out) {_FORM_NAME}|{_SUBMIT})"
+    rf"|you (?:can|may) {_SUBMIT}"
+    rf"|(?:(?:all )?{_REQ}s must be (?:submitted|made)|we only accept {_REQ}s)"
+    rf" (?:through|via|using|on|with) {_FORM_NAME})"
+)
+_AT = rf"(?:[,:]? (?:(?:at|found at|located at) )?{_URL_OR_HERE})?"
+
+
+def _asks(item: str, *, beside: str = "") -> str:
+    """A whole sentence asking for ``item``, alone or in a list with ``beside`` items."""
+    other = rf"(?:{item}|{beside})" if beside else item
+    items = rf"(?:{other}{_SEP})*{item}(?:{_SEP}{other})*"
+    cannot = (
+        rf"we (?:cannot|are unable to) (?:process|complete|proceed with) (?:your|this) {_REQ}"
+        rf" without {items}"
+    )
+    return (
+        rf"{_ASK_LEAD}(?:{_GIVE} {items}(?:,? or {_USE_FORM}|,? and {_USE_FORM})?"
+        rf"|{cannot}|{items} (?:is|are) (?:required|needed)){_ASK_TAIL}"
+    )
+
+
+_BOTH_ITEMS = rf"{_DETAIL_ITEM}|{_PLAIN_ITEM}"
+_PATTERNS = {
+    name: re.compile(f"{_LEAD}(?:{body})")
+    for name, body in {
+        "done": _DONE,
+        "no_record": _NO_RECORD,
+        "refused": _REFUSED,
+        "id": _asks(_ID_ITEM, beside=_BOTH_ITEMS),
+        "form": rf"{_ASK_LEAD}(?:{_GIVE} {_DETAIL_ITEM},? and )?{_USE_FORM}{_AT}{_ASK_TAIL}",
+        "details": rf"{_asks(_DETAIL_ITEM, beside=_PLAIN_ITEM)}"
+        r"|please (?:verify|confirm) your (?:identity|phone number)",
+    }.items()
+}
+# Sentences that change nothing, so the searches below skip them. Whole sentences too.
+_HARMLESS = re.compile(
+    r"(?:(?:if|should) you (?:(?:still|ever) )?(?:have|need|see|notice|require)"
+    r" (?:(?:any|other|further|more|additional|your|the|a) )*(?:questions?|concerns?|help"
+    r"|assistance|anything|listing|profile|information)(?: or (?:questions?|concerns?))?"
+    r"(?: (?:else|again|about this))?, "
+    r"(?:please )?(?:(?:feel free|do not hesitate) to )?(?:contact|reply|write|e-?mail|call"
+    r"|tell|let|visit)(?: (?:to|us|know|back|at|by|this|our|e-?mail|message|team|support|website"
+    r"|https?://\S+|\S+@\S+))*"
+    r"|(?:(?:do you )?(?:still )?(?:have |need )?(?:any |more |other )*(?:questions|help))"
+    rf"|{_NO_ACTION}"
+    r"|thank you(?: (?:very|so) much)?(?: for (?:contacting us|reaching out"
+    r"|your (?:patience|understanding|cooperation|message|e-?mail|time)))?|good news"
+    r"|(?:for (?:more |further )?(?:information|help|details),? )?(?:please )?(?:visit|see|read)"
+    r" (?:https?://\S+|our (?:website|privacy policy|help cent(?:er|re)|faq))"
+    r"(?: (?:at|or) https?://\S+)?(?: for (?:more |further )?(?:information|help|details))?"
+    r"|this is an (?:automated|automatic) (?:message|reply|e-?mail|notification)"
+    r"|have a (?:nice|great|good) day|all rights reserved|we are (?:happy|glad|here) to help"
+    r"|we (?:(?:value|respect) your privacy|take your privacy (?:very )?seriously)"
+    r"|we apologi[sz]e for (?:any|the) (?:inconvenience|delay)"
+    # what we asked, said back; a case number; the footer of company mail
+    rf"|(?:thank you for|we (?:have )?(?:received|processed|reviewed)) your {_REQ}"
+    rf"|we (?:have )?(?:searched|checked) {_PLACE}"
+    r"|(?:your )?(?:request|case|ticket|reference)(?: (?:id|number|no))?"
+    r"(?: ?[:#]| is) ?[\w#-]*\d[\w-]*"
+    r"|this (?:e-?mail|message)(?: and any attachments)? (?:is|are|may be|contains?|may contain)"
+    r" (?:confidential|privileged)[\w ]*"
+    r"|if you (?:are not the intended recipient"
+    r"|(?:have )?received this (?:e-?mail|message) in error)"
+    r", please (?:notify|contact|delete)[\w ,]*"
+    r"|(?:there is no need to|you do not need to|please do not"
+    r"|we (?:never|do not) ask (?:you )?for)"
+    r"(?! .*\b(?:but|unless|until|except|only|if|yet)\b) .*"
+    rf"|you (?:can|may) use {_FORM_NAME} for anything else"
+    r"|(?:please note(?: that)? )?"
+    r"(?:(?:it (?:can|may) take|please allow) (?:up to )?\d+ (?:hours|days|weeks) for)?"
+    r" ?(?:search engines|google|bing)(?: results)? (?:to|may|can|might) (?:still |also )?"
+    r"(?:update|(?:show|display) (?:a |an )?(?:old |cached )*(?:copy|copies|results?|page))"
+    r"(?: for (?:a few|some|several|\d+) (?:days|weeks))?)"
+)
+# Whole-mail blockers: searched for in every other sentence of the newest message.
+_ASK = re.compile(
+    r"\bplease\b(?! (?:note|be advised|be informed|visit|see)\b)|\b(?:send|provide|upload|supply"
+    r"|attach|submit|reply|respond|tell us|let us know|give us|fill (?:in|out)|use our|contact"
+    r"|call us|write to|click|needs?|needed|requir\w+|must)\b|\b(?:can|could|would) you\b"
+)
+_REFUSAL = re.compile(
+    r"\b(?:cannot|unable to|will not|do not|did not|not|never) (?:\w+ ){0,2}?(?:remove|delete|erase"
+    r"|honor|grant|comply|process|fulfil+|complete|be (?:removed|deleted))\b"
+    r"|\b(?:declin|den[iy]|reject|refus)\w*|\bnot eligible\b|\bnot qualify\b|\bexempt\w*"
+    r"|\bkeep\b|\bretain\b"
+)
+_OPEN = re.compile(
+    r"\bin progress\b|\bunder review\b|\bpending\b|\bscheduled\b|\bqueued?\b|\bnot yet\b|\bstill\b"
+    r"|\bbeing \w+ed\b|\bwithin \d+\b|\bup to \d+\b|\ballow \d+\b"
+    r"|\b\d+ (?:business |working |calendar )?(?:hours|days|weeks)\b"
+    r"|\bwill (?!not\b|no longer\b)|\bwe are (?:\w+ )?\w+ing\b|\b(?:shortly|soon)\b"
+    r"|\bremains?\b|\bstays?\b|\breappear\w*|\bnot (?:been )?(?:removed|deleted)\b"
+    r"|\b(?:others?|another|partners?|third[- ]part\w+|controller|service provider|processor)\b"
+)
+# Anything else about the matter. What the rules do not understand may change the meaning
+# of the sentence they did ("Two more are online", "Not really"), so every other sentence
+# with an end mark holds a close unless it is harmless; this finds those without a mark.
+_TOPIC = re.compile(
+    r"\b(?:your?|his|her|the|this|that|these|those|their|our|an?|any|some|\w+'s)\b.*\b(?:listings?"
+    r"|records?|profiles?|data|information|details|requests?|opt-outs?|removals?|deletions?"
+    r"|match(?:es|ed)?|results?|names?|pages?|copy|copies)\b"
+    r"|\b(?:it|they|them|two|three|again|mistake|errors?|ignore|disregard|test|live|online|public"
+    r"|visible|published|listed|include|spelling|instead)\b"
+)
+_WITHDRAWN = re.compile(
+    r"\b(?:never mind|not (?:needed|required|necessary)|no longer|already|gone|disregard|ignore"
+    r"|mistake|error)\b"
+)
+_CLAIM = re.compile(rf"\b(?:been|was|were|is|are|already|now) (?:\w+ )?{_DONE_VERB}\b")
+# A condition, a doubt or reported speech: nothing is claimed, so nothing is shown either.
+_CONDITION = (
+    r"\b(?:if|once|when|whenever|until|unless|before|after|as soon as|should|in case|whether"
+    r"|provided that)\b"
+)
+_UNFINISHED = re.compile(_CONDITION)
+_SOFT = re.compile(
+    rf"{_CONDITION}|\b(?:may|might|never|no|not (?:ask|need|required?))\b",
+)
+
+_GREETING = re.compile(
+    r"(?:(?:hi|hello|dear|good (?:morning|afternoon|day))(?: [\w.'-]+){0,4}|to whom it may concern"
+    r"|(?:kind |best |warm )?regards|sincerely|thanks|thank you|best|many thanks)[,.!:]?"
+)
+_HISTORY = re.compile(
+    r"^[ \t]*+(?:"
+    # "On <date>, <someone> wrote:", wrapped or not, and any other "... wrote:" line
+    r"on\b[^\n]{0,200}(?:\n[^\n]{0,200})?\bwrote:|[^\n]{0,200}\bwrote:"
+    # "----- Original message -----", "Ticket history:", "Begin forwarded message:"
+    r"|[-=_*# \t]*+(?:begin )?(?:original|previous|earlier|older|forwarded|ticket|conversation"
+    r"|message) (?:message|messages|conversation|correspondence|history|replies|request|thread)"
+    r"[-=_*#: \t]*+"
+    # a header block: "From: ..." and then another header line
+    r"|\**from:[^\n]*\n{1,3}[ \t]*\**(?:sent|date|to|cc|subject|reply-to):[^\n]*"
+    # a date and time alone on a line, as help desks put above each message
+    rf"|[^\n.!?]{{0,60}}(?:{_DATE})[^\n.!?]{{0,12}}\d{{1,2}}:\d\d[^\n.!?]{{0,20}}"
+    r"|_{10,}[ \t]*"
+    r")[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SAME_WORDS = (
+    (re.compile(r"\bcan not\b|\bcan't\b"), "cannot"),
+    (re.compile(r"\bwon't\b"), "will not"),
+    (re.compile(r"n't\b"), " not"),
+    (re.compile(r"'ve\b"), " have"),
+    (re.compile(r"'re\b"), " are"),
+    (re.compile(r"'ll\b"), " will"),
+    (re.compile(r"\bopt(?: |-)?out\b"), "opt-out"),
+    (re.compile(r"\bweb site\b"), "website"),
+    (re.compile(r"\bweb-form\b"), "webform"),
+    (re.compile(r"\bnot able to\b"), "unable to"),
+    (re.compile(r"\bhonour\b"), "honor"),
+    (re.compile(r"(?<=\s)[–—]|[–—](?=\s)"), " - "),
+)
+# A mark ends a sentence only before whitespace or the end, never inside "..." or after an
+# abbreviation or an initial.
+_END = re.compile(r"(?<!\.)(?:\.(?!\.)|[!?]+|;)(?=\s|$)")
+_ABBREVIATION = re.compile(
+    r"(?:^|[\s(])(?:inc|ltd|llc|co|corp|dr|mr|mrs|ms|st|no|vs|etc|approx|dept|e\.g|i\.e|[a-z])$"
+)
+
+
+_CUT = "[the mail goes on]"
+
+
+def newest_message(text: str) -> str:
+    """The text above the first mark of older mail, with quoted lines left as a bare ">"
+    (so the rest of a quote that a mail program wrapped is never read as a sentence). Past
+    ``TEXT_CAP`` it is cut and ends with ``_CUT``."""
+    head = text[:TEXT_CAP]
+    found = _HISTORY.search(head)
+    lines = (head[: found.start()] if found else head).splitlines()
+    kept = "\n".join(">" if line.lstrip().startswith(">") else line for line in lines)
+    return f"{kept}\n\n{_CUT}" if found is None and len(text) > TEXT_CAP else kept
+
+
+@dataclass
+class _Sentence:
+    text: str  # normalised, contractions written out, no end mark
+    question: bool = False
+    ended: bool = False  # by a mark of its own; a signature or a heading has none
+
+
+def _split(paragraph: str) -> list[_Sentence]:
+    out: list[_Sentence] = []
+    start = 0
+    for m in _END.finditer(paragraph):
+        piece = paragraph[start : m.start()].strip()
+        if m.group() == "." and _ABBREVIATION.search(piece):
+            continue
+        if m.group() == ";" and _UNFINISHED.match(piece):
+            continue  # "if nothing is found; ..." is one statement
+        if piece:
+            out.append(_Sentence(piece, "?" in m.group(), True))
+        start = m.end()
+    if rest := paragraph[start:].strip():
+        out.append(_Sentence(rest))
+    return out
+
+
+def _sentences(text: str) -> list[_Sentence]:
+    """The sentences of a ``newest_message``. Wrapped lines are joined. A blank line, a
+    greeting or a sign-off ends a paragraph, unless the line before is plainly unfinished
+    ("We will write when:")."""
+    text = normalise_text(text).replace("’", "'").replace("*", "")
+    for pattern, same in _SAME_WORDS:
+        text = pattern.sub(same, text)
+    paragraphs: list[str] = [""]
+    for line in (" ".join(x.split()) for x in text.splitlines()):
+        if not line or _GREETING.fullmatch(line):
+            last = _END.split(paragraphs[-1])[-1]
+            if not last.endswith((",", ":", "-")) and not _UNFINISHED.search(last):
+                paragraphs.append("")
+            continue
+        paragraphs[-1] = f"{paragraphs[-1]} {line}".strip()
+    return [s for p in paragraphs for s in _split(p)]
+
+
+def _is(name: str, s: _Sentence) -> bool:
+    """The sentence, as a whole, is this pattern. A question is only ever an ask."""
+    asks = name in ("id", "details") and re.match(r".*\b(?:can|could|would) you\b", s.text)
+    return (not s.question or bool(asks)) and _PATTERNS[name].fullmatch(s.text) is not None
+
+
+def _verdict(subject: str, text: str) -> tuple[ReplyKind, ReplyDetail | None]:
+    """Kind and detail by rules only (see the module docstring). The subject is ours, sent
+    back: it never closes or answers anything."""
     subj = _REPLY_PREFIX.sub("", _norm(subject))
-    return subj, f"{subj}\n{_norm(strip_quoted(text))}"
+    if subj.startswith(AUTO_REPLY_SUBJECTS):
+        return ReplyKind.AUTO_REPLY, None
+    text = newest_message(text)
+    sentences = _sentences(text)
+    found = {name: [s for s in sentences if _is(name, s)] for name in _PATTERNS}
+    matched = [s for hits in found.values() for s in hits]
+    rest = [
+        _Sentence(_URL.sub("", s.text), s.question, s.ended)
+        for s in sentences
+        if s not in matched and not _HARMLESS.fullmatch(s.text) and not _GREETING.fullmatch(s.text)
+    ]
+
+    def says(pattern: re.Pattern[str]) -> bool:
+        return any(pattern.search(s.text) for s in rest)
+
+    complete = _CUT not in text  # a cut mail may hold a blocker past the cut
+    finished = found["done"] or found["no_record"]
+    asks = found["id"] or found["form"] or found["details"]
+    claim = any(_CLAIM.search(s.text) and not _SOFT.search(s.text) for s in rest)
+    blocked = says(_ASK) or says(_REFUSAL) or says(_OPEN) or says(_TOPIC)
+    blocked = blocked or any(s.ended for s in rest)  # a question, or a statement not understood
+
+    if complete and finished and not (asks or found["refused"] or blocked):
+        if found["no_record"]:
+            return ReplyKind.REJECTED, ReplyDetail.NO_RECORD
+        return ReplyKind.CONFIRMED, None
+    # A removal claimed elsewhere in the mail, or under way, makes any answer wrong.
+    if complete and not finished and not claim and not says(_WITHDRAWN):
+        if found["refused"] and not says(_OPEN):
+            return ReplyKind.REJECTED, ReplyDetail.REFUSED
+        if asks and not found["refused"]:
+            first = next(d for d in ("id", "form", "details") if found[d])
+            return ReplyKind.NEEDS_INFO, ReplyDetail(first)
+    return _shown_kind(subj, sentences, rest, bool(found["done"]) or claim), None
+
+
+def _shown_kind(
+    subj: str, sentences: list[_Sentence], rest: list[_Sentence], claim: bool
+) -> ReplyKind:
+    """The kind of a mail without an effect, for the owner to read. It never closes or
+    answers (a link it may lead to has rules of its own)."""
+    words = " ".join([subj, *(s.text for s in sentences)])
+    plain = [s.text for s in rest if not _SOFT.search(s.text)]
+    if not claim and any(_has(s, NEEDS_INFO_WORDS) and _ASK.search(s) for s in plain):
+        return ReplyKind.NEEDS_INFO
+    question = any(s.question or _REPLY_WANTED.search(s.text) for s in rest)
+    nothing = any(_FOUND_NOTHING.match(s.text) for s in sentences)
+    if nothing and not question:
+        return ReplyKind.REJECTED
+    if _has(words, NEEDS_CONFIRMATION_WORDS):
+        return ReplyKind.NEEDS_CONFIRMATION
+    if not claim and _has(words, ACKNOWLEDGEMENT_WORDS):
+        return ReplyKind.AUTO_REPLY
+    return ReplyKind.UNKNOWN
+
+
+# A sentence that begins with a whole "found nothing", whatever its next clause says.
+_FOUND_NOTHING = re.compile(rf"{_LEAD}(?:{_NO_RECORD})(?=,|$)")
+_REPLY_WANTED = re.compile(r"\b(?:send|provide|reply|respond|need|require|tell us)\b")
 
 
 def classify_rules(subject: str, text: str) -> ReplyKind:
-    """Rules only, in a fixed order (see the module docstring)."""
-    subj, both = _rule_text(subject, text)
-    if subj.startswith(AUTO_REPLY_SUBJECTS):
-        return ReplyKind.AUTO_REPLY
-    if _has(both, NEEDS_INFO_WORDS):
-        return ReplyKind.NEEDS_INFO
-    if _has(both, REJECTED_WORDS):
-        return ReplyKind.REJECTED
-    if _has(both, NEEDS_CONFIRMATION_WORDS):
-        return ReplyKind.NEEDS_CONFIRMATION
-    if _has(both, CONFIRMED_WORDS):
-        return ReplyKind.CONFIRMED
-    if _has(both, ACKNOWLEDGEMENT_WORDS):
-        return ReplyKind.AUTO_REPLY
-    return ReplyKind.UNKNOWN
+    """Rules only (see the module docstring)."""
+    return _verdict(subject, text)[0]
+
+
+def classify_detail(subject: str, text: str, kind: ReplyKind) -> ReplyDetail | None:
+    """What a rules-decided reply of this kind asks for or says: None when unclear, or when
+    the rules read another kind."""
+    found, detail = _verdict(subject, text)
+    return detail if found is kind else None
+
+
+def asks_to_confirm(subject: str, text: str) -> bool:
+    """The words a mail needs before its link is looked at, on ``link_text``: a request to
+    click or confirm, and no word of an ask for data or of a rejection anywhere."""
+    words = f"{_REPLY_PREFIX.sub('', _norm(subject))}\n{_norm(strip_quoted(text))}"
+    return _has(words, NEEDS_CONFIRMATION_WORDS) and not _has(
+        words, NEEDS_INFO_WORDS + REJECTED_WORDS
+    )
 
 
 @dataclass
@@ -862,10 +1401,13 @@ class InboxAgent:
             return InboxResult(**base, broker_id=None, kind=ReplyKind.UNRELATED)
         subject = _header(msg, "Subject")
         base.update(broker_id=broker.id, ref=parse_ref(subject))
-        auth = authenticate(msg, address, self.authserv_id, broker.domain, raw=mail.raw)
+        auth = authenticate(
+            msg, address, self.authserv_id, auth_domain(address, broker), raw=mail.raw
+        )
         if auth is Auth.FAIL:
             return InboxResult(**base, kind=ReplyKind.SUSPICIOUS)
         verified = auth is Auth.PASS
+        base["verified"] = verified
 
         text = visible_text(msg)
         kind = classify_rules(subject, text)
@@ -879,6 +1421,8 @@ class InboxAgent:
 
         if kind is ReplyKind.CONFIRMED and not verified:
             kind = ReplyKind.UNVERIFIED_CONFIRMED
+        if decided_by == "rules":  # a model's verdict never carries a detail to answer
+            base["detail"] = classify_detail(subject, text, kind)
         if kind is not ReplyKind.NEEDS_CONFIRMATION:
             return InboxResult(**base, kind=kind, decided_by=decided_by)
         if not verified:
@@ -904,7 +1448,9 @@ class InboxAgent:
                 link_status=LinkStatus.NO_LINK,
                 link_reason="no matching request",
             )
-        link, reason = confirmation_link(msg, broker)
+        link, reason = None, "ambiguous mail"
+        if asks_to_confirm(subject, link_text(msg)):
+            link, reason = confirmation_link(msg, broker)
         if link is None:
             return InboxResult(
                 **base, kind=kind, link_status=LinkStatus.NO_LINK, link_reason=reason
@@ -948,6 +1494,9 @@ def read_sent_refs(evidence: EvidenceLog) -> frozenset[tuple[str, str]]:
         if line.get("step") != "outbox" or line.get("status") != "sent":
             continue
         if line.get("household_id") != evidence.household_id:
+            continue
+        letter = line.get("letter")  # a follow-up shares its first letter's ref: not a source
+        if letter is not None and letter not in {str(k) for k in FIRST_LETTERS}:
             continue
         ref = str(line.get("listing_key") or "")[:10].lower()
         if _REF.fullmatch(f"[ref {ref}]") and line.get("broker_id"):
@@ -1038,6 +1587,8 @@ class InboxRun:
     reset: bool = False
     dropped: int = 0
     skipped: list[int] = field(default_factory=list)
+    ledger_failed: bool = False  # the ledger could not take a reply: that mail stays unread
+    complete: bool = False  # everything was read, and the ledger was told so
 
 
 def _needs_recheck(result: InboxResult) -> bool:
@@ -1052,6 +1603,9 @@ def _log(evidence: EvidenceLog, r: InboxResult) -> None:
         ref=r.ref,
         kind=str(r.kind),
         link_status=str(r.link_status) if r.link_status else None,
+        verified=r.verified,
+        decided_by=r.decided_by,
+        **({"detail": str(r.detail)} if r.detail else {}),
     )
 
 
@@ -1061,6 +1615,28 @@ def _cap_pending(state: InboxState, evidence: EvidenceLog, run: InboxRun) -> Non
         del state.pending[oldest]
         evidence.write("inbox_dropped", uid=oldest, reason="pending limit")
         run.dropped += 1
+
+
+def _log_opened(evidence: EvidenceLog, r: InboxResult) -> None:
+    """The ledger failed, so the mail stays unread. A link already requested is still
+    written down: it is never opened twice, and the attempt marker alone is no record."""
+    if r.link_status in (LinkStatus.OPENED, LinkStatus.FAILED):
+        _log(evidence, r)
+
+
+def _apply(ledger: Ledger | None, result: InboxResult, now: datetime) -> None:
+    if ledger is None or result.broker_id is None or result.ref is None:
+        return
+    ledger.apply_reply(
+        result.broker_id,
+        result.ref,
+        result.kind,
+        result.detail,
+        result.message_key,
+        now,
+        verified=result.verified,
+        decided_by=result.decided_by,
+    )
 
 
 def _validity_changed(state: InboxState, current: int | None) -> bool:
@@ -1082,8 +1658,18 @@ async def run_inbox(
     agent: InboxAgent,
     evidence: EvidenceLog,
     state: InboxState,
+    ledger: Ledger | None = None,
+    *,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> InboxRun:
-    """Recheck pending mails, then read new ones. State is saved after every mail."""
+    """Recheck pending mails, then read new ones. State is saved after every mail.
+
+    With a ``ledger``, each result holding a broker and a ref goes to ``apply_reply``
+    (verified or not: the ledger decides) after the mail is handled and before the state
+    is saved, so a crash in between replays it, and the ledger ignores a replay. A
+    ``LedgerError`` or ``LockHeld`` ends the run at once with that mail unread (state not
+    advanced past it). A complete run (nothing stopped or skipped, and fewer new mails
+    than ``MAX_PER_RUN``, so none is waiting) then calls ``mark_inbox_read``."""
     state.load()
     run = InboxRun()
     sent = read_sent_refs(evidence)
@@ -1112,6 +1698,13 @@ async def run_inbox(
             for mail in sorted(batch.mails, key=lambda m: m.uid):
                 result = await agent.handle(household_id, mail, ledger=state, sent_refs=sent)
                 result = result.model_copy(update={"rechecked": True})
+                try:
+                    _apply(ledger, result, clock())
+                except (LedgerError, LockHeld):
+                    _log_opened(evidence, result)
+                    run.ledger_failed = True
+                    state.save()
+                    return run
                 tries = state.pending.pop(mail.uid, 0) + 1
                 if _needs_recheck(result):
                     if tries < MAX_RECHECKS:
@@ -1138,6 +1731,13 @@ async def run_inbox(
         if mail.uid <= state.last_uid:
             continue
         result = await agent.handle(household_id, mail, ledger=state, sent_refs=sent)
+        try:
+            _apply(ledger, result, clock())
+        except (LedgerError, LockHeld):
+            _log_opened(evidence, result)
+            run.ledger_failed = True
+            state.save()
+            return run
         state.fetch_failures.pop(mail.uid, None)
         _log(evidence, result)
         run.results.append(result)
@@ -1162,4 +1762,11 @@ async def run_inbox(
             _cap_pending(state, evidence, run)
             run.skipped.append(uid)
     state.save()
+    whole = run.stopped_at is None and not run.skipped and len(batch.mails) < MAX_PER_RUN
+    if ledger is not None and whole:
+        try:
+            ledger.mark_inbox_read(clock())
+            run.complete = True
+        except (LedgerError, LockHeld):
+            run.ledger_failed = True
     return run

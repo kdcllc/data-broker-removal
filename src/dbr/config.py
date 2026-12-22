@@ -33,19 +33,6 @@ def _port(value: str | None, default: int, name: str) -> int:
     return port
 
 
-_COUNT = re.compile(r"[0-9]{1,6}")  # ASCII digits only, as for a port
-
-
-def _count(value: str | None, default: int, name: str) -> int:
-    """A whole number from 0 to 999999; ``default`` when empty."""
-    text = (value or "").strip()
-    if not text:
-        return default
-    if not _COUNT.fullmatch(text):
-        raise ValueError(f"{name} must be a whole number from 0 to 999999")
-    return int(text)
-
-
 def _authserv_id(value: str | None, name: str = "DBR_IMAP_AUTHSERV_ID") -> str | None:
     text = (value or "").strip().lower().rstrip(".")
     if not text:
@@ -118,9 +105,6 @@ class Settings:
     # The jobs and the web UI read the same setting, so the Sending page's previews and
     # the send gate's letter fingerprint come from the catalog a cycle uses.
     catalog_file: Path | None = None
-    # At most this many emails per household per UTC day (DBR_DAILY_SEND_LIMIT); the rest
-    # are held back for a later day (dbr.outbox). 0 sends none.
-    daily_send_limit: int = 100
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -148,5 +132,4 @@ class Settings:
             imap_authserv_id=_authserv_id(e.get("DBR_IMAP_AUTHSERV_ID")),
             mail_vault_uri=_vault_uri(e.get("DBR_MAIL_VAULT_URI")),
             catalog_file=Path(catalog) if (catalog := e.get("DBR_CATALOG_FILE")) else None,
-            daily_send_limit=_count(e.get("DBR_DAILY_SEND_LIMIT"), 100, "DBR_DAILY_SEND_LIMIT"),
         )
