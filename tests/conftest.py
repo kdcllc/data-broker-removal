@@ -56,3 +56,14 @@ def household_switch_on(
         ),
         now=at,
     )
+
+
+@pytest.fixture(autouse=True)
+def no_microsoft_sign_in(monkeypatch):
+    """No test reaches Microsoft: building an msal application (which fetches the
+    authority's metadata) fails unless a test passes its own fake factory."""
+
+    def refuse(client_id: str):
+        raise AssertionError("a test tried to build a real msal application")
+
+    monkeypatch.setattr("dbr.mail.oauth.public_app", refuse)

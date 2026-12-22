@@ -32,7 +32,7 @@ key), each person carries a consent value, and nothing is hard-wired to one fami
 | Scout | Find each person's listings on each broker | Built: fixture, saved-page and browser searchers; real broker flows not yet captured |
 | Match | Decide if a listing is that person: rules, then an MAF agent on Azure OpenAI for the grey zone | Built |
 | Request | Write the request from templates, with the right legal basis | Built |
-| Outbox | Send only through the gate and a configured transport | Built (gate off); SMTP transport for the alias mailbox |
+| Outbox | Send only through the gate and a configured transport | Built (gate off); SMTP transport for the alias mailbox (an Outlook.com alias, XOAUTH2 with Microsoft sign-in, or a password mailbox) |
 | Inbox | Read broker replies in the household's alias mailbox, open confirmation links on the broker's own domain | Built: IMAP read-only; sender authenticated only from the topmost, raw, plain Authentication-Results of our own server (`DBR_IMAP_AUTHSERV_ID`, provider must strip incoming ones), unproven senders recorded unverified; rules plus optional model; a link opened only when the mail answers one of our requests, holds exactly one link on the broker's site, asks to confirm, and says nothing about undoing, restoring, keeping or accounts (anything unusual and the link is left alone), plain GET (no browser, 30 s in all), redirects followed by hand on the broker's domain only, behind the send gate; a mail that never fetches is skipped after three runs |
 | Repair | When a site flow breaks, propose and test a fixed flow against saved pages | Planned |
 
@@ -75,7 +75,9 @@ Each phase goes through the agent-kit `/feature` workflow.
    15 minutes and follows the schedule the owner picks on the web UI's Run page (off,
    the default, weekly or monthly); the page can also request a cycle or an inbox
    read, which the next check honours even when the schedule is off.
-   With no verified search flows a cycle visits no broker site. The mailbox is set up
+   With no verified search flows a cycle visits no broker site. The mailbox (an alias of
+   a personal Outlook.com account, connected with Microsoft sign-in; broker replies
+   moved to their own folder by an Outlook rule, the only folder read) is set up
    on the web UI's Mailbox page, saved to a mail Key Vault the jobs read at run time;
    until then the jobs send and read nothing. Still to do: broker catalog import
    (contact channels from each broker's own privacy page or an open dataset) and

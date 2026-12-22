@@ -712,6 +712,10 @@ EXPECTED_ROUTES = {
     ("/settings/household", "POST"),
     ("/settings/mailbox", "GET"),
     ("/settings/mailbox", "POST"),
+    ("/settings/mailbox/outlook/connect", "POST"),
+    ("/settings/mailbox/outlook/finish", "POST"),
+    ("/settings/mailbox/outlook/cancel", "POST"),
+    ("/settings/mailbox/outlook/disconnect", "POST"),
     ("/settings/brokers", "GET"),
     ("/settings/brokers", "POST"),
     ("/settings/letters", "GET"),
@@ -755,9 +759,10 @@ FORBIDDEN_IMPORTS = (
 )
 
 
-# The only mail code the UI may use: the mail vault (settings in, never a message) and
-# the connection check (log in and leave). Both are held to that below.
-ALLOWED_MAIL_IMPORTS = {"dbr.mail.vault", "dbr.mail.check"}
+# The only mail code the UI may use: the mail vault (settings in, never a message), the
+# connection check (log in and leave) and Microsoft sign-in (tokens, no mail code). All
+# three are held to that below.
+ALLOWED_MAIL_IMPORTS = {"dbr.mail.vault", "dbr.mail.check", "dbr.mail.oauth"}
 
 
 def _imports(tree: ast.AST) -> list[str]:
@@ -813,12 +818,21 @@ def test_the_connection_check_only_logs_in_and_the_vault_holds_no_mail_code():
         "dataclasses",
         "threading",
         "dbr.mail.imap",
+        "dbr.mail.oauth",
         "dbr.mail.smtp",
         "dbr.mail.vault",
     }
     vault = ast.parse((ROOT / "src" / "dbr" / "mail" / "vault.py").read_text())
     for name in _imports(vault):
+        if name == "dbr.mail.oauth":
+            continue  # the sign-in's record and constants; held to no mail code below
         assert not name.startswith(("smtplib", "imaplib", "socket", "dbr.mail.", "urllib")), name
+    oauth = ast.parse((ROOT / "src" / "dbr" / "mail" / "oauth.py").read_text())
+    for name in _imports(oauth):
+        assert not name.startswith(("smtplib", "imaplib", "socket", "urllib", "http")), name
+    for node in ast.walk(oauth):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in MAIL_ACTIONS, node.attr
 
 
 def test_sending_setting_is_read_only_in_the_ui(client, data_dir):

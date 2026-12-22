@@ -5,6 +5,11 @@ connection is encrypted with a certificate-verifying context: port 465 uses impl
 TLS, any other port must offer STARTTLS, and a server that does not is refused before
 login, so nothing is ever sent in plaintext. Blocking smtplib runs in a worker thread.
 
+An Outlook.com mailbox logs in with SASL XOAUTH2 (``dbr.mail.oauth``): the signed-in
+account's address and an access token, never a password. The From header and the
+envelope sender are then the alias (``from_address``), which Outlook.com accepts for an
+alias of the signed-in account.
+
 The Message-ID header carries the alias domain (receivers expect the sender's domain
 there), but ``send`` returns only an opaque id, ``sha256(Message-ID)[:16]``, so the
 alias address or domain never reaches the Outbox's status or the evidence log.
@@ -23,6 +28,7 @@ from email.utils import formatdate, make_msgid
 from typing import TYPE_CHECKING
 
 from dbr.mail import MailError, has_line_break
+from dbr.mail.oauth import TokenProvider, xoauth2
 
 if TYPE_CHECKING:
     from dbr.config import Settings
@@ -40,26 +46,32 @@ def opaque_id(message_id: str) -> str:
 
 
 class SmtpTransport:
-    """``dbr.outbox.EmailTransport`` over SMTP, sending as the household's alias."""
+    """``dbr.outbox.EmailTransport`` over SMTP, sending as the household's alias. With
+    ``tokens`` the login is XOAUTH2 as ``username`` (the signed-in account) and
+    ``password`` is not used."""
 
     def __init__(
         self,
         host: str,
         port: int,
         username: str,
-        password: str,
+        password: str | None,
         from_address: str,
         *,
         timeout_s: float = 30.0,
+        tokens: TokenProvider | None = None,
     ) -> None:
         if has_line_break(from_address) or "@" not in from_address:
             raise ValueError("from_address must be one plain email address")
+        if tokens is None and not password:
+            raise ValueError("a password or a token provider is needed")
         self.host = host
         self.port = port
         self.username = username
         self._password = password
         self.from_address = from_address
         self.timeout_s = timeout_s
+        self._tokens = tokens
 
     def __repr__(self) -> str:
         return f"SmtpTransport(host={self.host!r}, port={self.port})"
@@ -101,23 +113,58 @@ class SmtpTransport:
             raise MailError(f"smtp send failed ({failure})")
 
     def _deliver(self, msg: EmailMessage) -> None:
-        with logged_in(self.host, self.port, self.username, self._password, self.timeout_s) as smtp:
+        with logged_in(
+            self.host,
+            self.port,
+            self.username,
+            self._password,
+            self.timeout_s,
+            tokens=self._tokens,
+        ) as smtp:
+            # No Sender header, so smtplib takes the envelope sender (MAIL FROM) from the
+            # From header: the alias.
             smtp.send_message(msg)
+
+
+def _login(
+    smtp: smtplib.SMTP, username: str, password: str | None, tokens: TokenProvider | None
+) -> None:
+    """Log in with the password, or with XOAUTH2 (the user is the signed-in account)."""
+    if tokens is None:
+        if password is None:
+            raise ValueError("the login needs a password")
+        smtp.login(username, password)
+        return
+    token = tokens.access_token()
+
+    def respond(challenge: bytes | None = None) -> str:
+        # The first call is the initial response; a later call answers the server's
+        # error challenge with an empty line, after which it refuses the login (535).
+        return xoauth2(username, token) if challenge is None else ""
+
+    smtp.auth("XOAUTH2", respond, initial_response_ok=True)
 
 
 @contextmanager
 def logged_in(
-    host: str, port: int, username: str, password: str, timeout_s: float
+    host: str,
+    port: int,
+    username: str,
+    password: str | None,
+    timeout_s: float,
+    *,
+    tokens: TokenProvider | None = None,
 ) -> Iterator[smtplib.SMTP]:
     """An SMTP session, encrypted and logged in; QUIT when the block ends.
 
     The one place the TLS rules live, for sending and for the web UI's connection check
     (``dbr.mail.check``): port 465 is implicit TLS, any other port must offer STARTTLS,
-    both with a certificate-verifying context, and the login happens only after that."""
+    both with a certificate-verifying context, and the login (a password, or XOAUTH2
+    with ``tokens``) happens only after that."""
     context = ssl.create_default_context()
     if port == IMPLICIT_TLS_PORT:
         with smtplib.SMTP_SSL(host, port, timeout=timeout_s, context=context) as smtp:
-            smtp.login(username, password)
+            _login(smtp, username, password, tokens)
             yield smtp
         return
     with smtplib.SMTP(host, port, timeout=timeout_s) as smtp:
@@ -126,12 +173,28 @@ def logged_in(
             raise StartTlsMissing("smtp server does not offer STARTTLS; not sending")
         smtp.starttls(context=context)
         smtp.ehlo()
-        smtp.login(username, password)
+        _login(smtp, username, password, tokens)
         yield smtp
 
 
 def from_settings(settings: Settings, household: Household) -> SmtpTransport | None:
-    """The alias mailbox's transport, or None until host, login and alias are all set."""
+    """The alias mailbox's transport, or None until host, login and alias are all set.
+
+    With a Microsoft sign-in (``settings.smtp_oauth``, from the mail vault) the login is
+    XOAUTH2 as the signed-in account and mail goes out from ``settings.smtp_from`` (the
+    alias), else from the household's reply address."""
+    if settings.smtp_oauth is not None:
+        sender = settings.smtp_from or household.contact_email
+        if not (settings.smtp_host and settings.smtp_username and sender):
+            return None
+        return SmtpTransport(
+            host=settings.smtp_host,
+            port=settings.smtp_port,
+            username=settings.smtp_username,
+            password=None,
+            from_address=sender,
+            tokens=TokenProvider(settings.smtp_oauth),
+        )
     if not (
         settings.smtp_host
         and settings.smtp_username

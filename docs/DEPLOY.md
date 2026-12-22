@@ -77,7 +77,8 @@ It creates:
 - its roles: Storage Blob Data Contributor on the state container, Contributor on the
   subscription, and Role Based Access Control Administrator on the subscription,
   limited to granting AcrPull, AcrPush, Key Vault Secrets User, Key Vault Secrets
-  Officer (for the web UI on the mail vault) and Cognitive Services OpenAI User;
+  Officer (for the web UI on the mail vault, and the job on its `dbr-mail-oauth`
+  secret only) and Cognitive Services OpenAI User;
 - the GitHub environment `prod`, with you as required reviewer and deployments allowed
   from `main` only;
 - the secrets and variables below.
@@ -88,6 +89,7 @@ It creates:
 | `prod` environment secret | `ALERT_EMAIL` | the alert address (used only by Terraform Monitoring) |
 | `prod` environment variable | `ACR_NAME` | `acrkdcllcdbrprod` |
 | `prod` environment variable | `WEB_SECRETS_READY` | `false` (only when absent; `scripts/setup-web-auth.sh` sets it to `true`) |
+| `prod` environment variable | `MAIL_OAUTH_READY` | `false` (only when absent; you set it to `true` after the first Outlook.com sign-in, see [Using an Outlook.com mailbox](#using-an-outlookcom-mailbox)) |
 | repository variable | `TFSTATE_RESOURCE_GROUP`, `TFSTATE_STORAGE_ACCOUNT`, `TFSTATE_CONTAINER` | the state storage |
 | repository variable | `AZURE_DEPLOY_ENABLED` | `true` (turns on the image push on a merge to main) |
 
@@ -192,29 +194,43 @@ az storage file upload --auth-mode login --enable-file-backup-request-intent \
 
 ## Mail settings
 
-The broker mailbox is set up in the web UI: **Settings, Mailbox**. Choose Gmail or
-Other, enter the mailbox address and its app password, and press **Check and save**.
-The page first checks the settings: it logs in to the SMTP server (STARTTLS on 587, or
-TLS on 465, with certificate checks) and quits, and logs in to the IMAP server, opens
-the Inbox read-only and logs out. Nothing is sent and no mail is read. Only if both
-logins work does it save, and then only to the mail Key Vault
+The broker mailbox is set up in the web UI: **Settings, Mailbox**. The owner's mailbox
+is an Outlook.com account, connected with **Connect Outlook** (Microsoft sign-in; see
+[Using an Outlook.com mailbox](#using-an-outlookcom-mailbox)). A mailbox that still
+takes an app password from mail apps can be saved with the second form, **Another
+provider (app password)**: choose Gmail or Other, enter the mailbox address and its
+app password, and press **Check and save**.
+
+Either way the page first checks the settings: it logs in to the SMTP server
+(STARTTLS on 587, or TLS on 465, with certificate checks) and quits, and logs in to the
+IMAP server, opens the configured folder read-only and logs out. Nothing is sent and no
+mail is read. Only if both logins work does it save, and then only to the mail Key Vault
 `kv-kdcllc-dbr-mail-prod`, never to disk. A failed check shows which side failed and
 the error's type, never the server's text. Only one check runs at a time; while one
 (or a thread of one that timed out) is still running, the page says so and checks
-nothing. The page shows, for each side, whether it is set and when it was last saved,
-and fills in the form (provider, address, servers, ports, authserv-id) from what is
-saved; it never shows the password. Leave the password empty to keep the stored one,
-but only while the servers, ports, address and authserv-id stay exactly as saved: if
-any of them changes, the page asks for the password again and checks and saves
-nothing, so a stored password is never sent to a new server.
+nothing. The page shows, for each secret, whether it is set and when it was last saved,
+and fills in the form from what is saved; it never shows a password or a token. For a
+password mailbox, leave the password empty to keep the stored one, but only while the
+servers, ports, address and authserv-id stay exactly as saved: if any of them changes,
+the page asks for the password again and checks and saves nothing, so a stored password
+is never sent to a new server.
 
-The mail vault holds two secrets, one per side, each a JSON document written in one
-call (IMAP first, then SMTP), so a side is never half-saved:
+The mail vault holds one JSON document per side, each written in one call (IMAP first,
+then SMTP), so a side is never half-saved. A password mailbox:
 
 | Secret | Value |
 | --- | --- |
 | `dbr-mail-smtp` | `host`, `port` (587 or 465), `username` (the mailbox address), `password` (its app password) |
-| `dbr-mail-imap` | `host`, `port` (993), `username`, `password` and `authserv_id`, the authserv-id of the provider's receiving server (see below) |
+| `dbr-mail-imap` | `host`, `port` (993), `username`, `password`, `authserv_id` (the authserv-id of the provider's receiving server, see below) and, when it is not `INBOX`, `folder` |
+
+An Outlook.com mailbox keeps no password; its Microsoft sign-in is a third secret,
+written first:
+
+| Secret | Value |
+| --- | --- |
+| `dbr-mail-oauth` | `client_id` (your app registration), `sign_in` (the account's own address), `refresh_token`, `authority` (`consumers`), `saved_at`; after a disconnect, `"disconnected": true`, `authority` and `saved_at` only (no refresh token) |
+| `dbr-mail-smtp` | `"auth": "oauth"`, `host` (`smtp-mail.outlook.com`), `port` (587), `username` (the sign-in address, the XOAUTH2 user), `from_address` (the alias mail is sent from) |
+| `dbr-mail-imap` | `"auth": "oauth"`, `host` (`outlook.office365.com`), `port` (993), `username`, `folder` and, once you know it, `authserv_id` |
 
 A save that keeps the password writes both documents again with the stored
 password. Each run checks the document it reads with the same rules as the
@@ -225,27 +241,34 @@ keeps one for the soft-delete period), the page recovers it and saves again; if 
 does not work yet, it says to try again in a minute.
 
 The web UI's identity has Key Vault Secrets Officer on this vault only, so it can save
-them (and recover a deleted one) without any right on the main vault; the jobs'
-identity has Key Vault Secrets User on it. Terraform creates the vault and the two
-roles and never a secret, so no mail value is in Terraform state, a workflow, the image
-or the repo.
+them (and recover a deleted one) without any right on the main vault. The jobs'
+identity has Key Vault Secrets User on this vault, and Key Vault Secrets Officer on the
+one secret `dbr-mail-oauth` (scoped to that secret, not the vault), once you have set
+`MAIL_OAUTH_READY` to `true`: Microsoft may hand a job a new refresh token each time it
+asks for an access token, and the job writes it back to `dbr-mail-oauth`, only while
+the vault still holds the token the job read, so an older run never replaces a newer
+sign-in. A failed write-back (always, until that grant exists) is printed by the
+error's type and the run goes on with the access token it has. The job cannot change
+`dbr-mail-smtp` or `dbr-mail-imap`. Terraform creates the vault and the two roles and never a secret, so no
+mail value is in Terraform state, a workflow, the image or the repo.
 
 Each job run reads the settings from the vault with the job's managed identity
 (`DBR_MAIL_VAULT_URI` tells it where), so a saved mailbox is used by the next run: no
 Terraform apply and no GitHub variable is needed. The main job (`dbr run`) reads only
-`dbr-mail-smtp`, and only while sending is on: with sending off it does not open the
-mail vault at all, so a vault it cannot read does not stop the run. The inbox job
-(`dbr inbox`) reads only `dbr-mail-imap`, never the SMTP document. Until a mailbox is
+`dbr-mail-smtp` (and, for Outlook.com, `dbr-mail-oauth`), and only while sending is
+on: with sending off it does not open the mail vault at all, so a vault it cannot read
+does not stop the run. The inbox job (`dbr inbox`) reads only `dbr-mail-imap` (and
+`dbr-mail-oauth`), never the SMTP document, and only the configured folder. Until a mailbox is
 saved, the job sends nothing and the inbox job reads nothing and exits cleanly. Sending
 still needs the send gate (both keys), which stays off.
 
-**What the split does not do.** Both jobs run as one identity, which holds Key Vault
-Secrets User on the whole mail vault, so the inbox job's identity could read
-`dbr-mail-smtp` too. The inbox job does not ask for it, but that is kept in code only
-(`dbr.mail.vault.load_mail_settings`, tested), not by Azure. And with Gmail the same
-app password is used on both sides, so the IMAP document holds the very password that
-sends mail anyway. The split keeps the inbox code from handling the SMTP settings; it
-is not a security boundary.
+**What the split does not do.** Both jobs run as one identity, which holds a role on
+the whole mail vault, so the inbox job's identity could read `dbr-mail-smtp` too. The
+inbox job does not ask for it, but that is kept in code only
+(`dbr.mail.vault.load_mail_settings`, tested), not by Azure. And the inbox job's own
+secrets can send anyway: an app password is the same on both sides, and the one
+Outlook.com refresh token is good for both SMTP.Send and IMAP. The split keeps the
+inbox code from handling the SMTP settings; it is not a security boundary.
 
 The main job's check (`dbr scheduled`) reads the inbox once a UTC day while the
 schedule is weekly or monthly. To have it read now, press **Read the inbox** on the
@@ -257,8 +280,10 @@ az containerapp job start --name caj-kdcllc-dbr-inbox-prod \
 ```
 
 On your own computer there is no mail vault: set the `DBR_SMTP_*` and `DBR_IMAP_*`
-variables instead (see `.env.example`); the Mailbox page then says so and saves
-nothing. Variables always win: a side whose host is set in the environment
+variables instead (see `.env.example`; `DBR_IMAP_FOLDER` names the folder); the Mailbox
+page then says so and saves nothing. The variables take a password only, so an
+Outlook.com mailbox is read from the mail vault even on your own computer (set
+`DBR_MAIL_VAULT_URI` and sign in with `az login`). Variables always win: a side whose host is set in the environment
 (`DBR_SMTP_HOST` or `DBR_IMAP_HOST`) is taken from the environment as a whole, never
 mixed with vault values.
 
@@ -269,37 +294,109 @@ secrets added by hand to a main vault are no longer read either; on Azure the Ma
 page is the only place to set them. A new role can take a few minutes to reach Key
 Vault; if the Mailbox page says the vault could not be read, wait and try again.
 
-### Using a Gmail mailbox
+### Using an Outlook.com mailbox
 
-The broker mailbox can be a new Gmail account kept only for this. These steps are
-yours, because they create an account and change its security:
+The broker mailbox is an alias of a personal Outlook.com account. Outlook.com no
+longer takes passwords from mail apps (Microsoft ended that on 16 September 2024), so
+the agent signs in with Microsoft (OAuth2, the device code flow) through an app
+registration of your own and logs in to SMTP and IMAP with XOAUTH2. These steps are
+yours, because they change your account and its security.
 
-1. Create a new Gmail account for broker mail only. Don't use your own mailbox.
-2. Turn on 2-Step Verification for it (Google Account, Security).
-3. Make an app password (Google Account, Security, App passwords). Google shows it
-   once, as four groups of letters.
-4. IMAP is on for new Gmail accounts. If Gmail's settings still show an IMAP switch
-   (Settings, Forwarding and POP/IMAP), turn it on.
+**What the sign-in can reach.** The token can read and send mail for the whole
+mailbox, not just the alias or the folder. The code reads only the one folder named on
+the Mailbox page, read-only (nothing is marked, moved or deleted), and sends only
+through the send gate, which stays off. If that is more than you want, use a separate
+Outlook.com account for broker mail instead of an alias of your own.
 
-Then, on the web UI's **Settings, Mailbox** page:
+1. **Register an app** in the Microsoft Entra admin center (App registrations, New
+   registration). Any name, for example `dbr broker mailbox`. Supported account types:
+   **Personal Microsoft accounts only**. No redirect URI.
+2. In the app's **Authentication** page, set **Allow public client flows** to **Yes**
+   (the device code flow needs it). Add no client secret: the app is a public client.
+3. In **API permissions**, **Add a permission**, **Microsoft Graph**, **Delegated
+   permissions**, add `IMAP.AccessAsUser.All`, `SMTP.Send` and `offline_access` (it
+   gives the refresh token the jobs use). Personal accounts consent at the sign-in;
+   no admin consent is needed. The agent asks for the Outlook scopes
+   `https://outlook.office.com/IMAP.AccessAsUser.All` and
+   `https://outlook.office.com/SMTP.Send`.
+4. Copy the **Application (client) ID** from the app's Overview page. It is not a
+   secret.
+5. In Outlook.com, turn on IMAP: **Settings, Mail, Forwarding and IMAP**, then
+   **Let devices and apps use IMAP**.
+6. Add an alias for broker mail: **Settings, Account** (or account.microsoft.com, Your
+   info, Manage how you sign in), **Add email**, for example
+   `removals-family@outlook.example.test` (a placeholder; use your own). Mail to the
+   alias arrives in the same mailbox.
+7. Make a folder for broker mail, for example `Broker replies`, and a rule that moves
+   mail sent to the alias there: **Settings, Mail, Rules**, **Add new rule**, condition
+   **Sent to** the alias, action **Move to** the folder.
 
-5. Choose **Gmail** (`smtp.gmail.com` port 587, `imap.gmail.com` port 993,
-   authserv-id `mx.google.com`), enter the new Gmail address and the app password
-   (the page removes the spaces), and keep **Also use this address as the household's
-   reply address** ticked. Gmail replaces a From address that isn't the signed-in
-   account, so requests must go out from that address; the box sets the household's
-   `contact_email` to it (you can also change it on **Settings, Household**).
-6. Press **Check and save**. If the check fails with `SMTPAuthenticationError` or
-   `IMAP4.error`, the app password or the address is wrong, or 2-Step Verification is
-   off.
-7. Check the authserv-id: send the new address a mail from another account, open it
-   in Gmail, choose **Show original**, and confirm the top `Authentication-Results:`
-   line starts with `mx.google.com`. Then do the forged-header test described below.
+Then, on the web UI's **Settings, Mailbox** page, under **Outlook.com (Microsoft
+sign-in)**:
 
-Two things to know about Gmail. The inbox job reads only the Inbox folder, so a
-broker reply that Gmail puts in Spam isn't read; look in Spam now and then and mark
-broker mail as not spam. And a new account that sends many similar mails at once can
-be held by Google, so the first sends should go out a few at a time.
+8. Enter the Application (client) ID, the **sign-in address** (the account's own
+   address, not the alias: Outlook.com refuses an XOAUTH2 login as the alias), the
+   **From address** (the alias), the **folder** (`Broker replies`) and, if you know it
+   yet, the authserv-id (step 11). Keep **Also use the From address as the household's
+   reply address** ticked, so requests ask brokers to reply to the alias.
+9. Press **Connect Outlook**. The page shows a code and Microsoft's sign-in address
+   (only an https address on microsoft.com, live.com or login.microsoftonline.com is
+   shown). Open it on any device, enter the code and sign in with the account. The
+   code works for 15 minutes.
+10. Press **Finish sign-in**. Until Microsoft has seen the sign-in, the page says "Not
+    yet"; sign in, then press it again. Once it has, the page checks that the signed-in
+    account is the sign-in address, exchanges the refresh token for an access token,
+    logs in to `smtp-mail.outlook.com` (587, STARTTLS) and `outlook.office365.com` (993)
+    and opens the folder read-only, sends and reads nothing, and only then saves to the
+    mail Key Vault. The started sign-in is kept on the server only, never in a cookie
+    or the page: a file under `<data dir>/mail-signin/` that holds Microsoft's device
+    code for at most 15 minutes, deleted when the sign-in ends (it finishes, fails, is
+    cancelled or expires; an expired one is deleted by the next step that holds its
+    lock). On Azure the data directory is the Azure Files share, where the file's 0600
+    mode does nothing: anyone who can read the share could read a device code that is
+    still waiting, but not a token. A check that fails with
+    `SMTPAuthenticationError` usually means the sign-in address is the alias, or the
+    app lacks `SMTP.Send`; `IMAP4.error` that IMAP is off, the app lacks
+    `IMAP.AccessAsUser.All` or the folder does not exist.
+11. **The authserv-id.** Do not guess it. Send a mail to the alias from another
+    account, open it in Outlook.com, choose **View message source** (or **View, View
+    message details**), and copy the host name at the start of the topmost
+    `Authentication-Results:` line (the text before the first `;`). Then do the
+    forged-header test described below. Enter it and press **Connect Outlook** again
+    (changing the From address, the folder or the authserv-id means signing in again).
+    Until then broker mail is unverified and no confirmation link is opened.
+
+12. **Let the jobs save a rotated token.** The first sign-in created `dbr-mail-oauth`.
+    Set the `prod` environment variable `MAIL_OAUTH_READY` to `true` (GitHub, Settings,
+    Environments, `prod`) and run **Terraform Key Vaults** again (plan, then apply).
+    That grants the job's identity Key Vault Secrets Officer on that one secret, so a
+    job can write back a refresh token Microsoft rotates. Until then each such
+    write-back fails (printed by its type only) and the run goes on; the stored token
+    keeps working until Microsoft stops accepting it, and connecting again replaces it.
+    Do not set it before the first sign-in: a role on a secret that does not exist
+    fails the apply. On a deployment set up before this variable existed, the Terraform
+    Key Vaults workflow stops until `MAIL_OAUTH_READY` exists: re-run
+    `scripts/setup-azure.sh` (it creates the variable as `false` when it is absent and
+    never resets it) or add it as `false` by hand.
+
+To change anything later, connect again. **To stop using Outlook.com**, press
+**Disconnect Outlook** on the Mailbox page (saving a mailbox with an app password does
+the same): it overwrites `dbr-mail-oauth` with a document that holds no refresh token
+and drops a sign-in in progress, and the Outlook.com mailbox is then not set up (the
+jobs send and read nothing). Key Vault keeps earlier versions of the secret (and purge
+protection keeps them), so also remove the app's access in your Microsoft account:
+account.microsoft.com, **Privacy**, **Apps and services**, find the app and remove it.
+That ends the refresh token for good; a job that still used it would fail with
+`invalid_grant`. `MAIL_OAUTH_READY` can stay `true`: the secret is overwritten, never
+deleted, so the grant stays valid for a later sign-in. A new account that sends many similar mails at once can be held
+by Microsoft, so the first sends should go out a few at a time.
+
+**A mailbox with an app password still works.** Any provider that still takes an app
+password over SMTP and IMAP can be saved with the **Another provider (app password)**
+form instead (Gmail is a preset there: `smtp.gmail.com`, `imap.gmail.com`, authserv-id
+`mx.google.com`; Gmail replaces a From address that isn't the signed-in account, so
+the reply address must be the Gmail address itself). Its folder field defaults to
+`INBOX`.
 
 The authserv-id (`authserv_id` in `dbr-mail-imap`) is not really a secret, but it is
 kept in the mail vault with the rest so one place holds the mailbox settings. It is the authserv-id the mailbox
@@ -309,7 +406,8 @@ mail). The inbox trusts SPF, DKIM and DMARC verdicts only from that server, and 
 from the topmost `Authentication-Results` header of a mail. **Without an authserv-id
 no mail is authenticated:** every broker reply
 is recorded as unverified, a "removed" reply never counts as confirmed and no
-confirmation link is opened. The Mailbox page requires one for **Other**.
+confirmation link is opened. The Mailbox page requires one for **Other** and lets
+Outlook.com be connected without one (step 11 above).
 
 Before relying on it, check that the provider meets RFC 8601 section 5: it must add its
 own `Authentication-Results` header to every incoming mail, at the top, and must remove
@@ -514,7 +612,8 @@ The app has its own identity, `id-kdcllc-dbr-web-prod`, with only AcrPull on the
 registry, Key Vault Secrets User on each of its three secrets (scoped to the secret,
 not the vault) and Key Vault Secrets Officer on the mail vault, where the Mailbox page
 saves the mailbox settings. It holds no role on either job and shares nothing with the
-job's identity.
+job's identity. Connecting Outlook.com also reaches Microsoft's sign-in service
+(`login.microsoftonline.com`) from the web app, to start and finish the sign-in.
 
 ### One-time setup (yours: it is account security)
 

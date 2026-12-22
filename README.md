@@ -105,8 +105,11 @@ export AZURE_OPENAI_DEPLOYMENT=<deployment-name>
 
 Each household has a dedicated alias mailbox (`contact_email` in the household file):
 requests ask brokers to reply there, and nothing else is read.
-A new Gmail account kept only for this works with an app password; the steps are in
-[docs/DEPLOY.md](docs/DEPLOY.md#using-a-gmail-mailbox). On Azure the mailbox is set up
+An alias of a personal Outlook.com account, with broker replies moved into a folder of
+their own by an Outlook rule, works with Microsoft sign-in (OAuth2; Outlook.com takes no
+passwords from mail apps); the steps are in
+[docs/DEPLOY.md](docs/DEPLOY.md#using-an-outlookcom-mailbox). A mailbox that still takes
+an app password works too. On Azure the mailbox is set up
 on the web UI's **Settings, Mailbox** page and kept in a Key Vault of its own; on your
 own computer, with the variables below.
 
@@ -114,9 +117,13 @@ own computer, with the variables below.
   `dbr run` gives the Outbox an SMTP transport that sends as the alias, over STARTTLS
   (or implicit TLS on port 465) with certificate checks, never in plaintext. The send
   gate still decides: with sending off nothing is sent. Each subject ends with a
-  `[ref ...]` token so replies tie back to their request without a name.
+  `[ref ...]` token so replies tie back to their request without a name. An
+  Outlook.com mailbox, saved on the Mailbox page, logs in with XOAUTH2 as the signed-in
+  account and sends from its alias; a job exchanges the stored refresh token for an
+  access token at run time and writes a rotated one back to the vault.
 - **In.** `dbr inbox` reads new mail over IMAP (`DBR_IMAP_HOST`; the login defaults to
-  the SMTP one), read-only: nothing is marked, moved or deleted. Mail from a catalog
+  the SMTP one) from one folder (`DBR_IMAP_FOLDER`, `INBOX` by default), read-only:
+  nothing is marked, moved or deleted. Mail from a catalog
   broker's domain is sorted into confirmed, needs confirmation, needs info, rejected,
   auto reply or unknown, by rules and, when configured, the Azure OpenAI model (the
   subject and up to 4,000 characters of the mail text then go to the owner's Azure
@@ -205,15 +212,21 @@ directory and household file as the job:
 - **History**: the evidence log, newest first, ids and statuses only.
 - **Settings, Household**: the state of residence and the reply address
   (`contact_email`); the household id is shown, not edited. Written like a family edit.
-- **Settings, Mailbox**: the broker mailbox, Gmail or another provider: address, app
-  password and, for Other, the SMTP and IMAP servers and the authserv-id. Before
-  saving, the page logs in to both servers and leaves (SMTP: TLS, login, QUIT; IMAP:
-  login, Inbox read-only, logout), sending and reading nothing; only if both work does
-  it save, to the mail Key Vault on Azure, never to disk. It shows whether each side
-  is set and when it was saved, and fills in the form from what is saved, never the
-  password. A blank password keeps the stored one only while the servers and address
-  stay as saved. With no mail vault (on your own
-  computer) it lists the variables to set instead.
+- **Settings, Mailbox**: the broker mailbox. **Connect Outlook** connects an
+  Outlook.com account with Microsoft's device code sign-in (no JavaScript): the page
+  shows a code and Microsoft's sign-in address, **Finish sign-in** checks that the
+  signed-in account is the one entered, and saves the sign-in (a refresh token) to the
+  mail Key Vault, never shown. **Disconnect Outlook** (or saving a password mailbox)
+  overwrites that sign-in with one that holds no refresh token; also remove the app's
+  access in your Microsoft account. The second form takes another provider's address, app
+  password and, for Other, the SMTP and IMAP servers and the authserv-id. Both set the
+  one folder the inbox reads. Before saving, the page logs in to both servers and
+  leaves (SMTP: TLS, login, QUIT; IMAP: login, the folder read-only, logout), sending
+  and reading nothing; only if both work does it save, to the mail Key Vault on Azure,
+  never to disk. It shows whether each secret is set and when it was saved, and fills
+  in the form from what is saved, never a password or token. A blank password keeps
+  the stored one only while the servers and address stay as saved. With no mail vault
+  (on your own computer) it lists the variables to set instead.
 - **Run**: the schedule and two buttons. The main job runs `dbr scheduled` every 15
   minutes. **Off** (the default): nothing runs by itself. **Weekly**: read the inbox
   once a UTC day, and run a cycle at the first check at least 7 days (UTC dates) after

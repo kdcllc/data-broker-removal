@@ -276,7 +276,7 @@ def test_azure_unconditioned_rbac_administrator_is_replaced(box):
         "AcrPull",
         "AcrPush",
         "Key_Vault_Secrets_User",
-        "Key_Vault_Secrets_Officer",  # the web UI's identity, on the mail vault only
+        "Key_Vault_Secrets_Officer",  # web UI: mail vault; job: dbr-mail-oauth only
         "Cognitive_Services_OpenAI_User",
     ):
         assert f"role-{role}" in condition, role
@@ -316,6 +316,20 @@ def test_azure_web_secrets_ready_is_created_false_and_never_reset(box):
     assert box.var("WEB_SECRETS_READY") == "true"
     assert box.count("WEB_SECRETS_READY") == 1  # the read only, no write
     assert not [c for c in github_writes(box) if "WEB_SECRETS_READY" in c]
+
+
+def test_azure_mail_oauth_ready_is_created_false_and_never_reset(box):
+    # The key-vaults workflow fails on a missing variable, so the script creates it; the
+    # owner turns it on after the first Outlook.com sign-in, and a re-run leaves it.
+    r = box.run(AZURE)
+    assert r.returncode == 0, r.stderr
+    assert box.var("MAIL_OAUTH_READY") == "false"
+    (box.stub / "var_MAIL_OAUTH_READY").write_text('{"value": "true"}')
+    (box.stub / "calls.log").unlink()
+    r = box.run(AZURE)
+    assert r.returncode == 0, r.stderr
+    assert box.var("MAIL_OAUTH_READY") == "true"
+    assert not [c for c in github_writes(box) if "MAIL_OAUTH_READY" in c]
 
 
 def test_azure_failing_service_principal_create_stops_before_github(box):
