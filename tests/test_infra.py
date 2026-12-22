@@ -1241,3 +1241,20 @@ def test_the_runner_never_prints_a_whole_plan_or_raw_outputs():
     assert not re.search(r"(?m)^\s*terraform output\s*$", text)
     for line in re.findall(r"(?m)^\s*terraform (?:plan|apply) .*$", text):
         assert ">plan.log 2>&1" in line or ">apply.log 2>&1" in line, line
+
+
+def test_web_forms_post_from_the_web_ui_own_address_only():
+    """Built-in sign-in refuses a cookie-signed POST whose Origin is not an allowed
+    external redirect URL (an empty 403 before the container). The web stack names only
+    the web UI's own https address there."""
+    main = (ROOT / "modules" / "container_app_auth" / "main.tf").read_text()
+    login = _block(main, "login = {")
+    assert re.search(
+        r"allowedExternalRedirectUrls\s*=\s*var\.allowed_external_redirect_urls", login
+    )
+    variables = (ROOT / "modules" / "container_app_auth" / "variables.tf").read_text()
+    var = _block(variables, 'variable "allowed_external_redirect_urls"')
+    assert re.search(r"default\s*=\s*\[\]", var) and "^https://" in var
+    web = _block((WEB / "main.tf").read_text(), 'module "web_auth"')
+    urls = re.findall(r"allowed_external_redirect_urls\s*=\s*\[([^\]]*)\]", web)
+    assert urls == ['"https://${var.web_subdomain}.${var.dns_zone_name}"']

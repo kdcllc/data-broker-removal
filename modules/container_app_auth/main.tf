@@ -36,6 +36,11 @@ resource "azapi_resource" "this" {
       }
       login = {
         preserveUrlFragmentsForLogins = false
+        # Built-in sign-in refuses a cookie-signed POST (an empty 403, before the
+        # container) when the browser's Origin is not listed here: the platform knows
+        # the app by its default hostname, so a custom domain must be named for its
+        # forms to post. Only the app's own https address belongs here.
+        allowedExternalRedirectUrls = var.allowed_external_redirect_urls
       }
     }
   }
